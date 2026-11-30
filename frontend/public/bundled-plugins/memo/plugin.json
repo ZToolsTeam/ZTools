@@ -33,7 +33,13 @@
     "note",
     "便签",
     "笔记",
-    "备忘"
+    "备忘",
+    "记事",
+    "记事本",
+    "随手记",
+    "备忘录",
+    "小纸条",
+    "草稿本"
   ],
   "minAppVersion": "1.1.8.3",
   "defaultLocale": "zh-CN",
@@ -47,7 +53,12 @@
         "notes",
         "markdown",
         "scratchpad",
-        "tags"
+        "tags",
+        "notepad",
+        "quick notes",
+        "jot",
+        "markdown notes",
+        "sticky note"
       ],
       "screenshots": [
         {

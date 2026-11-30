@@ -56,7 +56,7 @@
 
 <script setup>
 import { SpinnerIcon } from '@/utils/appIcons'
-import { ref, computed } from "vue";
+import { ref, computed, watch } from "vue";
 import DetailMetadata from "./DetailMetadata.vue";
 import MarkdownContent from "./MarkdownContent.vue";
 import { useAppI18n } from "@/i18n";
@@ -72,6 +72,11 @@ const props = defineProps({
     type: Boolean,
     default: false
   },
+  // 列表右侧预览传入当前选中项 key，切项时重置滚动条到顶部
+  itemKey: {
+    type: String,
+    default: ""
+  },
   // 宿主传入的当前动作（保留接口兼容；动作只在底栏与动作面板中出现）
   actions: {
     type: Array,
@@ -82,6 +87,20 @@ const props = defineProps({
 defineEmits(["trigger-action", "open-action-panel"]);
 
 const scrollContainerRef = ref(null);
+
+function resetScrollTop() {
+  if (scrollContainerRef.value) {
+    scrollContainerRef.value.scrollTop = 0;
+  }
+}
+
+watch(
+  () => [props.itemKey, props.descriptor?.props?.markdown],
+  ([nextKey, nextMd], [prevKey, prevMd]) => {
+    if (nextKey === prevKey && nextMd === prevMd) return;
+    resetScrollTop();
+  }
+);
 
 const metadataItems = computed(() => {
   const children = props.descriptor.props?.metadata?.children;

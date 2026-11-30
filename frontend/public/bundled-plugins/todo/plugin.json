@@ -28,7 +28,14 @@
     "todo",
     "待办",
     "任务",
-    "清单"
+    "清单",
+    "提醒",
+    "计划",
+    "记事",
+    "待办清单",
+    "打卡",
+    "今天要做",
+    "todolist"
   ],
   "category": [
     "办公效率"
@@ -44,7 +51,11 @@
         "tasks",
         "checklist",
         "reminders",
-        "productivity"
+        "productivity",
+        "to-do",
+        "planner",
+        "task list",
+        "daily tasks"
       ],
       "screenshots": [
         {

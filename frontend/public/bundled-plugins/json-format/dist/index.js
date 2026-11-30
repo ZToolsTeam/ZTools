@@ -82,7 +82,7 @@ export function JsonDetailView({ formatted, tsInterface, rustStruct, goStruct, s
             React.createElement(Detail.Metadata.Label, { title: t("metaSaved"), text: `${stats.compressionRatio}%`, icon: Icon.Checkmark }),
             React.createElement(Detail.Metadata.Separator, null),
             React.createElement(Detail.Metadata.TagList, { title: t("metaSyntax") },
-                React.createElement(Detail.Metadata.TagList.Item, { text: t("metaSyntaxValid"), color: Color.Green, icon: Icon.Check })))) : undefined, actions: React.createElement(ActionPanel, { title: t("actionsTitle") },
+                React.createElement(Detail.Metadata.TagList.Item, { text: t("metaSyntaxValid"), color: Color.SecondaryText, icon: Icon.Check })))) : undefined, actions: React.createElement(ActionPanel, { title: t("actionsTitle") },
             React.createElement(Action.CopyToClipboard, { title: t("copyFormatted", { indent: resolvedIndentLabel }), content: formatted, icon: Icon.CopyClipboard }),
             React.createElement(Action.CopyToClipboard, { title: t("copyTs"), content: tsInterface, icon: Icon.Code }),
             React.createElement(Action.CopyToClipboard, { title: t("copyRust"), content: rustCode, icon: Icon.Terminal }),
@@ -281,8 +281,8 @@ export default function JsonFormatCommand(props = {}) {
             !codegen && outputs && (React.createElement(Action, { title: t("sortKeysAction"), icon: Icon.List, onAction: handleSortKeys })),
             !codegen && outputs && (React.createElement(Action, { title: t("escapeAction"), icon: Icon.Code, onAction: handleEscape })),
             !codegen && unescaped?.ok && (React.createElement(Action, { title: t("unescapeAction"), icon: Icon.Document, onAction: handleUnescape })),
-            React.createElement(Action, { title: t("pasteClipboard"), icon: Icon.Clipboard, onAction: handleLoadClipboard })) },
-        React.createElement(Form.TextArea, { id: "jsonInput", title: t("inputTitle"), placeholder: codegen ? t("inputPlaceholderCodegen") : t("inputPlaceholderMain"), value: jsonText, onChange: (val) => setJsonText(val), error: outputError
+            React.createElement(Action, { title: t("pasteClipboard"), icon: Icon.Clipboard, shortcut: { modifiers: ["ctrl", "shift"], key: "v" }, onAction: handleLoadClipboard })) },
+        React.createElement(Form.TextArea, { id: "jsonInput", title: t("inputTitle"), placeholder: codegen ? t("inputPlaceholderCodegen") : t("inputPlaceholderMain"), value: jsonText, autoFocus: true, onChange: (val) => setJsonText(val), error: outputError
                 ? outputError
                 : validation.valid || !jsonText.trim()
                     ? undefined

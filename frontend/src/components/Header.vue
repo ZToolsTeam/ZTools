@@ -88,8 +88,9 @@ watch(keyword, (val) => {
   }, LIST_FILTER_DEBOUNCE_MS)
 })
 
-// 分类切换、返回历史、空结果恢复和悬浮条入口都以市场 URL 为准。
+// 分类切换、返回历史、空结果恢复和悬浮条入口都以市场 URL 为准；离开当前页时立即收起搜索下拉浮层，避免遮挡目标页内容。
 watch(() => route.fullPath, (path) => {
+  searchBarRef.value?.closeDropdown?.()
   if (route.name !== ROUTES.LIST.name || (pendingFilterRoute && path === pendingFilterRoute)) return
   clearListFilterTimer()
   const routeKeyword = String(route.query?.q || '')

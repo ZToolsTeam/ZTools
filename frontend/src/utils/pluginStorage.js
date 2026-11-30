@@ -45,6 +45,14 @@ function isJsonText(text) {
   }
 }
 
+function formatStorageFailureReason(err) {
+  if (err?.code === 'HOST_METHOD_UNAVAILABLE') {
+    console.warn('[pluginStorage] 宿主存储接口暂不可用:', err?.method || err?.message)
+    return t('pluginStorage.hostStorageUnavailable')
+  }
+  return resolveErrorMessage(err, 'common.unknownError')
+}
+
 /**
  * 读取明文条目（宿主库 ls:<key> 优先，其次浏览器旧键 raycast_<key>），不做迁移写入。
  * 供 SecureStorage.importFromLocalStorage 使用：迁移期间不应再把明文写回宿主库。
@@ -62,7 +70,7 @@ export async function readPlaintextEntry(namespace, key, call = callHostMethod) 
     }
   } catch (err) {
     if (err?.code !== 'DATABASE_KEY_NOT_FOUND') {
-      throw storageError(t('pluginStorage.readFailed', { reason: resolveErrorMessage(err, 'common.unknownError') }), err?.code || 'STORAGE_READ_FAILED', err)
+      throw storageError(t('pluginStorage.readFailed', { reason: formatStorageFailureReason(err) }), err?.code || 'STORAGE_READ_FAILED', err)
     }
   }
   return readLegacy(key)
@@ -75,7 +83,7 @@ export async function removePlaintextEntry(namespace, key, call = callHostMethod
     await call('db_delete', { plugin_id: namespace, key: KEY_PREFIX + key })
   } catch (err) {
     if (err?.code !== 'DATABASE_KEY_NOT_FOUND') {
-      throw storageError(t('pluginStorage.deleteFailed', { reason: resolveErrorMessage(err, 'common.unknownError') }), err?.code || 'STORAGE_WRITE_FAILED', err)
+      throw storageError(t('pluginStorage.deleteFailed', { reason: formatStorageFailureReason(err) }), err?.code || 'STORAGE_WRITE_FAILED', err)
     }
   }
   removeLegacy(key)

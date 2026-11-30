@@ -33,7 +33,14 @@
     "日期",
     "时间",
     "时区",
-    "世界时钟"
+    "世界时钟",
+    "时间戳转换",
+    "时间转换",
+    "unix时间",
+    "时区换算",
+    "当前时间戳",
+    "毫秒时间戳",
+    "日期转时间戳"
   ],
   "features": [
     {
@@ -75,7 +82,10 @@
         "date",
         "time",
         "timezone",
-        "world clock"
+        "world clock",
+        "unix time",
+        "date converter",
+        "iso8601"
       ],
       "features": {
         "tz-convert": {

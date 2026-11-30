@@ -32,7 +32,15 @@
     "minify",
     "压缩",
     "校验",
-    "json转ts"
+    "json转ts",
+    "json格式化",
+    "json校验",
+    "json美化",
+    "json压缩",
+    "格式化json",
+    "看json",
+    "转ts",
+    "json转go"
   ],
   "features": [
     {
@@ -74,7 +82,14 @@
         "minify",
         "validate",
         "typescript",
-        "codegen"
+        "codegen",
+        "json format",
+        "json formatter",
+        "json prettify",
+        "json validate",
+        "minify json",
+        "json beautify",
+        "json viewer"
       ],
       "features": {
         "json-beautify": {

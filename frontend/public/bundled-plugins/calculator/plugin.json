@@ -45,7 +45,15 @@
     "比特币",
     "bitcoin",
     "BTC",
-    "大写金额"
+    "大写金额",
+    "算账",
+    "算数",
+    "单位换算",
+    "汇率换算",
+    "人民币大写",
+    "财务大写",
+    "日期计算",
+    "科学计算"
   ],
   "features": [
     {
@@ -106,7 +114,12 @@
         "currency",
         "exchange rate",
         "gold",
-        "bitcoin"
+        "bitcoin",
+        "unit converter",
+        "date math",
+        "convert",
+        "money",
+        "rmb"
       ],
       "features": {
         "calc-unit": {

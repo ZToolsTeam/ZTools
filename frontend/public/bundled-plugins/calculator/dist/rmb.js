@@ -1,4 +1,4 @@
-import { List, ActionPanel, Action, Icon, useState, useLocale } from "@ztools/declarative-ui";
+import { List, ActionPanel, Action, Icon, Clipboard, showToast, Toast, useState, useLocale } from "@ztools/declarative-ui";
 import { t } from "./i18n.js";
 import { RMB_DIGITS, RMB_UNITS, RMB_SECTION_UNITS, RMB_ZERO, RMB_NEGATIVE, RMB_YUAN, RMB_ZHENG, RMB_JIAO, RMB_FEN } from "./rmb.zh-data.js";
 function groupText(group) {
@@ -81,7 +81,20 @@ export default function RmbCommand() {
             title: result || error || t("rmbIdleTitle"),
             subtitle: result ? t("rmbResultSubtitle", { amount: text.trim() }) : t("rmbIdleSubtitle"),
             icon: error ? Icon.ExclamationMark : Icon.Text,
-            actions: result ? ActionPanel({}, [Action.CopyToClipboard({ title: t("rmbActionCopy"), content: result })]) : undefined
+            actions: result
+                ? ActionPanel({}, [
+                    Action.CopyToClipboard({ title: t("rmbActionCopy"), content: result }),
+                    Action({
+                        title: t("actionPasteToApp"),
+                        icon: Icon.Checkmark,
+                        shortcut: { modifiers: ["ctrl", "shift"], key: "v" },
+                        onAction: async () => {
+                            await Clipboard.paste(result);
+                            await showToast(Toast.Style.Success, t("pastedToastTitle"), result);
+                        }
+                    })
+                ])
+                : undefined
         })
     ]);
 }

@@ -12,24 +12,33 @@ import { evaluateCalculatorQuery, getCalculatorHistory, addCalculatorHistory, to
 import { usePopoutValue } from "./popout-state.js";
 export * from "./calculator-engine.js";
 const DEFAULT_CALC_EXAMPLES = [
+    { expr: "100 usd to cny", descKey: "eg16Desc", categoryKey: "catCurrency" },
     { expr: "1024 * 768", descKey: "eg0Desc", categoryKey: "catMath" },
+    { expr: "now + 2 weeks", descKey: "eg13Desc", categoryKey: "catDate" },
+    { expr: "5kg to lbs", descKey: "eg7Desc", categoryKey: "catUnit", isUnit: true },
+    { expr: "10km to miles", descKey: "eg6Desc", categoryKey: "catUnit", isUnit: true },
+    { expr: "100c to f", descKey: "eg8Desc", categoryKey: "catUnit", isUnit: true },
+    { expr: "1024mb to gb", descKey: "eg9Desc", categoryKey: "catUnit", isUnit: true },
     { expr: "sqrt(65536)", descKey: "eg1Desc", categoryKey: "catMath" },
     { expr: "2 ^ 16", descKey: "eg2Desc", categoryKey: "catMath" },
     { expr: "sin(pi / 2)", descKey: "eg3Desc", categoryKey: "catMath" },
     { expr: "32px to rem", descKey: "eg4Desc", categoryKey: "catUnit", isUnit: true },
     { expr: "2.5rem to px", descKey: "eg5Desc", categoryKey: "catUnit", isUnit: true },
-    { expr: "10km to miles", descKey: "eg6Desc", categoryKey: "catUnit", isUnit: true },
-    { expr: "5kg to lbs", descKey: "eg7Desc", categoryKey: "catUnit", isUnit: true },
-    { expr: "100c to f", descKey: "eg8Desc", categoryKey: "catUnit", isUnit: true },
-    { expr: "1024mb to gb", descKey: "eg9Desc", categoryKey: "catUnit", isUnit: true },
-    { expr: "0xFF to dec", descKey: "eg10Desc", categoryKey: "catRadix" },
-    { expr: "255 to hex", descKey: "eg11Desc", categoryKey: "catRadix" },
-    { expr: "255 to bin", descKey: "eg12Desc", categoryKey: "catRadix" },
-    { expr: "now + 2 weeks", descKey: "eg13Desc", categoryKey: "catDate" },
     { expr: "#3B82F6", descKey: "eg14Desc", categoryKey: "catColor" },
     { expr: "rgb(59, 130, 246)", descKey: "eg15Desc", categoryKey: "catColor" },
-    { expr: "100 usd to cny", descKey: "eg16Desc", categoryKey: "catCurrency" }
+    { expr: "0xFF to dec", descKey: "eg10Desc", categoryKey: "catRadix" },
+    { expr: "255 to hex", descKey: "eg11Desc", categoryKey: "catRadix" },
+    { expr: "255 to bin", descKey: "eg12Desc", categoryKey: "catRadix" }
 ];
+function exampleIconForCategory(categoryKey) {
+    if (categoryKey === "catCurrency")
+        return Icon.Globe;
+    if (categoryKey === "catDate")
+        return Icon.Clock;
+    if (categoryKey === "catUnit")
+        return Icon.ArrowRight;
+    return Icon.Pencil;
+}
 const HISTORY_TYPE_KEYS = {
     math: "historyTypeMath",
     unit: "historyTypeUnit",
@@ -236,6 +245,16 @@ export default function CalculatorCommand(props) {
     };
     const pinnedItems = history.filter((item) => item.pinned);
     const recentItems = history.filter((item) => !item.pinned);
+    const hasActiveResult = queryResult.type !== "none" && !queryResult.error && !queryResult.loadingCurrency;
+    const renderHistoryItem = (item, isPinned) => (React.createElement(List.Item, { key: item.id, id: item.id, title: `= ${item.answer}`, subtitle: item.expression, icon: isPinned ? Icon.Pin : Icon.Clock, accessories: [
+            { text: isPinned ? t("accessoryPinned") : t(HISTORY_TYPE_KEYS[item.type] ?? "historyTypeMath") }
+        ], actions: React.createElement(ActionPanel, { title: isPinned ? t("panelPinnedActions") : t("panelHistoryActions") },
+            React.createElement(Action, { title: t("actionCopyShort"), icon: Icon.CopyClipboard, onAction: () => handleCopy(item.answer, isPinned ? t("labelPinnedResult") : t("labelHistoryResult"), false) }),
+            React.createElement(Action, { title: t("actionPasteShort"), icon: Icon.Checkmark, shortcut: { modifiers: ["ctrl", "shift"], key: "v" }, onAction: () => handlePaste(item.answer, false) }),
+            React.createElement(Action, { title: isPinned ? t("actionUnpin") : t("actionPinExpr"), icon: Icon.Pin, shortcut: { modifiers: ["ctrl"], key: "p" }, onAction: () => handleTogglePin(item.id) }),
+            React.createElement(Action, { title: t("actionFillSearch"), icon: Icon.Pencil, onAction: () => fillSearch(item.expression, item.id) }),
+            React.createElement(Action, { title: t("actionDeleteItem"), icon: Icon.Trash, style: Action.Style.Destructive, shortcut: { modifiers: ["ctrl"], key: "x" }, onAction: () => handleDeleteHistory(item.id) }),
+            !isPinned && (React.createElement(Action, { title: t("actionClearAllHistory"), icon: Icon.Trash, style: Action.Style.Destructive, onAction: handleClearHistory }))) }));
     return (React.createElement(List, { isLoading: Boolean(queryResult.loadingCurrency), actions: ActionPanel({}, [
             Action({ title: t("actionOpenRmb"), icon: Icon.Text, onAction: () => push(RmbCommand) }),
             Action({ title: t("actionOpenCurrency"), icon: Icon.Globe, onAction: () => openCurrencyBoard() })
@@ -251,18 +270,21 @@ export default function CalculatorCommand(props) {
                     React.createElement(Action, { title: t("actionCopyRgb"), icon: Icon.CopyClipboard, onAction: () => handleCopy(queryResult.colorResult.rgb, "RGB") }),
                     React.createElement(Action, { title: t("actionCopyHsl"), icon: Icon.CopyClipboard, onAction: () => handleCopy(queryResult.colorResult.hsl, "HSL") }),
                     React.createElement(Action, { title: t("actionCopyCmyk"), icon: Icon.CopyClipboard, onAction: () => handleCopy(queryResult.colorResult.cmyk, "CMYK") }),
-                    React.createElement(Action, { title: t("actionPasteToApp"), icon: Icon.Checkmark, onAction: () => handlePaste(queryResult.colorResult.hex) })) }),
+                    React.createElement(Action, { title: t("actionPasteToApp"), icon: Icon.Checkmark, shortcut: { modifiers: ["ctrl", "shift"], key: "v" }, onAction: () => handlePaste(queryResult.colorResult.hex) })) }),
             React.createElement(List.Item, { id: "color-rgb", title: queryResult.colorResult.rgb, subtitle: t("colorRgbSubtitle"), icon: Icon.Document, accessories: [{ text: "RGB" }], actions: React.createElement(ActionPanel, { title: t("panelColorActions") },
-                    React.createElement(Action, { title: t("actionCopyRgb"), icon: Icon.CopyClipboard, onAction: () => handleCopy(queryResult.colorResult.rgb, "RGB") })) }),
+                    React.createElement(Action, { title: t("actionCopyRgb"), icon: Icon.CopyClipboard, onAction: () => handleCopy(queryResult.colorResult.rgb, "RGB") }),
+                    React.createElement(Action, { title: t("actionPasteToApp"), icon: Icon.Checkmark, shortcut: { modifiers: ["ctrl", "shift"], key: "v" }, onAction: () => handlePaste(queryResult.colorResult.rgb) })) }),
             React.createElement(List.Item, { id: "color-hsl", title: queryResult.colorResult.hsl, subtitle: t("colorHslSubtitle"), icon: Icon.Document, accessories: [{ text: "HSL" }], actions: React.createElement(ActionPanel, { title: t("panelColorActions") },
-                    React.createElement(Action, { title: t("actionCopyHsl"), icon: Icon.CopyClipboard, onAction: () => handleCopy(queryResult.colorResult.hsl, "HSL") })) }),
+                    React.createElement(Action, { title: t("actionCopyHsl"), icon: Icon.CopyClipboard, onAction: () => handleCopy(queryResult.colorResult.hsl, "HSL") }),
+                    React.createElement(Action, { title: t("actionPasteToApp"), icon: Icon.Checkmark, shortcut: { modifiers: ["ctrl", "shift"], key: "v" }, onAction: () => handlePaste(queryResult.colorResult.hsl) })) }),
             React.createElement(List.Item, { id: "color-cmyk", title: queryResult.colorResult.cmyk, subtitle: t("colorCmykSubtitle"), icon: Icon.Document, accessories: [{ text: "CMYK" }], actions: React.createElement(ActionPanel, { title: t("panelColorActions") },
-                    React.createElement(Action, { title: t("actionCopyCmyk"), icon: Icon.CopyClipboard, onAction: () => handleCopy(queryResult.colorResult.cmyk, "CMYK") })) }))),
+                    React.createElement(Action, { title: t("actionCopyCmyk"), icon: Icon.CopyClipboard, onAction: () => handleCopy(queryResult.colorResult.cmyk, "CMYK") }),
+                    React.createElement(Action, { title: t("actionPasteToApp"), icon: Icon.Checkmark, shortcut: { modifiers: ["ctrl", "shift"], key: "v" }, onAction: () => handlePaste(queryResult.colorResult.cmyk) })) }))),
         queryResult.type !== "none" && queryResult.type !== "color" && (React.createElement(List.Section, { title: t("sectionResult") }, queryResult.loadingCurrency ? (React.createElement(List.Item, { id: "calc-loading", title: t("loadingCurrencyTitle"), subtitle: queryResult.expression, icon: Icon.Globe })) : queryResult.error ? (React.createElement(List.Item, { id: "calc-error", title: queryResult.type === "currency" ? t("currencyErrorTitle") : t("mathErrorTitle"), subtitle: queryResult.error, icon: Icon.ExclamationMark, actions: queryResult.type === "currency" ? (React.createElement(ActionPanel, { title: t("panelCurrencyActions") },
                 React.createElement(Action, { title: t("actionRefreshLiveRates"), icon: Icon.ArrowClockwise, onAction: () => loadRates(true) }),
                 React.createElement(Action, { title: t("actionOpenCurrencyBoard"), icon: Icon.Globe, onAction: () => openCurrencyBoard(queryResult.expression) }))) : undefined })) : (React.createElement(List.Item, { id: "calc-success", title: `= ${queryResult.formattedAnswer}`, subtitle: queryResult.details
                 ? `${queryResult.expression} (${queryResult.details})`
-                : queryResult.expression, icon: queryResult.type === "currency" ? Icon.Globe : Icon.Terminal, accessories: [{ text: t("accessoryEnterCopy") }], actions: React.createElement(ActionPanel, { title: t("panelCalcActions") },
+                : queryResult.expression, icon: queryResult.type === "currency" ? Icon.Globe : queryResult.type === "date" ? Icon.Clock : Icon.Checkmark, accessories: [{ text: t("accessoryEnterCopy") }], actions: React.createElement(ActionPanel, { title: t("panelCalcActions") },
                 React.createElement(Action, { title: t("actionCopyResult"), icon: Icon.CopyClipboard, onAction: () => handleCopy(queryResult.formattedAnswer, t("labelCalcResult")) }),
                 React.createElement(Action, { title: t("actionPasteToApp"), icon: Icon.Checkmark, shortcut: { modifiers: ["ctrl", "shift"], key: "v" }, onAction: () => handlePaste(queryResult.formattedAnswer) }),
                 React.createElement(Action, { title: t("actionCopyFullExpr"), icon: Icon.CopyClipboard, shortcut: { modifiers: ["ctrl", "alt"], key: "c" }, onAction: () => handleCopy(`${queryResult.expression} = ${queryResult.formattedAnswer}`, t("labelFullExpr")) }),
@@ -275,22 +297,11 @@ export default function CalculatorCommand(props) {
                 queryResult.type === "currency" && (React.createElement(Action, { title: t("actionViewAllCurrencies"), icon: Icon.Globe, shortcut: { modifiers: ["ctrl"], key: "r" }, onAction: () => openCurrencyBoard(inlineCurrencyCandidate?.kind === "convert"
                         ? `${inlineCurrencyCandidate.amountText} ${inlineCurrencyCandidate.from}`
                         : queryResult.expression) }))) })))),
-        pinnedItems.length > 0 && (React.createElement(List.Section, { title: t("sectionPinned") }, pinnedItems.map((item) => (React.createElement(List.Item, { key: item.id, id: item.id, title: `= ${item.answer}`, subtitle: item.expression, icon: Icon.Pin, accessories: [{ text: t("accessoryPinned") }], actions: React.createElement(ActionPanel, { title: t("panelPinnedActions") },
-                React.createElement(Action, { title: t("actionCopyShort"), icon: Icon.CopyClipboard, onAction: () => handleCopy(item.answer, t("labelPinnedResult"), false) }),
-                React.createElement(Action, { title: t("actionPasteShort"), icon: Icon.Checkmark, onAction: () => handlePaste(item.answer, false) }),
-                React.createElement(Action, { title: t("actionUnpin"), icon: Icon.Pin, onAction: () => handleTogglePin(item.id) }),
-                React.createElement(Action, { title: t("actionFillSearch"), icon: Icon.Pencil, onAction: () => fillSearch(item.expression, item.id) }),
-                React.createElement(Action, { title: t("actionDeleteItem"), icon: Icon.Trash, onAction: () => handleDeleteHistory(item.id) })) }))))),
-        recentItems.length > 0 && (React.createElement(List.Section, { title: t("sectionRecent") }, recentItems.slice(0, 15).map((item) => (React.createElement(List.Item, { key: item.id, id: item.id, title: `= ${item.answer}`, subtitle: item.expression, icon: Icon.Clock, accessories: [{ text: t(HISTORY_TYPE_KEYS[item.type] ?? "historyTypeMath") }], actions: React.createElement(ActionPanel, { title: t("panelHistoryActions") },
-                React.createElement(Action, { title: t("actionCopyShort"), icon: Icon.CopyClipboard, onAction: () => handleCopy(item.answer, t("labelHistoryResult"), false) }),
-                React.createElement(Action, { title: t("actionPasteShort"), icon: Icon.Checkmark, onAction: () => handlePaste(item.answer, false) }),
-                React.createElement(Action, { title: t("actionPinExpr"), icon: Icon.Pin, shortcut: { modifiers: ["ctrl"], key: "p" }, onAction: () => handleTogglePin(item.id) }),
-                React.createElement(Action, { title: t("actionFillSearch"), icon: Icon.Pencil, onAction: () => fillSearch(item.expression, item.id) }),
-                React.createElement(Action, { title: t("actionDeleteItem"), icon: Icon.Trash, shortcut: { modifiers: ["ctrl"], key: "x" }, onAction: () => handleDeleteHistory(item.id) }),
-                React.createElement(Action, { title: t("actionClearAllHistory"), icon: Icon.Trash, onAction: handleClearHistory })) }))))),
-        React.createElement(List.Section, { title: unitOnly ? t("sectionExamplesUnit") : t("sectionExamplesAll") }, examples.map(({ idx, ...eg }) => (React.createElement(List.Item, { key: idx, id: `eg-${idx}`, title: eg.expr, subtitle: t(eg.descKey), icon: Icon.Terminal, 
+        pinnedItems.length > 0 && (React.createElement(List.Section, { title: t("sectionPinned") }, pinnedItems.map((item) => renderHistoryItem(item, true)))),
+        recentItems.length > 0 && (React.createElement(List.Section, { title: t("sectionRecent") }, recentItems.slice(0, 15).map((item) => renderHistoryItem(item, false)))),
+        !hasActiveResult && (React.createElement(List.Section, { title: unitOnly ? t("sectionExamplesUnit") : t("sectionExamplesAll") }, examples.map(({ idx, ...eg }) => (React.createElement(List.Item, { key: idx, id: `eg-${idx}`, title: eg.expr, subtitle: t(eg.descKey), icon: exampleIconForCategory(eg.categoryKey), 
             // 单位换算入口里每一行都是“换算”，标签不提供区分信息，只在混合示例里显示分类
             accessories: unitOnly ? [] : [{ text: t(eg.categoryKey) }], actions: React.createElement(ActionPanel, { title: t("panelExamples") },
                 React.createElement(Action, { title: t("actionFillAndCalc"), icon: Icon.Pencil, onAction: () => fillSearch(eg.expr, `eg-${idx}`) }),
-                React.createElement(Action, { title: t("actionCopyExpr"), icon: Icon.CopyClipboard, onAction: () => handleCopy(eg.expr, t("labelExpr"), false) })) }))))));
+                React.createElement(Action, { title: t("actionCopyExpr"), icon: Icon.CopyClipboard, onAction: () => handleCopy(eg.expr, t("labelExpr"), false) })) })))))));
 }

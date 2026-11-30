@@ -9,10 +9,12 @@ import { useDeclarativeStack } from '../useDeclarativeStack'
 
 describe('声明式 Toast：同一时间只显示一条', () => {
   let toasts
+  let pauseToastTimer
+  let resumeToastTimer
 
   beforeEach(() => {
     vi.useFakeTimers()
-    ;({ toasts } = useDeclarativeStack(null))
+    ;({ toasts, pauseToastTimer, resumeToastTimer } = useDeclarativeStack(null))
   })
   afterEach(() => {
     vi.useRealTimers()
@@ -29,13 +31,29 @@ describe('声明式 Toast：同一时间只显示一条', () => {
     expect(toasts.value).toEqual([])
   })
 
-  it('连续多次结束进程：始终只有一条提示，最后全部消失', async () => {
+  it('连续多次结束进程：始终只有一条提示，失败态默认 5 秒后消失', async () => {
     for (let i = 0; i < 5; i++) {
       await showToast({ style: Toast.Style.Animated, title: `正在结束 ${i}` })
       await showToast({ style: Toast.Style.Failure, title: `失败 ${i}` })
     }
     expect(toasts.value.map((t) => t.title)).toEqual(['失败 4'])
     vi.advanceTimersByTime(3000)
+    expect(toasts.value.map((t) => t.title)).toEqual(['失败 4'])
+    vi.advanceTimersByTime(2000)
+    expect(toasts.value).toEqual([])
+  })
+
+  it('鼠标悬停在 Toast 上暂停自动消失，移出后按剩余时间继续倒计时', async () => {
+    await showToast({ style: Toast.Style.Success, title: '已保存' })
+    vi.advanceTimersByTime(1500)
+    pauseToastTimer()
+    vi.advanceTimersByTime(10_000)
+    expect(toasts.value.map((t) => t.title)).toEqual(['已保存'])
+
+    resumeToastTimer()
+    vi.advanceTimersByTime(1400)
+    expect(toasts.value.map((t) => t.title)).toEqual(['已保存'])
+    vi.advanceTimersByTime(150)
     expect(toasts.value).toEqual([])
   })
 

@@ -10,6 +10,8 @@
         v-for="toast in toasts"
         :key="toast.id"
         class="declarative-mica-shell flex items-center gap-3 px-4 py-3 rounded-xl shadow-xl pointer-events-auto border border-[var(--rc-border)] text-sm max-w-sm"
+        @mouseenter="emit('pause')"
+        @mouseleave="emit('resume')"
       >
         <!-- 状态图标 -->
         <span class="flex-shrink-0">
@@ -40,6 +42,8 @@ defineProps({
     default: () => []
   }
 });
+
+const emit = defineEmits(["pause", "resume"]);
 </script>
 
 <style scoped>

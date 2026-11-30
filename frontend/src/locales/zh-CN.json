@@ -811,9 +811,10 @@
       "popoutHintTitle": "独立窗口里按 Esc 只清空搜索框，不会关闭窗口",
       "primaryTitle": "执行首要动作 ({shortcut})",
       "secondaryTitle": "执行次要动作 ({shortcut})",
-      "actionPanel": "动作面板 ({count})",
-      "actionPanelTitle": "动作面板 ({shortcut})",
-      "actionPanelTitleNoShortcut": "动作面板"
+      "tertiaryTitle": "执行快捷动作 ({shortcut})",
+      "actionPanel": "更多操作 ({count})",
+      "actionPanelTitle": "更多操作 ({shortcut})",
+      "actionPanelTitleNoShortcut": "更多操作"
     },
     "empty": {
       "noContentTitle": "没有可显示的内容",
@@ -881,7 +882,9 @@
       "selectAll": "全选",
       "checkItem": "勾选 {title}",
       "detailsAriaLabel": "明细",
-      "lockedDefault": "受保护，不可选择"
+      "lockedDefault": "受保护，不可选择",
+      "moreActionsTitle": "更多操作 ({shortcut})",
+      "moreActionsTitleNoShortcut": "更多操作"
     },
     "detail": {
       "loading": "加载中…"
@@ -1054,7 +1057,8 @@
     "invalidHostResult": "宿主返回的存储结果无效",
     "conflictRetry": "数据正在被其他窗口修改，请重试",
     "invalidHostContent": "宿主返回的存储内容无效",
-    "saveFailed": "保存插件数据失败：{reason}"
+    "saveFailed": "保存插件数据失败：{reason}",
+    "hostStorageUnavailable": "本地存储服务暂不可用，请从工作台重新打开插件或重启应用"
   },
   "secureStorage": {
     "unavailable": "系统加密存储当前不可用",

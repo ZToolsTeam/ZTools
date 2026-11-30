@@ -1,15 +1,15 @@
 {
   "comment": "随客户端内置的官方插件（来自 plugins/ 仓库的构建产物）。客户端只显示这里列出的内置插件，以及从插件市场安装的非草稿官方插件；unreleasedOfficialIds（草稿与已下架，隐藏）与 storeOfficialIds（插件市场分发）由脚本按 plugin.json 的 draft / revoked 字段生成。改动后运行 node scripts/sync-bundled-plugins.mjs 同步产物。",
   "ids": [
-    "json-format",
-    "timestamp",
     "calculator",
-    "qr-code",
-    "file-compare",
-    "crypto-tool",
-    "color-picker",
     "memo",
-    "todo"
+    "todo",
+    "qr-code",
+    "color-picker",
+    "file-compare",
+    "timestamp",
+    "json-format",
+    "crypto-tool"
   ],
   "unreleasedOfficialIds": [
     "ai-image",

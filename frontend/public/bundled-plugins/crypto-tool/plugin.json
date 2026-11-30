@@ -41,7 +41,10 @@
     "编码转换",
     "unicode",
     "uuid",
-    "guid"
+    "guid",
+    "编码",
+    "解码",
+    "散列"
   ],
   "features": [
     {
@@ -153,7 +156,14 @@
         "hash",
         "aes",
         "hmac",
-        "uuid"
+        "uuid",
+        "encode",
+        "decode",
+        "encrypt",
+        "decrypt",
+        "url encode",
+        "crypto",
+        "codec"
       ],
       "features": {
         "codec-base64": {

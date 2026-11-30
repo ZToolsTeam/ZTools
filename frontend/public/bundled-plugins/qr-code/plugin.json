@@ -29,7 +29,14 @@
     "qr",
     "qrcode",
     "二维码",
-    "wifi"
+    "wifi",
+    "生成二维码",
+    "二维码生成",
+    "网址转二维码",
+    "wifi二维码",
+    "解码二维码",
+    "识别二维码",
+    "扫一扫"
   ],
   "features": [
     {
@@ -70,7 +77,13 @@
         "wifi",
         "barcode",
         "png",
-        "generator"
+        "generator",
+        "qr code",
+        "qr generator",
+        "wifi qr",
+        "decode qr",
+        "scan qr",
+        "link to qr"
       ],
       "features": {
         "qr-text": {

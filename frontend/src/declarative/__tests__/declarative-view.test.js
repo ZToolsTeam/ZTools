@@ -288,11 +288,11 @@ describe("端到端移植应用集成渲染验证", () => {
     });
     await nextTick();
 
-    // 1. 验证底部黄金三键按钮栏渲染出主动作、次动作与动作面板 (3)，低频第3动作收纳于面板内
+    // 1. 验证底部宽屏自适应露出主动作、次动作与第 3 动作；危险的次动作不用强调色主按钮样式
     expect(wrapper.text()).toContain("温和结束进程");
     expect(wrapper.text()).toContain("强制杀死进程 (-9)");
-    // 面板按钮只计收起的动作（主 / 次动作已在底栏），危险的次动作不用强调色主按钮样式
-    expect(wrapper.text()).toContain("动作面板 (1)");
+    expect(wrapper.find("[data-decl-tertiary]").text()).toContain("新建监控规则");
+    expect(wrapper.find("[data-decl-action-panel]").exists()).toBe(false);
     expect(wrapper.find("[data-decl-secondary]").classes()).toContain("is-destructive");
     expect(wrapper.find("[data-decl-primary]").classes()).toContain("is-primary");
 

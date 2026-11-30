@@ -23,15 +23,97 @@ export default function TimestampCommand() {
         await Clipboard.copy(val);
         await showToast(Toast.Style.Success, t("copiedToast", { label, val }));
     };
+    const handlePaste = async (key, label) => {
+        const val = String(pick(key) ?? "");
+        try {
+            await Clipboard.paste(val);
+            await showToast(Toast.Style.Success, t("pastedToast", { label, val }));
+        }
+        catch (err) {
+            await showToast(Toast.Style.Failure, t("pasteFailedToast"), err instanceof Error ? err.message : String(err));
+        }
+    };
+    const handleParseClipboard = async () => {
+        let text = "";
+        try {
+            text = String((await Clipboard.readText()) ?? "").trim();
+        }
+        catch (err) {
+            await showToast(Toast.Style.Failure, t("readClipboardFailedToast"), err instanceof Error ? err.message : String(err));
+            return;
+        }
+        if (!text) {
+            await showToast(Toast.Style.Failure, t("clipboardEmptyToast"));
+            return;
+        }
+        const probe = parseTimeInput(text, new Date());
+        if (!probe.valid) {
+            await showToast(Toast.Style.Failure, t("clipboardInvalidToast"), resolveErrorMessage(probe, t("parseErrorFallback")));
+            return;
+        }
+        setSearchText(text);
+        await showToast(Toast.Style.Success, t("clipboardParsedToast"), text);
+    };
     const resetToNow = async () => {
         const wasLive = isLive;
         setSearchText("");
         setNow(Date.now());
         await showToast(Toast.Style.Success, wasLive ? t("refreshedLiveToast") : t("resetLiveToast"));
     };
+    const renderTimeActions = (key, copyTitle, label) => ActionPanel({ title: t("actionsTitle") }, [
+        Action({
+            title: copyTitle,
+            icon: Icon.CopyClipboard,
+            onAction: () => handleCopy(key, label)
+        }),
+        Action({
+            title: t("pasteToActive"),
+            icon: Icon.ArrowRight,
+            shortcut: { modifiers: ["ctrl"], key: "return" },
+            onAction: () => handlePaste(key, label)
+        }),
+        Action({
+            title: t("refreshNow"),
+            icon: Icon.Repeat,
+            shortcut: { modifiers: ["ctrl"], key: "r" },
+            onAction: resetToNow
+        })
+    ]);
     return List({
         navigationTitle: t("navTitle"),
-        actions: ActionPanel({}, [Action({ title: t("worldClockAction"), icon: Icon.Globe, onAction: () => push(WorldClockCommand) })]),
+        filterBar: {
+            actions: [
+                {
+                    id: "parse-clipboard",
+                    label: t("parseClipboardBtn"),
+                    title: t("parseClipboardAction"),
+                    icon: Icon.Clipboard,
+                    style: "primary",
+                    onAction: () => {
+                        void handleParseClipboard();
+                    }
+                },
+                {
+                    id: "reset-now",
+                    label: t("resetNowBtn"),
+                    title: t("refreshNow"),
+                    icon: Icon.Repeat,
+                    style: "secondary",
+                    onAction: () => {
+                        void resetToNow();
+                    }
+                }
+            ]
+        },
+        actions: ActionPanel({}, [
+            Action({
+                title: t("parseClipboardAction"),
+                icon: Icon.Clipboard,
+                shortcut: { modifiers: ["ctrl", "shift"], key: "v" },
+                onAction: handleParseClipboard
+            }),
+            Action({ title: t("worldClockAction"), icon: Icon.Globe, onAction: () => push(WorldClockCommand) })
+        ]),
         searchBarPlaceholder: t("searchPlaceholder"),
         searchText,
         onSearchTextChange: (text) => setSearchText(text)
@@ -44,18 +126,7 @@ export default function TimestampCommand() {
                     subtitle: t("secondsSubtitle"),
                     icon: Icon.Key,
                     accessories: [{ text: t("secondsAcc") }],
-                    actions: ActionPanel({ title: t("actionsTitle") }, [
-                        Action({
-                            title: t("copySeconds"),
-                            icon: Icon.CopyClipboard,
-                            onAction: () => handleCopy("unixSeconds", t("labelSeconds"))
-                        }),
-                        Action({
-                            title: t("refreshNow"),
-                            icon: Icon.Repeat,
-                            onAction: resetToNow
-                        })
-                    ])
+                    actions: renderTimeActions("unixSeconds", t("copySeconds"), t("labelSeconds"))
                 }),
                 List.Item({
                     id: "item-ms",
@@ -63,18 +134,7 @@ export default function TimestampCommand() {
                     subtitle: t("msSubtitle"),
                     icon: Icon.Key,
                     accessories: [{ text: t("msAcc") }],
-                    actions: ActionPanel({ title: t("actionsTitle") }, [
-                        Action({
-                            title: t("copyMs"),
-                            icon: Icon.CopyClipboard,
-                            onAction: () => handleCopy("unixMilliseconds", t("labelMs"))
-                        }),
-                        Action({
-                            title: t("refreshNow"),
-                            icon: Icon.Repeat,
-                            onAction: resetToNow
-                        })
-                    ])
+                    actions: renderTimeActions("unixMilliseconds", t("copyMs"), t("labelMs"))
                 }),
                 List.Item({
                     id: "item-local",
@@ -82,18 +142,7 @@ export default function TimestampCommand() {
                     subtitle: t("localSubtitle", { dayOfWeek: parsed.dayOfWeek || "" }),
                     icon: Icon.Calendar,
                     accessories: [{ text: parsed.dayOfWeek || t("localAccFallback") }],
-                    actions: ActionPanel({ title: t("actionsTitle") }, [
-                        Action({
-                            title: t("copyLocal"),
-                            icon: Icon.CopyClipboard,
-                            onAction: () => handleCopy("localDateTime", t("labelLocal"))
-                        }),
-                        Action({
-                            title: t("refreshNow"),
-                            icon: Icon.Repeat,
-                            onAction: resetToNow
-                        })
-                    ])
+                    actions: renderTimeActions("localDateTime", t("copyLocal"), t("labelLocal"))
                 }),
                 List.Item({
                     id: "item-beijing",
@@ -101,13 +150,7 @@ export default function TimestampCommand() {
                     subtitle: t("beijingSubtitle"),
                     icon: Icon.Globe,
                     accessories: [{ text: "UTC+8" }],
-                    actions: ActionPanel({ title: t("actionsTitle") }, [
-                        Action({
-                            title: t("copyBeijing"),
-                            icon: Icon.CopyClipboard,
-                            onAction: () => handleCopy("beijingDateTime", t("labelBeijing"))
-                        })
-                    ])
+                    actions: renderTimeActions("beijingDateTime", t("copyBeijing"), t("labelBeijing"))
                 }),
                 List.Item({
                     id: "item-utc",
@@ -115,13 +158,7 @@ export default function TimestampCommand() {
                     subtitle: t("utcSubtitle"),
                     icon: Icon.Document,
                     accessories: [{ text: "ISO 8601" }],
-                    actions: ActionPanel({ title: t("actionsTitle") }, [
-                        Action({
-                            title: t("copyUtc"),
-                            icon: Icon.CopyClipboard,
-                            onAction: () => handleCopy("utcIso", t("labelUtc"))
-                        })
-                    ])
+                    actions: renderTimeActions("utcIso", t("copyUtc"), t("labelUtc"))
                 }),
                 List.Item({
                     id: "item-relative",
@@ -129,13 +166,7 @@ export default function TimestampCommand() {
                     subtitle: t("relativeSubtitle"),
                     icon: Icon.Clock,
                     accessories: [{ text: t("relativeAcc") }],
-                    actions: ActionPanel({ title: t("actionsTitle") }, [
-                        Action({
-                            title: t("copyRelative"),
-                            icon: Icon.CopyClipboard,
-                            onAction: () => handleCopy("relativeTime", t("labelRelative"))
-                        })
-                    ])
+                    actions: renderTimeActions("relativeTime", t("copyRelative"), t("labelRelative"))
                 })
             ])
             : List.Section({ title: t("sectionError") }, [

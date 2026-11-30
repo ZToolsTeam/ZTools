@@ -99,6 +99,8 @@ watch(localValue, (newVal) => {
 
   if (isFocused.value && newVal && newVal.trim()) {
     isDropdownOpen.value = true
+  } else {
+    isDropdownOpen.value = false
   }
 })
 
@@ -314,7 +316,12 @@ useKeymap(KEYMAP_SCOPES.SEARCH, {
   }
 })
 
-defineExpose({ focusInput })
+const closeDropdown = () => {
+  clearBlurCloseTimer()
+  isDropdownOpen.value = false
+}
+
+defineExpose({ focusInput, closeDropdown })
 </script>
 
 <template>

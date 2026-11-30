@@ -202,13 +202,31 @@ export function ColorPickerCommand() {
             })
         ]));
     }
+    const barActions = [
+        ...(color && valid
+            ? [{ id: "save-palette", title: t("saveToPaletteAction"), style: "primary", onAction: () => void save(color) }]
+            : []),
+        ...(palette.length > 0
+            ? [{ id: "clear-palette", title: t("clearPaletteAction"), style: "secondary", onAction: () => void clearAll() }]
+            : [])
+    ];
     return List({
         navigationTitle: t("navTitle"),
         // 没有可展示的颜色时不开右侧详情栏，避免整块空白
         isShowingDetail: valid || paletteMatches.length > 0,
         searchBarPlaceholder: t("searchPlaceholder"),
         searchText: input,
-        onSearchTextChange: (val) => setInput(val)
+        onSearchTextChange: (val) => setInput(val),
+        ...(barActions.length > 0
+            ? {
+                filterBar: {
+                    summaryText: color && valid
+                        ? `${displayHex(color)} · ${color.hasAlpha ? color.cssRgba : color.cssRgb} · WCAG ${color.wcag.whiteRating}/${color.wcag.blackRating}`
+                        : t("sectionPaletteCount", { count: palette.length }),
+                    actions: barActions
+                }
+            }
+            : {})
     }, sections);
 }
 function ratingLabel(rating) {
@@ -324,7 +342,22 @@ export function ContrastCheckCommand() {
         isShowingDetail: showDetail,
         searchBarPlaceholder: t("contrastSearchPlaceholder"),
         searchText: input,
-        onSearchTextChange: (val) => setInput(val)
+        onSearchTextChange: (val) => setInput(val),
+        ...(colors.length === 2 && !invalidPart && parts.length <= 2
+            ? {
+                filterBar: {
+                    summaryText: t("pairTitle", { fg: displayHex(colors[0]), bg: displayHex(colors[1]) }),
+                    actions: [
+                        {
+                            id: "swap-colors",
+                            title: t("swapColorsAction"),
+                            style: "secondary",
+                            onAction: () => setInput(`${displayHex(colors[1])} ${displayHex(colors[0])}`)
+                        }
+                    ]
+                }
+            }
+            : {})
     }, sections);
 }
 export const commands = {

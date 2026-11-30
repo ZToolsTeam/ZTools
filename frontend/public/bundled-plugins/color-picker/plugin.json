@@ -32,7 +32,14 @@
     "rgb",
     "hsl",
     "oklch",
-    "调色板"
+    "调色板",
+    "取色",
+    "配色",
+    "颜色转换",
+    "色值",
+    "颜色代码",
+    "对比度",
+    "十六进制颜色"
   ],
   "features": [
     {
@@ -79,7 +86,11 @@
         "cmyk",
         "wcag",
         "contrast",
-        "palette"
+        "palette",
+        "color picker",
+        "color converter",
+        "swatch",
+        "colour"
       ],
       "features": {
         "convert-color": {

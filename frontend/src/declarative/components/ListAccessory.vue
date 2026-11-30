@@ -9,7 +9,7 @@
   >
     <div class="decl-acc-progress-fill" :style="{ width: `${Math.max(6, progressValue)}%`, backgroundColor: 'var(--rc-text-muted)' }" />
   </div>
-  <span v-else-if="hasTag" class="decl-acc decl-acc-tag" :style="tagStyle">{{ displayText(tagText) }}</span>
+  <span v-else-if="hasTag" class="decl-acc decl-acc-tag" :style="tagStyle" :title="displayText(tagText)">{{ displayText(tagText) }}</span>
   <span v-else-if="hasText" class="decl-acc decl-acc-text" :title="displayText(textValue)">{{ displayText(textValue) }}</span>
 </template>
 

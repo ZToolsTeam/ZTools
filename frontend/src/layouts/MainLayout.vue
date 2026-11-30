@@ -195,7 +195,7 @@ useKeymap(KEYMAP_SCOPES.GLOBAL, {
     <!-- 底部动作栏：左侧当前可执行动作，右侧全局快捷键；按平台显示 ⌘ / Ctrl -->
     <footer v-if="!isDeclarativeView" class="action-bar select-none">
       <div class="flex items-center gap-4">
-        <span v-if="showCardActions" class="action-hint is-primary">
+        <span v-if="showCardActions && uiStore.isGridFocused" class="action-hint is-primary">
           {{ t('common.open') }}
           <ShortcutKeys combo="Enter" />
         </span>

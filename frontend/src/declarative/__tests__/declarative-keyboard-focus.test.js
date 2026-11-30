@@ -514,7 +514,7 @@ describe("ActionPanel.Submenu", () => {
     const input = searchInput(wrapper);
     input.focus();
     // 主动作「复制结果」与次动作「复制公式」已在底栏露出，面板按钮只计收起的 2 个子菜单动作
-    expect(wrapper.text()).toContain("动作面板 (2)");
+    expect(wrapper.text()).toContain("更多操作 (2)");
 
     press(input, "Enter", { metaKey: true });
     await flush();

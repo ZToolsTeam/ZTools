@@ -122,7 +122,13 @@ export function useDeclarativeStack(initialRoot, options = {}) {
   // 当前 Toast：与 Raycast 一致，同一时间只显示一条，新提示替换旧提示（避免加载提示叠在一起）
   const toasts = ref([]);
   const TOAST_AUTO_HIDE_MS = 3000;
+  const TOAST_FAILURE_AUTO_HIDE_MS = 5000;
   let toastTimer = null;
+  let activeToastId = null;
+  let activeToastStyle = null;
+  let toastPaused = false;
+  let toastRemainingMs = 0;
+  let toastStartedAt = 0;
 
   function clearToastTimer() {
     if (toastTimer) {
@@ -131,14 +137,44 @@ export function useDeclarativeStack(initialRoot, options = {}) {
     }
   }
 
-  // ANIMATED（加载中）一直显示，直到插件 hide 或被新提示替换；其余样式 3 秒后自动消失
-  function scheduleToastHide(id, style) {
+  function getToastDuration(style) {
+    return style === "FAILURE" ? TOAST_FAILURE_AUTO_HIDE_MS : TOAST_AUTO_HIDE_MS;
+  }
+
+  // ANIMATED（加载中）一直显示，直到插件 hide 或被新提示替换；失败提示 5 秒、其余 3 秒后自动消失；悬停时暂停计时
+  function scheduleToastHide(id, style, customDelayMs) {
     clearToastTimer();
-    if (style === "ANIMATED") return;
+    activeToastId = id;
+    activeToastStyle = style;
+    if (style === "ANIMATED") {
+      toastRemainingMs = 0;
+      return;
+    }
+    const delay = typeof customDelayMs === "number" ? Math.max(0, customDelayMs) : getToastDuration(style);
+    toastRemainingMs = delay;
+    if (toastPaused) return;
+    toastStartedAt = Date.now();
     toastTimer = setTimeout(() => {
       toastTimer = null;
       hideToast(id);
-    }, TOAST_AUTO_HIDE_MS);
+    }, delay);
+  }
+
+  function pauseToastTimer() {
+    if (toastPaused) return;
+    toastPaused = true;
+    if (toastTimer) {
+      const elapsed = Math.max(0, Date.now() - toastStartedAt);
+      toastRemainingMs = Math.max(0, toastRemainingMs - elapsed);
+      clearToastTimer();
+    }
+  }
+
+  function resumeToastTimer() {
+    if (!toastPaused) return;
+    toastPaused = false;
+    if (!activeToastId || activeToastStyle === "ANIMATED" || toasts.value.length === 0) return;
+    scheduleToastHide(activeToastId, activeToastStyle, toastRemainingMs);
   }
 
   let toastSeq = 0;
@@ -175,7 +211,13 @@ export function useDeclarativeStack(initialRoot, options = {}) {
     const idx = toasts.value.findIndex((t) => t.id === id);
     if (idx !== -1) {
       toasts.value.splice(idx, 1);
-      if (toasts.value.length === 0) clearToastTimer();
+      if (toasts.value.length === 0) {
+        clearToastTimer();
+        activeToastId = null;
+        activeToastStyle = null;
+        toastPaused = false;
+        toastRemainingMs = 0;
+      }
     }
   }
 
@@ -478,6 +520,8 @@ export function useDeclarativeStack(initialRoot, options = {}) {
     currentLevel,
     toasts,
     showToast,
+    pauseToastTimer,
+    resumeToastTimer,
     push,
     pop,
     clear,

@@ -325,7 +325,7 @@ describe("底栏动作", () => {
     expect(log).toEqual(["toggle"]);
   });
 
-  it("[边界] 详情切换动作没声明快捷键时不放到底栏左侧，只在动作面板里", async () => {
+  it("[边界] 详情切换动作没声明快捷键时不放到底栏左侧", async () => {
     const wrapper = mountView(() =>
       List({}, [
         List.Item({
@@ -334,6 +334,7 @@ describe("底栏动作", () => {
           actions: ActionPanel({}, [
             Action({ title: "打开", onAction: () => {} }),
             Action({ title: "复制", onAction: () => {} }),
+            Action({ title: "编辑", onAction: () => {} }),
             Action({ title: "Toggle Details", onAction: () => {} })
           ])
         })

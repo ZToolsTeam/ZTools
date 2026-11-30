@@ -6,12 +6,14 @@
       <input
         ref="searchInputRef"
         data-decl-role="search-input"
-        :value="descriptor.props?.searchText ?? localSearchText"
+        :value="isSearchComposing ? localSearchText : (descriptor.props?.searchText ?? localSearchText)"
         type="text"
         :placeholder="descriptor.props?.searchBarPlaceholder || t('declarative.list.searchPlaceholder')"
         :aria-label="descriptor.props?.searchBarPlaceholder || t('declarative.list.searchAriaLabel')"
         class="flex-1 min-w-[140px] bg-transparent text-sm text-[var(--rc-text-primary)] placeholder:text-[var(--rc-text-faint)] outline-none"
         @input="handleSearchInput"
+        @compositionstart="handleSearchCompositionStart"
+        @compositionend="handleSearchCompositionEnd"
         @mousedown="markSearchEditMode"
         @click="markSearchEditMode"
         @keydown.down="handleSearchVertical($event, 1)"
@@ -314,7 +316,7 @@
               @mousedown="keepSearchFocus"
               @click="selectItem(item, true)"
               @dblclick="emit('trigger-primary', item)"
-              @contextmenu.prevent="handleContextMenu(item)"
+              @contextmenu.prevent="handleContextMenu(item, $event)"
             >
               <!-- 左侧选中标记（与悬浮条一致的小方块）、复选框、图标与文本 -->
               <div class="flex items-center gap-2 min-w-0 flex-1 overflow-hidden pr-2">
@@ -332,10 +334,14 @@
                   :class="selectedItem === item ? 'text-[var(--rc-text-primary)]' : 'text-[var(--rc-text-muted)]'"
                 />
                 <div class="flex flex-col justify-center min-w-0 flex-1 overflow-hidden">
-                  <span class="truncate font-medium text-[var(--rc-text-primary)] leading-snug text-[length:var(--rc-fs-body)]">{{ displayText(item.props?.title) }}</span>
+                  <span
+                    class="truncate font-medium text-[var(--rc-text-primary)] leading-snug text-[length:var(--rc-fs-body)]"
+                    :title="displayText(item.props?.title)"
+                  >{{ displayText(item.props?.title) }}</span>
                   <span
                     v-if="item.props?.subtitle"
                     class="text-[length:var(--rc-fs-caption)] text-[var(--rc-text-muted)] truncate leading-tight"
+                    :title="displayText(item.props.subtitle)"
                   >
                     {{ displayText(item.props.subtitle) }}
                   </span>
@@ -343,9 +349,27 @@
               </div>
 
               <!-- 右侧 Accessories：与右栏明细共用同一组件 -->
-              <div v-if="item.props?.accessories?.length" class="flex items-center gap-1.5 flex-shrink-0">
+              <div v-if="item.props?.accessories?.length" class="flex items-center gap-1.5 flex-shrink-0 max-w-[45%] overflow-hidden">
                 <ListAccessory v-for="(acc, aIdx) in item.props.accessories" :key="aIdx" :accessory="acc" />
               </div>
+
+              <!-- 行尾更多操作按钮（Hover / 选中态显现，小白零门槛触发就地动作面板） -->
+              <button
+                v-if="hasRowActions(item)"
+                type="button"
+                data-decl-row-more
+                class="decl-row-more-btn flex-shrink-0 ml-1"
+                :title="rowMoreTitle"
+                :aria-label="rowMoreTitle"
+                @mousedown.stop.prevent
+                @click.stop="handleRowMoreClick(item, $event)"
+              >
+                <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                  <circle cx="3" cy="8" r="1.25" />
+                  <circle cx="8" cy="8" r="1.25" />
+                  <circle cx="13" cy="8" r="1.25" />
+                </svg>
+              </button>
             </div>
           </div>
 
@@ -389,6 +413,7 @@
 
         <!-- 右栏可勾选、带单色体积进度条的明细列表 -->
         <div
+          ref="subListScrollRef"
           class="flex-1 overflow-y-auto declarative-scrollbar p-2 space-y-0.5"
           role="listbox"
           :aria-label="cleanUiText(subListData.title) || t('declarative.list.detailsAriaLabel')"
@@ -409,7 +434,7 @@
             @mousedown="keepSearchFocus"
             @click="selectSubItem(fItem, true)"
             @dblclick="emit('trigger-primary', fItem)"
-            @contextmenu.prevent="handleSubContextMenu(fItem)"
+            @contextmenu.prevent="handleSubContextMenu(fItem, $event)"
           >
             <!-- 左侧选中标记 + 复选框/线性锁图标 + 标题与副标题 -->
             <div class="flex items-center gap-2.5 min-w-0 flex-1 overflow-hidden pr-3">
@@ -435,10 +460,14 @@
                 :class="selectedSubItem === fItem ? 'text-[var(--rc-text-primary)]' : 'text-[var(--rc-text-muted)]'"
               />
               <div class="flex flex-col justify-center min-w-0 flex-1 overflow-hidden">
-                <span class="truncate font-medium text-[var(--rc-text-primary)] leading-snug text-[length:var(--rc-fs-body)]">{{ displayText(fItem.props?.title) }}</span>
+                <span
+                  class="truncate font-medium text-[var(--rc-text-primary)] leading-snug text-[length:var(--rc-fs-body)]"
+                  :title="displayText(fItem.props?.title)"
+                >{{ displayText(fItem.props?.title) }}</span>
                 <span
                   v-if="fItem.props?.subtitle"
                   class="text-[length:var(--rc-fs-caption)] text-[var(--rc-text-muted)] truncate leading-tight"
+                  :title="displayText(fItem.props.subtitle)"
                 >
                   {{ displayText(fItem.props.subtitle) }}
                 </span>
@@ -446,9 +475,27 @@
             </div>
 
             <!-- 右侧 Accessories：与左栏共用同一组件 -->
-            <div v-if="fItem.props?.accessories?.length" class="flex items-center gap-2 flex-shrink-0">
+            <div v-if="fItem.props?.accessories?.length" class="flex items-center gap-2 flex-shrink-0 max-w-[45%] overflow-hidden">
               <ListAccessory v-for="(acc, aIdx) in fItem.props.accessories" :key="aIdx" :accessory="acc" />
             </div>
+
+            <!-- 行尾更多操作按钮（Hover / 选中态显现） -->
+            <button
+              v-if="hasRowActions(fItem)"
+              type="button"
+              data-decl-row-more
+              class="decl-row-more-btn flex-shrink-0 ml-1"
+              :title="rowMoreTitle"
+              :aria-label="rowMoreTitle"
+              @mousedown.stop.prevent
+              @click.stop="handleSubRowMoreClick(fItem, $event)"
+            >
+              <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                <circle cx="3" cy="8" r="1.25" />
+                <circle cx="8" cy="8" r="1.25" />
+                <circle cx="13" cy="8" r="1.25" />
+              </svg>
+            </button>
           </div>
 
           <DeclEmptyState
@@ -467,8 +514,10 @@
         class="w-[52%] min-h-0 border-l border-[var(--rc-border)] overflow-hidden flex flex-col bg-[var(--rc-surface-subtle)]"
       >
         <DetailRenderer
+          ref="listDetailRef"
           :descriptor="selectedItem.props.detail"
           :is-list-detail="true"
+          :item-key="getItemKey(selectedItem)"
           :actions="activeActions"
           @trigger-action="act => emit('trigger-action', act)"
           @open-action-panel="emit('open-action-panel')"
@@ -488,9 +537,18 @@ import DeclCheckbox from "./DeclCheckbox.vue";
 import DeclEmptyState from "./DeclEmptyState.vue";
 import ListAccessory from "./ListAccessory.vue";
 import { cleanUiText, displayText } from "../uiText.js";
+import { SHELL_SHORTCUTS } from "@/utils/shellShortcuts.js";
+import { shortcutLabel } from "@/utils/platform.js";
 import { useAppI18n } from "@/i18n";
 
-const { t } = useAppI18n();
+const { t, locale } = useAppI18n();
+
+const rowMoreTitle = computed(() => {
+  void locale.value;
+  return SHELL_SHORTCUTS.ACTION_PANEL
+    ? t("declarative.list.moreActionsTitle", { shortcut: shortcutLabel(SHELL_SHORTCUTS.ACTION_PANEL) })
+    : t("declarative.list.moreActionsTitleNoShortcut");
+});
 
 const props = defineProps({
   descriptor: {
@@ -522,7 +580,10 @@ async function runGlobalAction(act) {
 
 const searchInputRef = ref(null);
 const listScrollRef = ref(null);
+const subListScrollRef = ref(null);
+const listDetailRef = ref(null);
 const localSearchText = ref("");
+const isSearchComposing = ref(false);
 const selectedItem = ref(null);
 const selectedSubItem = ref(null);
 // 布局二（左导航 + 右可勾选明细）键盘焦点所在栏：'sub' 右栏明细（默认）/ 'nav' 左栏导航
@@ -692,16 +753,49 @@ function handleSearchVertical(e, step) {
   else focusPrevItem();
 }
 
-/** 搜索框里按 ← / →：处于列表键盘浏览态或光标已在最左（或最右）边缘时切换左右栏，否则照常移动光标 */
+function hasActionNode(node) {
+  if (!node || typeof node !== "object") return false;
+  if (node.type === "Action" || (typeof node.type === "string" && node.type.startsWith("Action."))) {
+    return true;
+  }
+  if (Array.isArray(node.children)) {
+    return node.children.some((child) => hasActionNode(child));
+  }
+  return false;
+}
+
+const listHasActions = computed(() => hasActionNode(props.descriptor.props?.actions));
+
+function hasRowActions(item) {
+  return Boolean(hasActionNode(item?.props?.actions) || listHasActions.value);
+}
+
+/** 布局一右侧 Detail 面板获焦，支持 ↑/↓/PageUp/PageDown 滚动 */
+function focusListDetail() {
+  if (subListData.value) return false;
+  if (!props.descriptor.props?.isShowingDetail || !selectedItem.value?.props?.detail) return false;
+  const el = listDetailRef.value?.getScrollElement?.();
+  if (!el) return false;
+  listDetailRef.value?.focusScroll?.();
+  return true;
+}
+
+/** 搜索框里按 ← / →：处于列表键盘浏览态或光标已在最左（或最右）边缘时切换左右栏或切入 Detail 滚动，否则照常移动光标 */
 function handleSearchArrow(e, pane) {
-  if (!hasNavPane.value || e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || e.isComposing || e.keyCode === 229) return;
+  if (e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || e.isComposing || e.keyCode === 229) return;
   const el = e.target;
   const len = typeof el?.value === "string" ? el.value.length : 0;
   const start = el?.selectionStart ?? 0;
   const end = el?.selectionEnd ?? 0;
   const atEdge = pane === "nav" ? start === 0 && end === 0 : start === len && end === len;
   if (inputMode.value !== "keyboard" && !atEdge) return;
-  if (setActivePane(pane)) e.preventDefault();
+  if (hasNavPane.value) {
+    if (setActivePane(pane)) e.preventDefault();
+    return;
+  }
+  if (pane === "sub" && focusListDetail()) {
+    e.preventDefault();
+  }
 }
 
 /** 点列表行不夺走搜索框焦点，否则之后的打字与快捷键都落空 */
@@ -908,15 +1002,32 @@ function isCodeLikeValue(value) {
   return !/[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/.test(text);
 }
 
-function handleSearchInput(e) {
-  inputMode.value = "pointer";
-  const val = e.target.value;
-  localSearchText.value = val;
+function dispatchSearchTextChange(val) {
   if (props.descriptor.props?.onSearchTextChange) {
     // 插件按搜索词重新生成结果：结果到来时选中第一项，而不是停在旧的示例 / 规则行上
     pendingResetToFirst = true;
     props.descriptor.props.onSearchTextChange(val);
   }
+}
+
+function handleSearchCompositionStart() {
+  isSearchComposing.value = true;
+}
+
+function handleSearchCompositionEnd(e) {
+  isSearchComposing.value = false;
+  const val = e?.target?.value ?? localSearchText.value;
+  localSearchText.value = val;
+  dispatchSearchTextChange(val);
+}
+
+function handleSearchInput(e) {
+  inputMode.value = "pointer";
+  const val = e.target.value;
+  localSearchText.value = val;
+  // 中文 IME 组字期间不触发搜索回调、不重置选中项，等 compositionend 后统一派发一次
+  if (isSearchComposing.value || e.isComposing) return;
+  dispatchSearchTextChange(val);
 }
 
 function currentSearchValue() {
@@ -1035,6 +1146,9 @@ function selectItem(item, invokeOnSelect = false, { silent = false } = {}) {
     emit("select", item);
     emit("action-panel-change", item?.props?.actions || props.descriptor.props?.actions);
   }
+  if (nextKey && nextKey !== prevKey && subListScrollRef.value) {
+    subListScrollRef.value.scrollTop = 0;
+  }
   if (!silent && nextKey && nextKey !== prevKey && typeof props.descriptor.props?.onSelectionChange === "function") {
     try {
       props.descriptor.props.onSelectionChange(item?.id ?? item?.props?.id ?? nextKey);
@@ -1054,14 +1168,40 @@ function selectSubItem(fItem, activate = false) {
   emit("action-panel-change", fItem?.props?.actions || props.descriptor.props?.actions);
 }
 
-function handleSubContextMenu(fItem) {
-  selectSubItem(fItem, true);
-  emit("open-action-panel", fItem);
+function getPointerAnchor(e) {
+  if (e && typeof e.clientX === "number" && typeof e.clientY === "number") {
+    return { x: e.clientX, y: e.clientY };
+  }
+  return null;
 }
 
-function handleContextMenu(item) {
+function getButtonAnchor(e) {
+  const btn = e?.currentTarget;
+  if (btn && typeof btn.getBoundingClientRect === "function") {
+    const rect = btn.getBoundingClientRect();
+    return { x: rect.right, y: rect.bottom + 4 };
+  }
+  return getPointerAnchor(e);
+}
+
+function handleSubContextMenu(fItem, e) {
+  selectSubItem(fItem, true);
+  emit("open-action-panel", fItem, getPointerAnchor(e));
+}
+
+function handleContextMenu(item, e) {
   selectItem(item, true);
-  emit("open-action-panel", item);
+  emit("open-action-panel", item, getPointerAnchor(e));
+}
+
+function handleRowMoreClick(item, e) {
+  selectItem(item, true);
+  emit("open-action-panel", item, getButtonAnchor(e));
+}
+
+function handleSubRowMoreClick(fItem, e) {
+  selectSubItem(fItem, true);
+  emit("open-action-panel", fItem, getButtonAnchor(e));
 }
 
 function focusNextItem() {
@@ -1332,7 +1472,6 @@ watch(flatItems, (items) => {
           emit("select", matchedByKey);
           emit("action-panel-change", matchedByKey?.props?.actions || props.descriptor.props?.actions);
         }
-        scrollToSelected();
         return;
       }
     }
@@ -1380,7 +1519,6 @@ watch(subListItems, (items) => {
     const matched = items.find((it) => getItemKey(it) === currKey);
     if (matched) {
       selectSubItem(matched);
-      scrollToSelectedSub();
       return;
     }
   }
@@ -1402,6 +1540,7 @@ defineExpose({
   getSelectedItem: () => (subListData.value && !isNavPaneActive.value ? selectedSubItem.value || selectedItem.value : selectedItem.value),
   getActivePane: () => (isNavPaneActive.value ? "nav" : "sub"),
   setActivePane,
+  focusListDetail,
   toggleItemCheck,
   focusSearch: () => searchInputRef.value?.focus(),
   hasSearchText,
@@ -1446,9 +1585,45 @@ defineExpose({
   font-weight: 500;
 }
 
-/* 选中项所在栏没有键盘焦点（布局二另一栏）：保留位置但弱化，不和当前栏的选中项抢 */
+/* 选中项所在栏没有键盘焦点（布局二另一栏）：保留位置但弱化，暗色下降低透明度不和当前栏抢高亮 */
 .decl-row.is-selected.is-dim {
-  background: var(--rc-surface-hover);
+  background: color-mix(in srgb, var(--rc-surface-hover) 55%, transparent);
+  color: var(--rc-text-secondary);
+  font-weight: 400;
+}
+
+/* 行尾更多操作按钮（⋯）：静态隐藏零噪音，Hover 或选中态平滑显现 */
+.decl-row-more-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--rc-radius-sm);
+  border: 0;
+  background: transparent;
+  color: var(--rc-text-muted);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.decl-row:hover .decl-row-more-btn,
+.decl-row.is-selected .decl-row-more-btn,
+.decl-row-more-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.is-keyboard-nav .decl-row:not(.is-selected):hover .decl-row-more-btn {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.decl-row-more-btn:hover {
+  background: var(--rc-surface-active);
+  color: var(--rc-text-primary);
 }
 
 /* 选中标记：与悬浮条 .launcher-marker 相同的小方块与间距（距行左边 8px、到右侧内容 12px），未选中时透明占位 */

@@ -40,7 +40,7 @@ export function MemoForm({ memo, initialTitle = '', onSave }) {
             Action.SubmitForm({ title: t('saveAction'), icon: Icon.Check, onSubmit: submit })
         ])
     }, [
-        Form.TextField({ id: 'title', title: t('fieldTitleLabel'), placeholder: t('fieldTitlePlaceholder'), value: title, error, onChange: (v) => { setTitle(v); setError(undefined); } }),
+        Form.TextField({ id: 'title', title: t('fieldTitleLabel'), placeholder: t('fieldTitlePlaceholder'), value: title, error, autoFocus: true, onChange: (v) => { setTitle(v); setError(undefined); } }),
         Form.TextArea({ id: 'content', title: t('fieldContentLabel'), placeholder: t('fieldContentPlaceholder'), value: content, onChange: (v) => { setContent(v); setError(undefined); } }),
         Form.TextField({ id: 'tag', title: t('fieldTagLabel'), placeholder: t('fieldTagPlaceholder'), value: tag, onChange: (v) => setTag(v) })
     ]);
@@ -272,7 +272,7 @@ export default function MemoCommand() {
     const filtered = filterMemos(memos, searchText);
     const query = searchText.trim();
     const globalActions = ActionPanel({ title: t('panelMemoTitle') }, [
-        Action({ title: t('newMemoAction'), icon: Icon.Plus, onAction: () => openCreate(query) })
+        Action({ title: t('newMemoAction'), icon: Icon.Plus, shortcut: { modifiers: ['ctrl'], key: 'n' }, onAction: () => openCreate(query) })
     ]);
     const items = filtered.length > 0
         ? filtered.map((item) => List.Item({
@@ -288,11 +288,11 @@ export default function MemoCommand() {
             actions: ActionPanel({ title: item.title }, [
                 Action({ title: t('copyContentAction'), icon: Icon.Clipboard, onAction: () => copyText(item.content, t('noContentError'), t('copiedContentToast')) }),
                 Action({ title: t('pasteContentAction'), icon: Icon.ArrowRight, shortcut: { modifiers: ['ctrl'], key: 'return' }, onAction: () => pasteText(item.content, t('noContentError'), t('pastedContentToast')) }),
-                Action({ title: item.pinned ? t('unpinMemoAction') : t('pinMemoAction'), icon: Icon.Pin, onAction: () => togglePin(item) }),
-                Action({ title: t('editMemoAction'), icon: Icon.Pencil, onAction: () => openEdit(item) }),
+                Action({ title: item.pinned ? t('unpinMemoAction') : t('pinMemoAction'), icon: Icon.Pin, shortcut: { modifiers: ['ctrl'], key: 'p' }, onAction: () => togglePin(item) }),
+                Action({ title: t('editMemoAction'), icon: Icon.Pencil, shortcut: { modifiers: ['ctrl'], key: 'e' }, onAction: () => openEdit(item) }),
                 // 「新建便签」只放在 List 级：客户端会以「全局操作」附在每条便签的动作后面，这里不再重复
                 Action({ title: t('copyTitleAction'), icon: Icon.Clipboard, onAction: () => copyText(item.title, t('noTitleError'), t('copiedTitleToast')) }),
-                Action({ title: t('deleteMemoAction'), icon: Icon.Trash, onAction: () => remove(item) })
+                Action({ title: t('deleteMemoAction'), icon: Icon.Trash, style: Action.Style.Destructive, shortcut: { modifiers: ['ctrl'], key: 'backspace' }, onAction: () => remove(item) })
             ])
         }))
         : [
@@ -311,6 +311,18 @@ export default function MemoCommand() {
         searchBarPlaceholder: t('searchPlaceholder'),
         searchText,
         onSearchTextChange: setSearchText,
+        filterBar: {
+            actions: [
+                {
+                    id: 'new-memo',
+                    label: t('newMemoAction'),
+                    title: t('newMemoAction'),
+                    icon: Icon.Plus,
+                    style: 'primary',
+                    onAction: () => openCreate(query)
+                }
+            ]
+        },
         actions: globalActions,
         children: [
             List.Section({

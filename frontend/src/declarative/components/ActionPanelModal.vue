@@ -2,10 +2,18 @@
   <div
     v-if="visible"
     class="action-panel-scrim"
-    :class="`is-${placement}`"
+    :class="isAnchored ? 'is-anchored' : `is-${placement}`"
     @click.self="emit('close')"
   >
-    <div ref="panelRef" class="action-panel" role="dialog" aria-modal="true" :aria-label="t('declarative.actionPanel.dialogLabel')" @keydown.stop="handleKeyDown">
+    <div
+      ref="panelRef"
+      class="action-panel"
+      :style="anchoredPanelStyle"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="t('declarative.actionPanel.dialogLabel')"
+      @keydown.stop="handleKeyDown"
+    >
       <!-- 搜索框 -->
       <div class="action-panel-search">
         <label for="action-panel-query" class="sr-only">{{ t('declarative.actionPanel.searchLabel') }}</label>
@@ -109,6 +117,11 @@ const props = defineProps({
   reservedCombos: {
     type: Object,
     default: undefined
+  },
+  /** 可选就地弹出锚点坐标（右键或行尾 ⋯ 按钮触发）；为 null 时走 placement 定位 */
+  anchor: {
+    type: Object,
+    default: null
   }
 });
 
@@ -201,6 +214,70 @@ function selectAt(idx) {
 }
 const panelRef = ref(null);
 const searchInputRef = ref(null);
+
+const ANCHOR_MARGIN = 12;
+const DEFAULT_PANEL_WIDTH = 400;
+const DEFAULT_PANEL_HEIGHT = 360;
+
+const isAnchored = computed(
+  () =>
+    Boolean(props.anchor) &&
+    typeof props.anchor.x === "number" &&
+    Number.isFinite(props.anchor.x) &&
+    typeof props.anchor.y === "number" &&
+    Number.isFinite(props.anchor.y)
+);
+
+function computeAnchoredPosition(anchor) {
+  if (!anchor) return null;
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+  const rect = panelRef.value?.getBoundingClientRect?.();
+  const panelW =
+    rect && rect.width > 0
+      ? rect.width
+      : Math.min(DEFAULT_PANEL_WIDTH, Math.max(200, vw - ANCHOR_MARGIN * 2));
+  const panelH =
+    rect && rect.height > 0
+      ? rect.height
+      : Math.min(DEFAULT_PANEL_HEIGHT, Math.max(160, vh - ANCHOR_MARGIN * 2));
+
+  let left = anchor.x;
+  let top = anchor.y;
+
+  if (left + panelW > vw - ANCHOR_MARGIN) {
+    left = Math.max(ANCHOR_MARGIN, Math.min(anchor.x - panelW, vw - panelW - ANCHOR_MARGIN));
+  }
+  if (left < ANCHOR_MARGIN) left = ANCHOR_MARGIN;
+
+  if (top + panelH > vh - ANCHOR_MARGIN) {
+    top = Math.max(ANCHOR_MARGIN, Math.min(anchor.y - panelH, vh - panelH - ANCHOR_MARGIN));
+  }
+  if (top < ANCHOR_MARGIN) top = ANCHOR_MARGIN;
+
+  return { left: Math.round(left), top: Math.round(top) };
+}
+
+const measuredAnchoredPos = ref(null);
+
+function updateAnchoredPosition() {
+  if (!props.visible || !isAnchored.value) {
+    measuredAnchoredPos.value = null;
+    return;
+  }
+  measuredAnchoredPos.value = computeAnchoredPosition(props.anchor);
+}
+
+const anchoredPanelStyle = computed(() => {
+  if (!isAnchored.value) return undefined;
+  const pos = measuredAnchoredPos.value || computeAnchoredPosition(props.anchor);
+  if (!pos) return undefined;
+  return {
+    position: "fixed",
+    left: `${pos.left}px`,
+    top: `${pos.top}px`
+  };
+});
 
 // 记录已处理的事件对象，防止窗口捕获阶段 keymap 与面板根节点 @keydown 重复执行两次
 const handledEvents = new WeakSet();
@@ -404,8 +481,8 @@ const unregisterKeymap = registerKeyHandler(
 );
 
 watch(
-  () => props.visible,
-  (val) => {
+  () => [props.visible, props.anchor],
+  ([val]) => {
     if (val) {
       lastPointerPos = { x: null, y: null };
       lockedPointerPos = null;
@@ -413,9 +490,11 @@ watch(
       query.value = "";
       selectAt(0);
       nextTick(() => {
+        updateAnchoredPosition();
         searchInputRef.value?.focus();
       });
     } else {
+      measuredAnchoredPos.value = null;
       unregisterKeymap.deactivate();
       itemRefs.clear();
     }
@@ -467,6 +546,10 @@ function executeAction(action) {
   align-items: flex-end;
   justify-content: flex-end;
   padding: 0 14px 54px;
+}
+.action-panel-scrim.is-anchored {
+  display: block;
+  background: transparent;
 }
 .action-panel {
   width: 400px;

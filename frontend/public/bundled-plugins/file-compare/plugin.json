@@ -31,7 +31,14 @@
     "对比",
     "比较",
     "compare",
-    "差异"
+    "差异",
+    "文本对比",
+    "文件对比",
+    "找不同",
+    "比对文本",
+    "对比差异",
+    "代码对比",
+    "文档对比"
   ],
   "category": [
     "开发工具"
@@ -47,7 +54,12 @@
         "compare",
         "text diff",
         "patch",
-        "unified diff"
+        "unified diff",
+        "file compare",
+        "compare text",
+        "differences",
+        "compare files",
+        "merge"
       ],
       "screenshots": [
         {

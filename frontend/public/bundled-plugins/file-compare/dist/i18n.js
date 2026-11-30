@@ -30,7 +30,7 @@ const MESSAGES = {
         readClipboardFailed: '读取剪贴板失败',
         pickLeftFileTitle: '选择左侧（原文）文件',
         pickRightFileTitle: '选择右侧（新文）文件',
-        actionEditTexts: '编辑两段文本…',
+        actionEditTexts: '编辑对比文本',
         actionPasteLeft: '剪贴板内容设为左侧',
         actionPasteRight: '剪贴板内容设为右侧',
         actionPickLeft: '选择文件作为左侧…',
@@ -68,9 +68,16 @@ const MESSAGES = {
         actionCopyHunk: '复制这一处差异',
         copiedHunkToast: '已复制这一处差异',
         navTitle: '文本对比',
-        searchPlaceholderResult: '按回车复制差异报告，{key} 查看更多操作',
-        searchPlaceholderIdle: '按回车开始，{key} 查看更多操作',
-        panelGlobalActions: '全局操作'
+        searchPlaceholderResult: '按回车复制差异报告，或点击行尾 ⋯ 查看更多操作',
+        searchPlaceholderIdle: '选择下方对比方式，或点击右上角按钮开始…',
+        panelGlobalActions: '全局操作',
+        barEditTexts: '编辑对比文本',
+        barPickFile: '选择文件',
+        barPickRight: '选择右侧文件',
+        barSummaryIdle: '支持粘贴文本、拖入文件或点击右侧按钮开始对比',
+        barSummaryOneSide: '已载入{side}：{name}，请补上另一侧',
+        barSummaryIdentical: '{left} ↔ {right} · 内容一致',
+        barSummaryDiff: '{left} ↔ {right} · 删除 {removed} 行，新增 {added} 行 · {hunks} 处差异'
     },
     'en-US': {
         sideLeft: 'Left',
@@ -140,9 +147,16 @@ const MESSAGES = {
         actionCopyHunk: 'Copy This Hunk',
         copiedHunkToast: 'Copied hunk',
         navTitle: 'Text Diff',
-        searchPlaceholderResult: 'Press Enter to copy diff report, {key} for more actions',
-        searchPlaceholderIdle: 'Press Enter to start, {key} for more actions',
-        panelGlobalActions: 'Global Actions'
+        searchPlaceholderResult: 'Press Enter to copy diff report, or click ⋯ for more actions',
+        searchPlaceholderIdle: 'Pick an option below or use the top bar to start comparing...',
+        panelGlobalActions: 'Global Actions',
+        barEditTexts: 'Edit Texts',
+        barPickFile: 'Select File',
+        barPickRight: 'Select Right File',
+        barSummaryIdle: 'Paste text, drop files, or use the buttons to start comparing',
+        barSummaryOneSide: 'Loaded {side}: {name}. Fill the other side to compare',
+        barSummaryIdentical: '{left} ↔ {right} · Identical',
+        barSummaryDiff: '{left} ↔ {right} · -{removed} / +{added} lines · {hunks} [[hunks:hunk|hunks]]'
     }
 };
 const rawT = createTranslator(MESSAGES, { defaultLocale: 'en-US' });

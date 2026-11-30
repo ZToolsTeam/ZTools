@@ -111,7 +111,7 @@ export function WifiQrForm({ onCreated }) {
             Action.SubmitForm({ title: t("wifiSubmit"), icon: Icon.Check, onSubmit: submit })
         ])
     }, [
-        Form.TextField({ id: "ssid", title: t("wifiSsidTitle"), placeholder: t("wifiSsidPlaceholder"), value: ssid, error, onChange: (v) => { setSsid(v); setError(undefined); } }),
+        Form.TextField({ id: "ssid", title: t("wifiSsidTitle"), placeholder: t("wifiSsidPlaceholder"), value: ssid, error, autoFocus: true, onChange: (v) => { setSsid(v); setError(undefined); } }),
         Form.PasswordField({ id: "password", title: t("wifiPassTitle"), placeholder: t("wifiPassPlaceholder"), value: password, error: passwordError, onChange: (v) => { setPassword(v); setPasswordError(undefined); } }),
         Form.Dropdown({ id: "security", title: t("wifiSecTitle"), value: security, onChange: (v) => { setSecurity(v === "WEP" || v === "nopass" ? v : "WPA"); setPasswordError(undefined); } }, [
             Form.Dropdown.Item({ title: "WPA / WPA2 / WPA3", value: "WPA" }),
@@ -217,8 +217,8 @@ export default function QrCodeCommand({ initialWifi = false } = {}) {
             : { ok: false, error: p.error, detail: List.Item.Detail({ markdown: "" }) };
     };
     const globalActions = [
-        Action({ title: t("fromClipboard"), icon: Icon.Clipboard, onAction: fromClipboard }),
-        Action({ title: t("openWifiForm"), icon: Icon.Shield, onAction: openWifiForm })
+        Action({ title: t("fromClipboard"), icon: Icon.Clipboard, shortcut: { modifiers: ["ctrl", "shift"], key: "v" }, onAction: fromClipboard }),
+        Action({ title: t("openWifiForm"), icon: Icon.Shield, shortcut: { modifiers: ["ctrl"], key: "n" }, onAction: openWifiForm })
     ];
     const sections = [];
     const text = searchText.trim();
@@ -234,12 +234,22 @@ export default function QrCodeCommand({ initialWifi = false } = {}) {
                     detail: p.detail,
                     actions: ActionPanel({ title: t("qrPanelTitle") }, [
                         Action({ title: t("copyQrImg"), icon: Icon.CopyClipboard, onAction: () => copyImage(text, level, true) }),
-                        Action({ title: t("saveToHistory"), icon: Icon.Star, onAction: async () => { await run(() => saveQrItem(newItem(text, level)), t("savedToHistoryToast")); } }),
-                        Action({ title: t("saveAsPng"), icon: Icon.Download, onAction: () => saveFile(text, level) }),
+                        Action({ title: t("saveToHistory"), icon: Icon.Star, shortcut: { modifiers: ["ctrl"], key: "p" }, onAction: async () => { await run(() => saveQrItem(newItem(text, level)), t("savedToHistoryToast")); } }),
+                        Action({ title: t("saveAsPng"), icon: Icon.Download, shortcut: { modifiers: ["ctrl"], key: "s" }, onAction: () => saveFile(text, level) }),
                         ...globalActions
                     ])
                 })
-                : List.Item({ id: "live-error", title: p.error, subtitle: t("liveErrorSub"), icon: Icon.ExclamationMark, detail: p.detail })
+                : List.Item({
+                    id: "live-error",
+                    title: p.error,
+                    subtitle: t("liveErrorSub"),
+                    icon: Icon.ExclamationMark,
+                    detail: List.Item.Detail({ markdown: t("liveErrorMd", { error: p.error }) }),
+                    actions: ActionPanel({ title: t("qrPanelTitle") }, [
+                        ...(level !== "L" ? [Action({ title: t("switchToLevelL"), icon: Icon.ArrowClockwise, onAction: () => setLevel("L") })] : []),
+                        Action({ title: t("clearInput"), icon: Icon.Trash, shortcut: { modifiers: ["ctrl"], key: "backspace" }, onAction: () => setSearchText("") })
+                    ])
+                })
         ]));
     }
     else {
@@ -263,11 +273,11 @@ export default function QrCodeCommand({ initialWifi = false } = {}) {
             detail: preview(it.content, it.level).detail,
             actions: ActionPanel({ title: it.title }, [
                 Action({ title: t("copyQrImg"), icon: Icon.CopyClipboard, onAction: () => copyImage(it.content, it.level, false) }),
-                Action({ title: t("copyTextAction"), icon: Icon.Clipboard, onAction: async () => { await Clipboard.copy(it.content); await showToast(Toast.Style.Success, t("copiedTextToast")); } }),
-                Action({ title: t("saveAsPng"), icon: Icon.Download, onAction: () => saveFile(it.content, it.level) }),
-                Action({ title: it.favorite ? t("unfavorite") : t("favorite"), icon: Icon.Star, onAction: async () => { await run(() => toggleFavoriteQrItem(it.id), ""); } }),
-                Action({ title: t("deleteAction"), icon: Icon.Trash, onAction: async () => { await run(() => deleteQrItem(it.id), t("deletedToast")); } }),
-                Action({ title: t("clearHistoryAction"), icon: Icon.Trash, onAction: clearAll })
+                Action({ title: t("copyTextAction"), icon: Icon.Clipboard, shortcut: { modifiers: ["ctrl", "shift"], key: "c" }, onAction: async () => { await Clipboard.copy(it.content); await showToast(Toast.Style.Success, t("copiedTextToast")); } }),
+                Action({ title: t("saveAsPng"), icon: Icon.Download, shortcut: { modifiers: ["ctrl"], key: "s" }, onAction: () => saveFile(it.content, it.level) }),
+                Action({ title: it.favorite ? t("unfavorite") : t("favorite"), icon: Icon.Star, shortcut: { modifiers: ["ctrl"], key: "p" }, onAction: async () => { await run(() => toggleFavoriteQrItem(it.id), ""); } }),
+                Action({ title: t("deleteAction"), icon: Icon.Trash, style: Action.Style.Destructive, shortcut: { modifiers: ["ctrl"], key: "backspace" }, onAction: async () => { await run(() => deleteQrItem(it.id), t("deletedToast")); } }),
+                Action({ title: t("clearHistoryAction"), icon: Icon.Trash, style: Action.Style.Destructive, onAction: clearAll })
             ])
         }))));
     }
@@ -300,6 +310,28 @@ export default function QrCodeCommand({ initialWifi = false } = {}) {
         searchBarPlaceholder: t("searchPlaceholder"),
         searchText,
         onSearchTextChange: (v) => setSearchText(v),
+        filterBar: {
+            actions: [
+                {
+                    id: "from-clipboard",
+                    label: t("fromClipboardBtn"),
+                    title: t("fromClipboard"),
+                    icon: Icon.Clipboard,
+                    style: "primary",
+                    onAction: () => {
+                        void fromClipboard();
+                    }
+                },
+                {
+                    id: "wifi-qr",
+                    label: t("wifiBtn"),
+                    title: t("openWifiForm"),
+                    icon: Icon.Shield,
+                    style: "secondary",
+                    onAction: openWifiForm
+                }
+            ]
+        },
         searchBarAccessory: List.Dropdown({ tooltip: t("ecTooltip"), value: level, onChange: (v) => setLevel(v) }, ["L", "M", "Q", "H"].map((l) => List.Dropdown.Item({ title: t("ecOption", { level: levelLabel(l) }), value: l }))),
         actions: ActionPanel({ title: t("qrPanelTitle") }, globalActions)
     }, sections);

@@ -811,9 +811,10 @@
       "popoutHintTitle": "Pressing Esc in a pop-out window only clears the search box",
       "primaryTitle": "Run primary action ({shortcut})",
       "secondaryTitle": "Run secondary action ({shortcut})",
-      "actionPanel": "Actions ({count})",
-      "actionPanelTitle": "Actions ({shortcut})",
-      "actionPanelTitleNoShortcut": "Actions"
+      "tertiaryTitle": "Run action ({shortcut})",
+      "actionPanel": "More ({count})",
+      "actionPanelTitle": "More ({shortcut})",
+      "actionPanelTitleNoShortcut": "More"
     },
     "empty": {
       "noContentTitle": "Nothing to Display",
@@ -881,7 +882,9 @@
       "selectAll": "Select all",
       "checkItem": "Toggle {title}",
       "detailsAriaLabel": "Details",
-      "lockedDefault": "Protected, cannot be selected"
+      "lockedDefault": "Protected, cannot be selected",
+      "moreActionsTitle": "More actions ({shortcut})",
+      "moreActionsTitleNoShortcut": "More actions"
     },
     "detail": {
       "loading": "Loading…"
@@ -1054,7 +1057,8 @@
     "invalidHostResult": "Host returned an invalid storage result",
     "conflictRetry": "Data is being modified by another window; please retry",
     "invalidHostContent": "Host returned invalid storage content",
-    "saveFailed": "Failed to save plugin data: {reason}"
+    "saveFailed": "Failed to save plugin data: {reason}",
+    "hostStorageUnavailable": "Local storage is temporarily unavailable; please reopen this plugin from the workspace or restart the app"
   },
   "secureStorage": {
     "unavailable": "System encrypted storage is currently unavailable",

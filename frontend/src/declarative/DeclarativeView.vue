@@ -182,6 +182,20 @@
           <span class="truncate max-w-[160px]">{{ resolveActionTitle(secondaryAction) }}</span>
         </RcButton>
 
+        <RcButton
+          v-if="visibleTertiaryAction"
+          :variant="isDestructiveAction(visibleTertiaryAction) ? 'danger' : 'secondary'"
+          size="sm"
+          class="decl-foot-btn"
+          :class="isDestructiveAction(visibleTertiaryAction) ? 'is-destructive' : 'is-neutral'"
+          :kbd="tertiaryShortcutCombo || undefined"
+          :title="tertiaryTitle"
+          data-decl-tertiary
+          @click="executeAction(visibleTertiaryAction)"
+        >
+          <span class="truncate max-w-[140px]">{{ resolveActionTitle(visibleTertiaryAction) }}</span>
+        </RcButton>
+
         <!-- 只有还有收起的动作时才显示；数量只计没在底栏露出的动作 -->
         <RcButton
           v-if="collapsedActionCount > 0"
@@ -193,7 +207,12 @@
           data-decl-action-panel
           @click="toggleActionPanel"
         >
-          <span>{{ t('declarative.footer.actionPanel', { count: collapsedActionCount }) }}</span>
+          <span class="inline-flex items-center gap-1">
+            <span>{{ t('declarative.footer.actionPanel', { count: collapsedActionCount }) }}</span>
+            <svg class="w-3 h-3 opacity-70 flex-shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 9.5L8 6l3.5 3.5" />
+            </svg>
+          </span>
         </RcButton>
       </div>
     </div>
@@ -204,6 +223,7 @@
       :actions="activeActions"
       :target-title="panelTargetTitle"
       :view-type="currentDescriptor?.type || 'List'"
+      :anchor="actionPanelAnchor"
       placement="corner"
       @close="closeActionPanel"
       @trigger="executeAction"
@@ -220,7 +240,7 @@
     </div>
 
     <!-- Toast 提示宿主 -->
-    <ToastOverlay :toasts="toasts" />
+    <ToastOverlay :toasts="toasts" @pause="pauseToastTimer" @resume="resumeToastTimer" />
   </div>
 </template>
 
@@ -332,6 +352,8 @@ const {
   currentDescriptor,
   toasts,
   showToast,
+  pauseToastTimer,
+  resumeToastTimer,
   push,
   pop,
   clear,
@@ -393,6 +415,11 @@ onUnmounted(() => {
 
 // 状态
 const actionPanelVisible = ref(false);
+const actionPanelAnchor = ref(null);
+const WIDE_FOOTER_MIN_WIDTH = 680;
+const containerWidth = ref(typeof window !== "undefined" ? window.innerWidth : 1024);
+const isWideFooter = computed(() => containerWidth.value >= WIDE_FOOTER_MIN_WIDTH);
+let rootResizeObserver = null;
 const isFileDragging = ref(false);
 let fileDragDepth = 0;
 const sessionInputPaths = new Set();
@@ -930,6 +957,32 @@ const secondaryShortcutCombo = computed(() => {
   return resolvedBindings.value.hintOf(secondaryAction.value) || "Ctrl+Enter";
 });
 
+const tertiaryAction = computed(() => {
+  if (isFormView.value || !secondaryAction.value) return null;
+  return (
+    directActions.value.find(
+      (act) =>
+        act !== primaryAction.value &&
+        act !== secondaryAction.value &&
+        act !== toggleDetailAction.value
+    ) || null
+  );
+});
+
+const visibleTertiaryAction = computed(() => (isWideFooter.value ? tertiaryAction.value : null));
+
+const tertiaryShortcutCombo = computed(() => {
+  if (!visibleTertiaryAction.value) return "";
+  return resolvedBindings.value.hintOf(visibleTertiaryAction.value) || "";
+});
+
+const tertiaryTitle = computed(() => {
+  if (!visibleTertiaryAction.value) return "";
+  return tertiaryShortcutCombo.value
+    ? t("declarative.footer.tertiaryTitle", { shortcut: tertiaryShortcutCombo.value })
+    : resolveActionTitle(visibleTertiaryAction.value);
+});
+
 const panelTargetTitle = computed(() => {
   const desc = currentDescriptor.value;
   const target = (actionPanelVisible.value && resolveItemInDescriptor(desc, actionPanelTarget.value)) || resolvedSelectedItem.value;
@@ -969,9 +1022,11 @@ const toggleDetailAction = computed(() => {
   );
 });
 
-// 收起在动作面板里的动作数量：不含已在底栏露出的主 / 次动作与详情切换
+// 收起在动作面板里的动作数量：不含已在底栏露出的主 / 次 / 第三动作与详情切换
 const collapsedActionCount = computed(() => {
-  const shown = new Set([primaryAction.value, secondaryAction.value, toggleDetailAction.value].filter(Boolean));
+  const shown = new Set(
+    [primaryAction.value, secondaryAction.value, visibleTertiaryAction.value, toggleDetailAction.value].filter(Boolean)
+  );
   return activeActions.value.filter((act) => !shown.has(act)).length;
 });
 
@@ -993,11 +1048,26 @@ function toggleActionPanel() {
     return;
   }
   actionPanelTarget.value = null;
+  actionPanelAnchor.value = null;
   actionPanelVisible.value = true;
 }
 
-function openActionPanel(target) {
-  actionPanelTarget.value = target && typeof target === "object" && typeof target.type === "string" ? target : null;
+function normalizeAnchor(raw) {
+  if (raw && typeof raw === "object" && typeof raw.x === "number" && Number.isFinite(raw.x) && typeof raw.y === "number" && Number.isFinite(raw.y)) {
+    return { x: raw.x, y: raw.y };
+  }
+  return null;
+}
+
+function openActionPanel(target, anchor = null) {
+  let item = target;
+  let resolvedAnchor = anchor;
+  if (target && typeof target === "object" && !target.type && ("item" in target || "anchor" in target)) {
+    item = target.item ?? null;
+    resolvedAnchor = target.anchor ?? null;
+  }
+  actionPanelTarget.value = item && typeof item === "object" && typeof item.type === "string" ? item : null;
+  actionPanelAnchor.value = normalizeAnchor(resolvedAnchor);
   actionPanelVisible.value = true;
 }
 
@@ -1028,12 +1098,47 @@ function scheduleFocusRestore() {
   nextTick(() => restoreViewFocus());
 }
 
+function syncContainerWidth() {
+  const el = rootRef.value;
+  if (el && typeof el.clientWidth === "number" && el.clientWidth > 0) {
+    containerWidth.value = el.clientWidth;
+  } else if (typeof window !== "undefined") {
+    containerWidth.value = window.innerWidth;
+  }
+}
+
 onMounted(() => {
   scheduleFocusRestore();
+  syncContainerWidth();
+  if (typeof ResizeObserver !== "undefined" && rootRef.value) {
+    rootResizeObserver = new ResizeObserver((entries) => {
+      const width = entries?.[0]?.contentRect?.width;
+      if (typeof width === "number" && width > 0) {
+        containerWidth.value = width;
+      }
+    });
+    rootResizeObserver.observe(rootRef.value);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("resize", syncContainerWidth);
+  }
+});
+
+onUnmounted(() => {
+  if (rootResizeObserver) {
+    rootResizeObserver.disconnect();
+    rootResizeObserver = null;
+  }
+  if (typeof window !== "undefined") {
+    window.removeEventListener("resize", syncContainerWidth);
+  }
 });
 
 watch(actionPanelVisible, (visible, wasVisible) => {
-  if (!visible) actionPanelTarget.value = null;
+  if (!visible) {
+    actionPanelTarget.value = null;
+    actionPanelAnchor.value = null;
+  }
   if (wasVisible && !visible) scheduleFocusRestore();
 });
 
@@ -1303,6 +1408,16 @@ function isFocusInWorkbenchField(e) {
   return Boolean(e?.target?.closest?.("[data-decl-field-id]"));
 }
 
+function tryToggleCheckableCurrentItem(e) {
+  if (actionPanelVisible.value || !isEventForThisView(e)) return false;
+  if (currentDescriptor.value?.type !== "List") return false;
+  if (isInteractiveControlTarget(e.target, rootRef.value)) return false;
+  const checkable = currentListHasCheckableTarget();
+  if (!checkable) return false;
+  listRendererRef.value?.toggleItemCheck?.(checkable);
+  return true;
+}
+
 // 统一分发器注册声明式舞台按键
 useKeymap(KEYMAP_SCOPES.DECLARATIVE, {
   'Ctrl+Enter': () => {
@@ -1328,12 +1443,12 @@ useKeymap(KEYMAP_SCOPES.DECLARATIVE, {
       closeActionPanel();
       return true;
     }
-    if (canGoBack.value) {
-      handleBack();
-      return true;
-    }
     if (listRendererRef.value?.hasSearchText?.()) {
       listRendererRef.value.clearSearch();
+      return true;
+    }
+    if (canGoBack.value) {
+      handleBack();
       return true;
     }
     if (props.isPopout) {
@@ -1375,7 +1490,8 @@ useKeymap(KEYMAP_SCOPES.DECLARATIVE, {
     if (actionPanelVisible.value || !isEventForThisView(e)) return false;
     if (inInput || currentDescriptor.value?.type !== "List") return false;
     if (isInteractiveControlTarget(e.target, rootRef.value)) return false;
-    return listRendererRef.value?.setActivePane?.("sub") === true;
+    if (listRendererRef.value?.setActivePane?.("sub") === true) return true;
+    return listRendererRef.value?.focusListDetail?.() === true;
   },
   'PageDown': (e) => {
     if (actionPanelVisible.value || !isEventForThisView(e)) return false;
@@ -1435,6 +1551,9 @@ useKeymap(KEYMAP_SCOPES.DECLARATIVE, {
     }
     return false;
   },
+  'Ctrl+Space': (e) => tryToggleCheckableCurrentItem(e),
+  'Alt+Space': (e) => tryToggleCheckableCurrentItem(e),
+  'Ctrl+Shift+Space': (e) => tryToggleCheckableCurrentItem(e),
   'Space': (e, { inInput }) => {
     if (actionPanelVisible.value || !isEventForThisView(e)) return false;
     if (isInteractiveControlTarget(e.target, rootRef.value)) {
@@ -1443,7 +1562,11 @@ useKeymap(KEYMAP_SCOPES.DECLARATIVE, {
     const declaredSpace = resolvedBindings.value.comboToAction.get("Space") || null;
     if (inInput) {
       // 搜索框为空时，空格用于勾选当前条目（布局二 / 三的可勾选列表）；有文字时照常输入空格
-      const emptySearch = currentDescriptor.value?.type === "List" && e.target?.tagName === "INPUT" && !e.target.value;
+      const emptySearch =
+        currentDescriptor.value?.type === "List" &&
+        e.target?.tagName === "INPUT" &&
+        e.target?.getAttribute?.("data-decl-role") === "search-input" &&
+        !e.target.value;
       const checkable = emptySearch && !declaredSpace ? currentListHasCheckableTarget() : null;
       if (checkable) {
         listRendererRef.value?.toggleItemCheck?.(checkable);

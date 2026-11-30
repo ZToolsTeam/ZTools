@@ -27,15 +27,15 @@ ZTools brings application search, quick launch, and plugin utilities into a sing
 This repository contains the desktop client (Electron + Vue) and plugin SDKs. Plugin source code lives in [ZTools Extensions](https://github.com/ZToolsTeam/ZTools-extensions).
 
 <p align="center">
-  <img src="assets/screenshots/01-dashboard-workspace.png" width="860" alt="ZTools Workspace Dashboard">
+  <img src="assets/screenshots/01-dashboard-workspace-en.png" width="860" alt="ZTools Workspace Dashboard">
   <br>
-  <sub>Workspace dashboard: installed tools and featured plugins (macOS official build)</sub>
+  <sub>Workspace dashboard: installed tools and featured plugins</sub>
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/02-geek-launcher-mode.png" width="680" alt="ZTools Floating Launcher Bar">
+  <img src="assets/screenshots/02-geek-launcher-mode-en.png" width="680" alt="ZTools Floating Launcher Bar">
   <br>
-  <sub>Floating launcher bar: live search results (macOS official build, invoked with ⌥ Space)</sub>
+  <sub>Floating launcher bar: live search results for "calc"</sub>
 </p>
 
 ## Open-Source Edition vs. Official Releases
