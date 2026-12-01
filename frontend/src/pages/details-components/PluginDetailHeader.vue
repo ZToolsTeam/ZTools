@@ -47,6 +47,10 @@ const props = defineProps({
     type: Boolean,
     default: false
   },
+  allowRevokedOpen: {
+    type: Boolean,
+    default: false
+  },
   revokedReason: {
     type: String,
     default: ''
@@ -182,6 +186,7 @@ const rating = computed(() => {
         :installFailed="installFailed"
         :installError="installError"
         :isRevoked="plugin.revoked || isRevoked"
+        :allowRevokedOpen="allowRevokedOpen"
         :revokedReason="resolvedRevokedReason"
         :isFavorite="isFavorite"
         :downloadProgress="downloadProgress"

@@ -1,0 +1,43 @@
+#include "win_utf8.hpp"
+#include "audio_handler.hpp"
+#include "rm_query_handler.hpp"
+#include "hotkey_probe_handler.hpp"
+#include "ddc_handler.hpp"
+
+#include <exception>
+#include <string>
+
+int main(int argc, char* argv[]) {
+  using namespace ztools::winhelper;
+  InitBinaryUtf8Stdio();
+
+  try {
+    if (argc < 2) {
+      return EmitError("INVALID_SUBCOMMAND", "Usage: ztools-win-helper.exe <audio|rm-query|hotkey-probe|ddc>");
+    }
+    std::string subcommand = argv[1];
+    std::string stdinPayload;
+    std::string readErr;
+    if (!ReadAllStdin(stdinPayload, readErr)) {
+      return EmitError("STDIN_READ_ERROR", readErr);
+    }
+
+    if (subcommand == "audio") {
+      return HandleAudioSubcommand(stdinPayload);
+    }
+    if (subcommand == "rm-query") {
+      return HandleRmQuerySubcommand(stdinPayload);
+    }
+    if (subcommand == "hotkey-probe") {
+      return HandleHotkeyProbeSubcommand(stdinPayload);
+    }
+    if (subcommand == "ddc") {
+      return HandleDdcSubcommand(stdinPayload);
+    }
+    return EmitError("UNKNOWN_SUBCOMMAND", "Unknown subcommand: " + subcommand);
+  } catch (const std::exception& ex) {
+    return EmitError("UNHANDLED_EXCEPTION", ex.what());
+  } catch (...) {
+    return EmitError("UNHANDLED_EXCEPTION", "Unknown native exception");
+  }
+}

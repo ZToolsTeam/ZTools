@@ -1,4 +1,6 @@
 import { MacAudioController, macAudioHelperPath, type AudioController, type SystemAudioDevice } from '../platform/macos/audio-controller.js'
+import { WinAudioController } from '../platform/windows/win-audio-controller.js'
+import { winHelperPath } from '../platform/windows/win-helper-path.js'
 export type { SystemAudioDevice } from '../platform/macos/audio-controller.js'
 import { readWifiProfiles, readWifiPassword, type SystemWifiProfile } from './wifi-service.js'
 export type { SystemWifiProfile } from './wifi-service.js'
@@ -496,7 +498,9 @@ export class SystemService {
     private readonly runtimePlatform: NodeJS.Platform = process.platform,
     private readonly power: SystemPowerAdapter = createSystemPowerAdapter(undefined, runtimePlatform),
     private readonly browser: SystemBrowserUrlAdapter = createSystemBrowserUrlAdapter(undefined, runtimePlatform),
-    private readonly audio: AudioController = new MacAudioController(macAudioHelperPath(!adapter.isDev, process.resourcesPath ?? ''), runtimePlatform),
+    private readonly audio: AudioController = runtimePlatform === 'win32'
+      ? new WinAudioController(winHelperPath(!adapter.isDev, process.resourcesPath ?? ''), runtimePlatform)
+      : new MacAudioController(macAudioHelperPath(!adapter.isDev, process.resourcesPath ?? ''), runtimePlatform),
     private readonly nativeInputAvailableOverride?: boolean
   ) {
     this.#powerSessions = new PowerSessionService(adapter)

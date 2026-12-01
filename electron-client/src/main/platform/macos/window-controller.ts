@@ -277,13 +277,35 @@ async function writeTextToMacClipboard(
 
   if (process.platform === 'darwin') {
     return await new Promise<boolean>((resolve) => {
+      let settled = false
+      let timer: NodeJS.Timeout | undefined
+      const done = (ok: boolean): void => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        resolve(ok)
+      }
       try {
         const child = spawn('/usr/bin/pbcopy', [], { stdio: ['pipe', 'ignore', 'ignore'] })
-        child.on('error', () => resolve(false))
-        child.on('close', (code) => resolve(code === 0))
+        timer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL')
+          } catch (killErr: unknown) {
+            void killErr
+          }
+          done(false)
+        }, 5_000)
+        child.stdin?.on('error', (err: NodeJS.ErrnoException) => {
+          // pbcopy 提前退出时忽略 EPIPE/EOF，其余写入错误直接按失败收口
+          if (err.code !== 'EPIPE' && err.code !== 'EOF') {
+            done(false)
+          }
+        })
+        child.once('error', () => done(false))
+        child.once('close', (code) => done(code === 0))
         child.stdin?.end(text, 'utf8')
       } catch {
-        resolve(false)
+        done(false)
       }
     })
   }

@@ -12,13 +12,21 @@
  * 社区插件不受影响。
  */
 import bundledConfig from '../config/bundledPlugins.generated.js'
-import { isBundledPlugin, isStoreOfficialPlugin, BUNDLED_PLUGIN_REPLACEMENTS } from './bundledPlugins.js'
+import {
+  isBundledPlugin,
+  isStoreOfficialPlugin,
+  BUNDLED_PLUGIN_REPLACEMENTS,
+  resolveBundledReplacement,
+  resolveBundledReplacementFeature
+} from './bundledPlugins.js'
 import { OFFICIAL_PLUGINS_MAP, OFFICIAL_PLUGIN_ALIASES } from './officialPlugins.js'
 
 const UNRELEASED_OFFICIAL_IDS = new Set((bundledConfig.unreleasedOfficialIds || []).map((id) => String(id).toLowerCase()))
 const OFFICIAL_AUTHORS = new Set(['ztools', 'ztools team', 'ztools-team', 'ztools official', 'ztools official team', 'official'])
 /** 仅非打包开发态由宿主下发：允许在开发沙盒中展示与调试的本地 draft 插件 ID 集合 */
 const DEV_ALLOWED_DRAFT_IDS = new Set()
+/** 仅非打包开发态由宿主下发：允许在开发沙盒中访问的本地已下架插件 ID 集合（下架标识仍继续展示） */
+const DEV_ALLOWED_REVOKED_IDS = new Set()
 /** 仅非打包开发态由宿主下发：本地数据目录已预置的插件 ID 集合（优先直读 ztools://plugins/<id>/） */
 const DEV_LOCAL_PLUGIN_IDS = new Set()
 
@@ -37,9 +45,21 @@ export function setDevAllowedDraftPluginIds(ids = []) {
 }
 
 export function isDevAllowedDraftPlugin(value) {
-  if (value && typeof value === 'object' && value.revoked === true) return false
   const id = idOf(value)
   return Boolean(id && DEV_ALLOWED_DRAFT_IDS.has(id))
+}
+
+export function setDevAllowedRevokedPluginIds(ids = []) {
+  DEV_ALLOWED_REVOKED_IDS.clear()
+  for (const raw of Array.isArray(ids) ? ids : []) {
+    const id = idOf(raw)
+    if (id) DEV_ALLOWED_REVOKED_IDS.add(id)
+  }
+}
+
+export function isDevAllowedRevokedPlugin(value) {
+  const id = idOf(value)
+  return Boolean(id && DEV_ALLOWED_REVOKED_IDS.has(id))
 }
 
 export function setDevLocalPluginIds(ids = []) {
@@ -51,9 +71,29 @@ export function setDevLocalPluginIds(ids = []) {
 }
 
 export function isDevLocalPlugin(value) {
-  if (value && typeof value === 'object' && value.revoked === true) return false
   const id = idOf(value)
   return Boolean(id && DEV_LOCAL_PLUGIN_IDS.has(id))
+}
+
+/**
+ * 解析最终打开的目标插件 ID：
+ * - 测试模式下若本地沙盒已部署该已下架插件，直接打开原插件便于测试；
+ * - 其余场景沿用合并替换映射（如 notes → memo）。
+ */
+export function resolveTargetPluginId(pluginId) {
+  const raw = typeof pluginId === 'string' ? pluginId.trim() : ''
+  if (!raw) return ''
+  if (isDevAllowedRevokedPlugin(raw)) return raw
+  return resolveBundledReplacement(raw)
+}
+
+/** 解析最终打开的子功能编码（测试模式下直接打开本地下架插件本身时不套用替代插件的默认 featureCode） */
+export function resolveTargetFeatureCode(pluginId, explicitFeatureCode = '') {
+  const raw = typeof pluginId === 'string' ? pluginId.trim() : ''
+  if (raw && isDevAllowedRevokedPlugin(raw)) {
+    return typeof explicitFeatureCode === 'string' ? explicitFeatureCode.trim() : ''
+  }
+  return resolveBundledReplacementFeature(raw, explicitFeatureCode)
 }
 
 function isLegacyBuiltin(id) {
@@ -72,6 +112,7 @@ export function isPluginVisible(value) {
   const id = idOf(value)
   if (!id) return false
   if (isBundledPlugin(id)) return true
+  if (isDevAllowedRevokedPlugin(value)) return true
   if (Object.hasOwn(BUNDLED_PLUGIN_REPLACEMENTS, id)) return false
   if (isDevAllowedDraftPlugin(value)) return true
   if (UNRELEASED_OFFICIAL_IDS.has(id)) return false

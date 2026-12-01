@@ -1243,7 +1243,7 @@ test('KeyboardLockService and MacAppUpdater localize user-facing guidance and er
 
   try {
     setLocale('en-US')
-    const winLock = new KeyboardLockService('/missing/ZToolsMacInputLock', 'win32')
+    const winLock = new KeyboardLockService('/missing/ZToolsMacInputLock', 'linux')
     await assert.rejects(winLock.handle(startReq, caller, new AbortController().signal), /not supported on this operating system/)
     const missingMacLock = new KeyboardLockService('/missing/ZToolsMacInputLock', 'darwin')
     await assert.rejects(missingMacLock.handle(startReq, caller, new AbortController().signal), /not built/)

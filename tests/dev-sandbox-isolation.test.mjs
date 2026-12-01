@@ -226,7 +226,7 @@ describe('L0/L1: dev 沙盒隔离参数解析、打包免疫与启动透传', ()
 })
 
 describe('L1: syncDevPlugins 增量同步与 resetDevSandbox 锁保护', () => {
-  it('T1-3: 增量同步包含草稿插件、跳过 revoked/辅助目录/缺失入口、不复制 src/tests，且支持增量命中与清理', () => {
+  it('T1-3: 增量同步包含草稿与可运行下架插件、跳过纯占位/辅助目录/缺失入口、不复制 src/tests，且支持增量命中与排除下架开关', () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-plugin-sync-'))
     try {
       const srcPlugins = path.join(tmpRoot, 'plugins')
@@ -234,34 +234,56 @@ describe('L1: syncDevPlugins 增量同步与 resetDevSandbox 锁保护', () => {
       fs.mkdirSync(path.join(srcPlugins, 'shared'), { recursive: true })
       createMinimalPlugin(srcPlugins, 'alpha-tool')
       createMinimalPlugin(srcPlugins, 'beta-draft', { draft: true })
-      createMinimalPlugin(srcPlugins, 'gamma-revoked', { revoked: true })
-      // 缺少 dist/index.js 的损坏插件
+      createMinimalPlugin(srcPlugins, 'gamma-revoked', { revoked: true, revokedReason: '已合并下架' })
+      // 缺少 dist/index.js 的损坏或纯下架占位插件
       fs.mkdirSync(path.join(srcPlugins, 'delta-broken'), { recursive: true })
       fs.writeFileSync(
         path.join(srcPlugins, 'delta-broken', 'plugin.json'),
         JSON.stringify({ id: 'delta-broken', name: 'Broken', version: '1.0.0', entry: 'dist/index.js' })
       )
+      fs.mkdirSync(path.join(srcPlugins, 'epsilon-placeholder'), { recursive: true })
+      fs.writeFileSync(
+        path.join(srcPlugins, 'epsilon-placeholder', 'plugin.json'),
+        JSON.stringify({ id: 'epsilon-placeholder', name: 'Placeholder', version: '1.0.0', revoked: true })
+      )
 
       const first = syncDevPlugins({ rootDir: tmpRoot, log: () => {}, warn: () => {} })
       assert.equal(first.skipped, false)
-      assert.equal(first.totalPlugins, 2)
+      assert.equal(first.totalPlugins, 3)
       assert.equal(first.draftCount, 1)
-      assert.equal(first.updatedPlugins, 2)
-      assert.deepEqual(first.skippedRevoked, ['gamma-revoked'])
-      assert.deepEqual(first.skippedMissingEntry, ['delta-broken'])
+      assert.equal(first.revokedCount, 1)
+      assert.equal(first.updatedPlugins, 3)
+      assert.deepEqual(first.skippedRevoked, [])
+      assert.deepEqual(first.skippedMissingEntry.sort(), ['delta-broken', 'epsilon-placeholder'])
 
       const paths = resolveDevSandboxPaths(tmpRoot)
       assert.ok(fs.existsSync(path.join(paths.pluginsRoot, 'alpha-tool', 'dist', 'index.js')))
       assert.ok(fs.existsSync(path.join(paths.pluginsRoot, 'beta-draft', 'dist', 'index.js')))
+      assert.ok(fs.existsSync(path.join(paths.pluginsRoot, 'gamma-revoked', 'dist', 'index.js')))
+      const syncedRevokedManifest = JSON.parse(
+        fs.readFileSync(path.join(paths.pluginsRoot, 'gamma-revoked', 'plugin.json'), 'utf8')
+      )
+      assert.equal(syncedRevokedManifest.revoked, true)
+      assert.equal(syncedRevokedManifest.revokedReason, '已合并下架')
       assert.equal(fs.existsSync(path.join(paths.pluginsRoot, 'alpha-tool', 'src')), false)
       assert.equal(fs.existsSync(path.join(paths.pluginsRoot, 'alpha-tool', 'tests')), false)
-      assert.equal(fs.existsSync(path.join(paths.pluginsRoot, 'gamma-revoked')), false)
+      assert.equal(fs.existsSync(path.join(paths.pluginsRoot, 'epsilon-placeholder')), false)
       assert.equal(fs.existsSync(path.join(paths.pluginsRoot, 'scripts')), false)
 
       // 二次同步无变化应完全命中缓存
       const second = syncDevPlugins({ rootDir: tmpRoot, log: () => {}, warn: () => {} })
       assert.equal(second.copiedFiles, 0)
-      assert.equal(second.unchangedPlugins, 2)
+      assert.equal(second.unchangedPlugins, 3)
+
+      // 显式关闭 includeRevoked 时跳过全部下架插件
+      const excludedRevoked = syncDevPlugins({
+        rootDir: tmpRoot,
+        includeRevoked: false,
+        log: () => {},
+        warn: () => {}
+      })
+      assert.equal(excludedRevoked.totalPlugins, 2)
+      assert.deepEqual(excludedRevoked.skippedRevoked.sort(), ['epsilon-placeholder', 'gamma-revoked'])
 
       // 注入旧多余文件，修改源码 dist 触发增量更新并自动清理多余产物
       fs.writeFileSync(path.join(paths.pluginsRoot, 'alpha-tool', 'dist', 'stale.js'), '// stale')
@@ -312,7 +334,7 @@ describe('L1: syncDevPlugins 增量同步与 resetDevSandbox 锁保护', () => {
 })
 
 describe('L2: 真实装配跨模块集成与混沌异常测试', () => {
-  it('T2-1: 真实 PluginInstallService 契约验证草稿标记、生产屏蔽与真实卸载不伤源码', async () => {
+  it('T2-1: 真实 PluginInstallService 契约验证草稿/下架放行、保留下架标识、系统不支持强拦截与生产屏蔽', async () => {
     const { PluginInstallService } = loadCompiledElectronModule('main/services/plugin-install-service.js')
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-int-plugins-'))
     const events = { publishHostToMain: () => ({ success: true, delivered: 0 }) }
@@ -320,39 +342,90 @@ describe('L2: 真实装配跨模块集成与混沌异常测试', () => {
     try {
       const srcPlugins = path.join(tmpRoot, 'plugins')
       createMinimalPlugin(srcPlugins, 'json-format', { name: 'JSON 格式化' })
-      // 故障注入：故意在不可信 plugin.json 中伪造 devDraftAllowed/devLocalInstalled 字段，验证生产态强制覆写为 false
+      // 故障注入：故意在不可信 plugin.json 中伪造 devDraftAllowed/devLocalInstalled/devRevokedAllowed 字段，验证生产态强制剥离
       createMinimalPlugin(srcPlugins, 'pdf', {
         name: 'PDF 工具箱',
         draft: true,
         devDraftAllowed: true,
-        devLocalInstalled: true
+        devLocalInstalled: true,
+        devRevokedAllowed: true
+      })
+      createMinimalPlugin(srcPlugins, 'legacy-revoked', {
+        name: '已下架插件',
+        revoked: true,
+        revokedReason: '已合并至内置工具'
+      })
+      const otherPlatformTarget = process.platform === 'win32'
+        ? { id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any' }
+        : { id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any' }
+      createMinimalPlugin(srcPlugins, 'other-os-only', {
+        name: '仅异构平台插件',
+        targets: [otherPlatformTarget]
       })
       syncDevPlugins({ rootDir: tmpRoot, log: () => {}, warn: () => {} })
 
       const paths = resolveDevSandboxPaths(tmpRoot)
 
-      // 1. 模拟生产/禁用草稿模式：即使 plugin.json 伪造保留字段也必须完全剥离，保持线上返回结构零多余字段
+      // 1. 模拟生产/禁用草稿模式：即使 plugin.json 伪造保留字段也必须完全剥离，且已下架插件严格拒绝访问
       const prodService = new PluginInstallService(paths.dataRoot, events, { allowDevDrafts: false })
       try {
+        await prodService.markRevoked('json-format', true, '线上目录标记下架')
         const listedProd = await prodService.list()
         const pdfProd = listedProd.data.find((p) => p.pluginId === 'pdf')
+        const revokedProd = listedProd.data.find((p) => p.pluginId === 'legacy-revoked')
+        const stateRevokedProd = listedProd.data.find((p) => p.pluginId === 'json-format')
         assert.ok(pdfProd, 'DataV2/Plugins 中应存在同步后的 pdf 插件')
         assert.equal(Object.hasOwn(pdfProd, 'devDraftAllowed'), false)
         assert.equal(Object.hasOwn(pdfProd, 'devLocalInstalled'), false)
+        assert.equal(Object.hasOwn(pdfProd, 'devRevokedAllowed'), false)
+        assert.equal(revokedProd.revoked, true)
+        assert.equal(revokedProd.enabled, false)
+        assert.equal(stateRevokedProd.revoked, true)
+        assert.equal(stateRevokedProd.enabled, false)
+        await assert.rejects(
+          () => prodService.withPluginManifest('legacy-revoked', async (m) => m.id),
+          /revoked and disabled/i
+        )
+        await assert.rejects(
+          () => prodService.withPluginManifest('json-format', async (m) => m.id),
+          /revoked and disabled/i
+        )
       } finally {
         await prodService.stop()
       }
 
-      // 2. 模拟非打包 dev 模式：下发 devDraftAllowed 与 devLocalInstalled
+      // 2. 模拟非打包 dev 测试模式：下架插件保留 revoked 标识但放行访问，系统不支持插件依然严格拦截
       const devService = new PluginInstallService(paths.dataRoot, events, { allowDevDrafts: true })
       try {
         const listedDev = await devService.list()
         const pdfDev = listedDev.data.find((p) => p.pluginId === 'pdf')
         const jsonDev = listedDev.data.find((p) => p.pluginId === 'json-format')
+        const legacyRevokedDev = listedDev.data.find((p) => p.pluginId === 'legacy-revoked')
         assert.equal(pdfDev.devDraftAllowed, true)
         assert.equal(pdfDev.devLocalInstalled, true)
+        assert.equal(pdfDev.devRevokedAllowed, false)
+        // json-format 已被 plugin_state.json 标记下架：测试模式下保留下架标识与原因，同时允许访问
+        assert.equal(jsonDev.revoked, true)
+        assert.equal(jsonDev.revokedReason, '线上目录标记下架')
         assert.equal(jsonDev.devDraftAllowed, false)
         assert.equal(jsonDev.devLocalInstalled, true)
+        assert.equal(jsonDev.devRevokedAllowed, true)
+        assert.equal(jsonDev.enabled, true)
+        // legacy-revoked 由 plugin.json 标记下架：同样保留下架标识与原因，同时允许访问
+        assert.equal(legacyRevokedDev.revoked, true)
+        assert.equal(legacyRevokedDev.revokedReason, '已合并至内置工具')
+        assert.equal(legacyRevokedDev.devLocalInstalled, true)
+        assert.equal(legacyRevokedDev.devRevokedAllowed, true)
+        assert.equal(legacyRevokedDev.enabled, true)
+
+        assert.equal(await devService.withPluginManifest('json-format', async (m) => m.id), 'json-format')
+        assert.equal(await devService.withPluginManifest('legacy-revoked', async (m) => m.id), 'legacy-revoked')
+
+        // 系统不支持的插件在测试模式下仍必须拦截
+        await assert.rejects(
+          () => devService.withPluginManifest('other-os-only', async (m) => m.id),
+          /not support|target|platform|incompatible|unsupported/i
+        )
 
         // 3. 真实卸载测试：模拟线上卸载流程，仅移除 DataV2/Plugins/pdf，仓库源码 plugins/pdf 毫发无损
         const uninstallRes = await devService.uninstall({ pluginId: 'pdf' })

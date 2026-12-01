@@ -1,28 +1,38 @@
 import { RecentProjectsService } from '../services/recent-projects-service.js'
+import { extractDirectoryScanTarget } from '../services/file-search-query.js'
 import { StartupManagerService } from '../services/startup-manager-service.js'
 import { StartupBackupStore } from '../services/startup-backups.js'
 import { MacStartupWriter, macStartupHelperPath } from '../services/startup-writer.js'
+import { WinStartupReader } from '../services/win-startup-reader.js'
+import { WinStartupBackupStore, WinStartupWriter } from '../services/win-startup-writer.js'
 import { LanNetworkService } from '../services/lan-network-service.js'
 import { NetworkSpeedtestService } from '../services/network-speedtest-service.js'
-import { HotkeyProbeService, nativeHotkeyProbe, macHotkeysHelperPath } from '../services/hotkey-probe-service.js'
+import { HotkeyProbeService, createPlatformHotkeyProbe } from '../services/hotkey-probe-service.js'
 import { HostsManagerService } from '../services/hosts-manager-service.js'
 import { HostsBackups } from '../services/hosts-backups.js'
 import { MacHostsProvider, macHostsHelperPath } from '../services/hosts-provider.js'
+import { WinHostsBackups, WinHostsProvider } from '../services/win-hosts-provider.js'
+import { PrivilegedWriteService } from '../services/privileged-write-service.js'
+import { ContextMenuService } from '../services/context-menu-service.js'
 import { FolderSyncService } from '../services/folder-sync-service.js'
 import { NativePathAccessAdapter } from '../platform/native-path-access.js'
 import { resolvePathAccessBroker } from '../platform/path-access-broker.js'
 import { FontManagerService } from '../services/font-manager-service.js'
 import { BrowserBookmarksService } from '../services/browser-bookmarks-service.js'
-import { KeyboardLockService, macInputLockPath } from '../services/keyboard-lock-service.js'
+import { BrowserHistoryService } from '../services/browser-history-service.js'
+import { KeyboardLockService, platformInputLockPath } from '../services/keyboard-lock-service.js'
 import { DockerManagerService } from '../services/docker-manager-service.js'
 import { EnvironmentManagerService } from '../services/environment-manager-service.js'
 import { FileUnlockService } from '../services/file-unlock-service.js'
 import { MacFileLocks } from '../services/mac-file-locks.js'
+import { WinFileLocks } from '../services/win-file-locks.js'
 import { SystemEnvironmentProvider } from '../services/environment-provider.js'
 import { EnvironmentBackupStore } from '../services/environment-backups.js'
 import { DnsBenchmarkService } from '../services/dns-benchmark-service.js'
 import { DnsBackupStore } from '../services/dns-backup-store.js'
 import { MacDnsNetworkProvider, macDnsHelperPath } from '../services/dns-network-provider.js'
+import { WinDnsNetworkProvider } from '../services/win-dns-network-provider.js'
+import { NetworkAdapterService } from '../services/network-adapter-service.js'
 import { SystemFontProvider, macFontHelperPath } from '../services/font-provider.js'
 import { createMacOcrPorts } from '../platform/macos/mac-ocr.js'
 import { captureRegionPng, createRegionSelector } from '../platform/region-capture.js'
@@ -208,6 +218,12 @@ import {
   createBundledManifestReader,
   DeclarativePluginAttributionService
 } from '../services/declarative-plugin-attribution-service.js'
+import {
+  buildDeclarativePopoutUrl,
+  isDeclarativeNoViewFeature,
+  resolveDeclarativeFeatureCode,
+  resolvePluginOpenTarget
+} from '../services/declarative-launch.js'
 import { isHostCaller, requirePluginPermission } from './plugin-principal.js'
 import {
   createNativeRuntimeDiagnosticsFallback,
@@ -351,8 +367,7 @@ export async function grantSearchResultsForCaller(
   for (const subdir of Array.isArray(result?.subdirs) ? result.subdirs : []) {
     if (typeof subdir?.path === 'string') entries.push({ path: subdir.path, isDir: true })
   }
-  const trimmed = String(query ?? '').trim()
-  const scanDir = trimmed.toLowerCase().startsWith('dir:') ? trimmed.slice(4).trim() : ''
+  const scanDir = extractDirectoryScanTarget(query)
   if (!scanDir) {
     await grantResultsForCaller(files, caller, entries, 'search')
     return
@@ -406,7 +421,10 @@ export async function searchFilesForCaller(
   sidecars: CoreServices['sidecars'],
   files: FileSystemService
 ) {
-  const result = await sidecars.searchFiles(params.query, params.limit ?? 20, params.scope ? { scope: params.scope } : {})
+  const options: { scope?: SystemSearchFilesParams['scope']; sortBy?: SystemSearchFilesParams['sortBy'] } = {}
+  if (params.scope) options.scope = params.scope
+  if (params.sortBy) options.sortBy = params.sortBy
+  const result = await sidecars.searchFiles(params.query, params.limit ?? 20, options)
   await grantSearchResultsForCaller(params.query, result, caller, files)
   return result
 }
@@ -713,6 +731,8 @@ export class IpcRouter {
   readonly #pluginSessions: PluginSessionManager
   readonly #pluginWindows: PluginWindowManager
   readonly #attribution: DeclarativePluginAttributionService
+  readonly #readBundledManifest: (pluginId: string) => Promise<unknown | undefined>
+  readonly #allowDevDrafts: boolean
   readonly #processes: ProcessService
   readonly #builtinPluginHost: BuiltinPluginHostService
   readonly #runtimeCapabilities: RuntimeCapabilityService
@@ -753,6 +773,10 @@ export class IpcRouter {
   readonly #fileUnlock: FileUnlockService
   readonly #removeFileUnlockWindowListener: () => void
   readonly #dnsBenchmark: DnsBenchmarkService
+  readonly #networkAdapter: NetworkAdapterService
+  readonly #contextMenu: ContextMenuService
+  readonly #removeContextMenuWindowListener: () => void
+  readonly #browserHistory: BrowserHistoryService
   readonly #toolRuntime: ToolRuntimeRegistry
   readonly #removeToolRuntimeListener: () => void
   readonly #stopThemeEvents: () => void
@@ -795,8 +819,54 @@ export class IpcRouter {
     return this.#plugins.list()
   }
 
-  openPlugin(params: PluginOpenParams): Promise<unknown> {
-    this.#services.frecency?.recordUsage(params.pluginId)
+  async openPlugin(params: PluginOpenParams): Promise<unknown> {
+    const target = await resolvePluginOpenTarget(params.pluginId, {
+      readInstalled: (pluginId) => this.#plugins.withPluginManifest(pluginId, async (manifest) => manifest),
+      readBundled: (pluginId) => this.#readBundledManifest(pluginId),
+      isEnabled: (pluginId, defaultEnabled) => this.#pluginState.isEnabled(pluginId, defaultEnabled),
+      isRevoked: (pluginId) => this.#plugins.isRevoked(pluginId),
+      allowDevRevoked: this.#allowDevDrafts
+    })
+
+    if (target.isDeclarative) {
+      this.#services.frecency?.recordUsage(target.pluginId)
+      const featureCode = resolveDeclarativeFeatureCode(target.pluginId, params.payload)
+      if (isDeclarativeNoViewFeature(target.manifest, featureCode)) {
+        const delivery = this.#events.publishHostToMain('declarative_noview_hotkey', {
+          pluginId: target.pluginId,
+          featureCode,
+          ...(params.payload ? { payload: params.payload } : {})
+        })
+        if (delivery.delivered <= 0) {
+          throw new ZToolsError(
+            errorCodes.callerDestroyed,
+            t('trigger.error.noViewHostUnavailable'),
+            { i18nKey: 'trigger.error.noViewHostUnavailable' }
+          )
+        }
+        return {
+          success: true,
+          pluginId: target.pluginId,
+          isDeclarative: true,
+          mode: 'no-view',
+          featureCode,
+          pluginLoadStatus: 'running'
+        }
+      }
+
+      const popoutUrl = buildDeclarativePopoutUrl(target.pluginId, featureCode)
+      const popout = await this.#windows.openHostPopout(popoutUrl)
+      return {
+        success: true,
+        pluginId: target.pluginId,
+        isDeclarative: true,
+        pluginLoadStatus: 'running',
+        windowInstanceStatus: popout.windowInstanceStatus,
+        popoutKey: popout.popoutKey
+      }
+    }
+
+    this.#services.frecency?.recordUsage(target.pluginId)
     return this.#pluginWindows.open(params).then((result) => {
       const opened = result as {
         success?: boolean
@@ -967,12 +1037,36 @@ export class IpcRouter {
     const recentProjects = this.#recentProjects = constructionScope.own(new RecentProjectsService(), service => service.stop())
     this.#removeRecentProjectsListener = registry.onRemoved(id => recentProjects.closeOwner(id))
     constructionScope.ownCleanup(this.#removeRecentProjectsListener)
-    const startupManager = this.#startupManager = constructionScope.own(new StartupManagerService(new StartupBackupStore(path.join(services.dataRoot, 'startup-backups')),
-      () => electronShell.openExternal('x-apple.systempreferences:com.apple.LoginItems-Settings.extension'), new MacStartupWriter(macStartupHelperPath(mainApp.isPackaged, process.resourcesPath))), service => service.stop())
+    const privilegedWrite = services.serviceClient
+      ? new PrivilegedWriteService({
+          serviceClient: services.serviceClient,
+          auditLogPath: path.join(services.dataRoot, 'logs', 'privileged-write-audit.jsonl')
+        })
+      : undefined
+    const winStartupBackups = new WinStartupBackupStore(path.join(services.dataRoot, 'startup-backups-win'))
+    const winStartupWriter = new WinStartupWriter({
+      ...(privilegedWrite ? { privilegedWrite } : {}),
+      backups: winStartupBackups
+    })
+    const startupManager = this.#startupManager = constructionScope.own(new StartupManagerService(
+      new StartupBackupStore(path.join(services.dataRoot, 'startup-backups')),
+      () => electronShell.openExternal(
+        process.platform === 'win32'
+          ? 'ms-settings:startupapps'
+          : 'x-apple.systempreferences:com.apple.LoginItems-Settings.extension'
+      ),
+      new MacStartupWriter(macStartupHelperPath(mainApp.isPackaged, process.resourcesPath)),
+      undefined,
+      process.platform,
+      process.platform === 'win32'
+        ? { reader: new WinStartupReader(), writer: winStartupWriter, backups: winStartupBackups }
+        : undefined
+    ), service => service.stop())
     this.#removeStartupListener = registry.onRemoved(id => startupManager.closeOwner(id))
     constructionScope.ownCleanup(this.#removeStartupListener)
     const browserBookmarks = this.#browserBookmarks = constructionScope.own(new BrowserBookmarksService(), service => service.stop())
-    const keyboardLock = this.#keyboardLock = constructionScope.own(new KeyboardLockService(macInputLockPath(mainApp.isPackaged, process.resourcesPath)), service => service.stop())
+    const browserHistory = this.#browserHistory = constructionScope.own(new BrowserHistoryService(), service => service.stop())
+    const keyboardLock = this.#keyboardLock = constructionScope.own(new KeyboardLockService(platformInputLockPath(mainApp.isPackaged, process.resourcesPath)), service => service.stop())
     const dockerManager = this.#dockerManager = constructionScope.own(new DockerManagerService(), service => service.stop())
     this.#removeDockerWindowListener = registry.onRemoved(id => dockerManager.closeOwner(id))
     constructionScope.ownCleanup(this.#removeDockerWindowListener)
@@ -989,11 +1083,54 @@ export class IpcRouter {
     const networkSpeedtest = this.#networkSpeedtest = constructionScope.own(new NetworkSpeedtestService(), service => service.stop())
     this.#removeSpeedtestWindowListener = registry.onRemoved(id => networkSpeedtest.closeOwner(id))
     constructionScope.ownCleanup(this.#removeSpeedtestWindowListener)
-    const hostsManager = this.#hostsManager = constructionScope.own(new HostsManagerService(new MacHostsProvider(macHostsHelperPath(mainApp.isPackaged, process.resourcesPath)), new HostsBackups(path.join(services.dataRoot, 'hosts-backups'))), service => service.stop())
+    const hostsProvider = process.platform === 'win32'
+      ? new WinHostsProvider({ ...(privilegedWrite ? { privilegedWrite } : {}) })
+      : new MacHostsProvider(macHostsHelperPath(mainApp.isPackaged, process.resourcesPath))
+    const hostsBackups = process.platform === 'win32'
+      ? new WinHostsBackups(path.join(services.dataRoot, 'hosts-backups'))
+      : new HostsBackups(path.join(services.dataRoot, 'hosts-backups'))
+    const hostsManager = this.#hostsManager = constructionScope.own(
+      new HostsManagerService(hostsProvider, hostsBackups, process.platform),
+      service => service.stop()
+    )
     this.#removeHostsWindowListener = registry.onRemoved(id => hostsManager.closeOwner(id))
     constructionScope.ownCleanup(this.#removeHostsWindowListener)
-    const dnsBenchmark = this.#dnsBenchmark = constructionScope.own(new DnsBenchmarkService(new DnsBackupStore(path.join(services.dataRoot, 'dns-backups')),
-      new MacDnsNetworkProvider(undefined, undefined, macDnsHelperPath(mainApp.isPackaged, process.resourcesPath))), service => service.stop())
+    const elevatedDnsWriter = privilegedWrite
+      ? {
+          async write(service: string, _device: string, _expected: string[], servers: string[]): Promise<void> {
+            await privilegedWrite.setNetworkDns({
+              pluginId: 'network-adapter',
+              interfaceName: service,
+              mode: servers.length === 0 ? 'dhcp' : 'static',
+              servers
+            })
+          }
+        }
+      : undefined
+    const dnsProvider = process.platform === 'win32'
+      ? new WinDnsNetworkProvider({ ...(elevatedDnsWriter ? { elevatedWriter: elevatedDnsWriter } : {}) })
+      : new MacDnsNetworkProvider(undefined, undefined, macDnsHelperPath(mainApp.isPackaged, process.resourcesPath))
+    const dnsBenchmark = this.#dnsBenchmark = constructionScope.own(
+      new DnsBenchmarkService(new DnsBackupStore(path.join(services.dataRoot, 'dns-backups')), dnsProvider),
+      service => service.stop()
+    )
+    const networkAdapter = this.#networkAdapter = constructionScope.own(
+      new NetworkAdapterService({
+        ...(dnsProvider instanceof WinDnsNetworkProvider ? { dnsProvider } : {}),
+        ...(elevatedDnsWriter ? { elevatedWriter: elevatedDnsWriter } : {})
+      }),
+      service => service.stop()
+    )
+    const contextMenu = this.#contextMenu = constructionScope.own(
+      new ContextMenuService({
+        ...(privilegedWrite ? { privilegedWrite } : {}),
+        ...(services.serviceClient ? { restartExplorer: () => services.serviceClient!.contextMenuRestartExplorer() } : {}),
+        platform: process.platform
+      }),
+      service => service.stop()
+    )
+    this.#removeContextMenuWindowListener = registry.onRemoved(id => contextMenu.closeOwner(id))
+    constructionScope.ownCleanup(this.#removeContextMenuWindowListener)
     const mediaMetadata = this.#mediaMetadata = constructionScope.own(new MediaMetadataService(files), service => service.stop())
     const office = this.#office = constructionScope.own(new OfficeDocumentService(files), service => service.stop())
     const monitorControl = this.#monitorControl = constructionScope.own(new MonitorControlService(monitorHelperPath(mainApp.isPackaged, process.resourcesPath)), service => service.stop())
@@ -1052,7 +1189,8 @@ export class IpcRouter {
       if (!broker.available) throw new Error(t('ipc.error.secureFileBrokerUnavailable'))
       return new NativePathAccessAdapter(broker.executable, 30000)
     }, processes, new MacFileLocks(undefined, protectedProcessPids), [options.systemPlatformAdapter.userDataPath,
-      services.runtimePaths.businessDataRoot, services.runtimePaths.browserProfileRoot, services.runtimePaths.installRoot]), service => service.stop())
+      services.runtimePaths.businessDataRoot, services.runtimePaths.browserProfileRoot, services.runtimePaths.installRoot],
+    process.platform, new WinFileLocks({ protectedPids: protectedProcessPids })), service => service.stop())
     this.#removeFileUnlockWindowListener = registry.onRemoved(id => { void fileUnlock.closeOwner(id).catch(error => console.error('文件解锁关闭失败', error)) })
     constructionScope.ownCleanup(this.#removeFileUnlockWindowListener)
     // 公式识别（macOS 与 Windows）；模型按需下载到数据目录
@@ -1252,7 +1390,7 @@ export class IpcRouter {
       }),
       (triggers) => triggers.stop()
     )
-    const hotkeyProbe = new HotkeyProbeService(nativeHotkeyProbe(macHotkeysHelperPath(mainApp.isPackaged, process.resourcesPath)), globalShortcut, () => app.isReady())
+    const hotkeyProbe = new HotkeyProbeService(createPlatformHotkeyProbe(process.platform, mainApp.isPackaged, process.resourcesPath), globalShortcut, () => app.isReady())
     const triggers = this.#triggers
     const stopDeclarativePlugin = (pluginId: string): void => {
       this.#attribution?.revokePlugin(pluginId)
@@ -1260,6 +1398,7 @@ export class IpcRouter {
       events.publishHostToMain('plugin_runtime_stopped', { pluginId })
     }
     const effectiveDevAllowDrafts = !mainApp.isPackaged && options.devAllowDrafts === true
+    this.#allowDevDrafts = effectiveDevAllowDrafts
     this.#plugins = constructionScope.own(
       new PluginInstallService(services.dataRoot, events, {
         state: this.#pluginState,
@@ -1378,6 +1517,7 @@ export class IpcRouter {
     this.#removeToolRuntimeListener = registry.onRemoved((id) => toolRuntime.closeOwner(id))
     constructionScope.ownCleanup(this.#removeToolRuntimeListener)
     const readBundledManifest = createBundledManifestReader(options.pluginResources.webRoot)
+    this.#readBundledManifest = readBundledManifest
     const readInstalledManifest = (pluginId: string) => plugins.withPluginManifest(pluginId, async manifest => manifest)
     this.#attribution = constructionScope.own(
       new DeclarativePluginAttributionService(registry, {
@@ -1393,7 +1533,9 @@ export class IpcRouter {
             }
           : readBundledManifest,
         readInstalled: readInstalledManifest,
-        isRevoked: (pluginId) => plugins.isRevoked(pluginId)
+        isRevoked: effectiveDevAllowDrafts
+          ? async () => ({ revoked: false })
+          : (pluginId) => plugins.isRevoked(pluginId)
       }),
       attribution => attribution.stop()
     )
@@ -1454,6 +1596,7 @@ export class IpcRouter {
       new PluginWindowManager({ registry, manifests: plugins,
         sessions: this.#pluginSessions, state: this.#pluginState, events,
         pluginRoot: options.pluginResources.pluginRoot, isDarkMode: () => nativeTheme.shouldUseDarkColors,
+        ...(effectiveDevAllowDrafts ? { allowDevRevoked: true } : {}),
         requestExit: (owner, isKill) => this.#stopping
           ? Promise.resolve('STOPPED')
           : events.requestPluginExit(owner, isKill)
@@ -1793,7 +1936,7 @@ export class IpcRouter {
           return { success: true, pluginId: input.pluginId, revoked: input.revoked }
         }
         await plugins.markRevoked(input.pluginId, input.revoked, input.reason)
-        if (input.revoked) {
+        if (input.revoked && !effectiveDevAllowDrafts) {
           stopDeclarativePlugin(input.pluginId)
           system.releasePluginPowerSessions(input.pluginId)
           toolRuntime.clearPluginLeases(input.pluginId)
@@ -3209,13 +3352,23 @@ export class IpcRouter {
         const target = await services.screenshots.resolveScannedScreenshot(input?.filePath)
         return { success: await services.screenshots.deleteScreenshot(target.path) }
       },
-      async applications_list(params) {
+      async applications_list(params, caller) {
         const input = (params || {}) as { query?: string; includeSystemComponents?: boolean; forceRefresh?: boolean }
         const opts = {
           ...(input?.includeSystemComponents !== undefined ? { includeSystemComponents: input.includeSystemComponents } : {}),
           ...(input?.forceRefresh !== undefined ? { forceRefresh: input.forceRefresh } : {})
         }
-        return services.applications.searchApplications(input?.query, opts)
+        const apps = await services.applications.searchApplications(input?.query, opts)
+        const appEntries: ResultGrantEntry[] = []
+        for (const item of apps) {
+          if (typeof item.installLocation === 'string' && item.installLocation.trim()) {
+            appEntries.push({ path: item.installLocation.trim(), isDir: true })
+          }
+        }
+        if (appEntries.length > 0) {
+          await grantResultsForCaller(files, caller, appEntries, 'common-folder')
+        }
+        return apps
       },
       async applications_uninstall(params, caller) {
         await requirePluginPermission(caller, 'system', plugins)
@@ -3281,9 +3434,21 @@ export class IpcRouter {
       async downloads_manager(params, caller, signal) {
         await requirePluginPermission(caller, 'fs', plugins)
         const input = params as { action: 'discover' | 'validate'; customDirs?: string[]; dirPath?: string }
-        return builtinPluginHost.handlePluginCall('DownloadsManagerPlugin',
+        const result = await builtinPluginHost.handlePluginCall('DownloadsManagerPlugin',
           input.action === 'discover' ? 'discoverSources' : 'validateCustomDir',
           input.action === 'discover' ? { customDirs: input.customDirs } : { dirPath: input.dirPath }, signal, caller)
+        if (input.action === 'discover' && result && typeof result === 'object' && Array.isArray((result as { sources?: unknown[] }).sources)) {
+          const sourceEntries: ResultGrantEntry[] = []
+          for (const src of (result as { sources: Array<{ path?: unknown }> }).sources) {
+            if (typeof src?.path === 'string' && src.path.trim()) {
+              sourceEntries.push({ path: src.path.trim(), isDir: true })
+            }
+          }
+          if (sourceEntries.length > 0) {
+            await grantResultsForCaller(files, caller, sourceEntries, 'common-folder')
+          }
+        }
+        return result
       },
       async image_ocr(params, caller, signal) {
         const input = params as ImageOcrRequest
@@ -3361,9 +3526,25 @@ export class IpcRouter {
         await requirePluginPermission(caller, 'system', plugins)
         return dnsBenchmark.handle(params, caller, signal)
       },
+      async network_adapter(params, caller, signal) {
+        await requirePluginPermission(caller, 'network', plugins)
+        return networkAdapter.handle(params, caller, signal)
+      },
+      async context_menu(params, caller, signal) {
+        await requirePluginPermission(caller, 'system', plugins)
+        return contextMenu.handle(params, caller, signal)
+      },
       async browser_bookmarks_cancel(params, caller) {
         await requirePluginPermission(caller, 'fs', plugins)
         return browserBookmarks.cancel(params, caller)
+      },
+      async browser_history_query(params, caller, signal) {
+        await requirePluginPermission(caller, 'fs', plugins)
+        return browserHistory.query(params, caller, signal)
+      },
+      async browser_history_cancel(params, caller) {
+        await requirePluginPermission(caller, 'fs', plugins)
+        return browserHistory.cancel(params, caller)
       },
       async media_metadata(params, caller, signal) {
         return mediaMetadata.execute(params, caller, signal)
@@ -3655,8 +3836,12 @@ export class IpcRouter {
         () => this.#startupManager.stop(),
         () => this.#removeStartupListener(),
         () => this.#browserBookmarks.stop(),
+        () => this.#browserHistory.stop(),
         () => this.#keyboardLock.stop(),
         () => this.#dnsBenchmark.stop(),
+        () => this.#networkAdapter.stop(),
+        () => this.#contextMenu.stop(),
+        () => this.#removeContextMenuWindowListener(),
         () => this.#dockerManager.stop(),
         () => this.#removeDockerWindowListener(),
         () => this.#environmentManager.stop(),

@@ -374,6 +374,8 @@ export const methodCapabilities = {
   recent_projects: ['main', 'plugin'],
   startup_manager: ['main', 'plugin'],
   browser_bookmarks_scan: ['main', 'plugin'],
+  browser_history_query: ['main', 'plugin'],
+  browser_history_cancel: ['main', 'plugin'],
   downloads_manager: ['main', 'plugin'],
   image_ocr: ['main', 'plugin'],
   formula_ocr: ['main', 'plugin'],
@@ -386,6 +388,8 @@ export const methodCapabilities = {
   network_speedtest: ['main', 'plugin'],
   hotkey_probe: ['main', 'plugin'],
   dns_benchmark: ['main', 'plugin'],
+  network_adapter: ['main', 'plugin'],
+  context_menu: ['main', 'plugin'],
   browser_bookmarks_cancel: ['main', 'plugin'],
   media_metadata: ['main', 'plugin'],
   media_metadata_cancel: ['main', 'plugin'],
@@ -409,7 +413,7 @@ export const methodCapabilities = {
   script_commands_execute: ['main', 'plugin'],
   script_commands_create: ['main', 'plugin'],
   script_commands_reload: ['main', 'plugin'],
-  // 第三方引擎工具池与主进程薄原语（14 个统一契约接口）
+  // 第三方引擎工具池与主进程薄原语（26 个统一契约接口）
   tool_runtime_capabilities: ['main', 'plugin'],
   tool_runtime_ensure: ['main', 'plugin'],
   tool_task_cancel: ['main', 'plugin'],
@@ -417,13 +421,25 @@ export const methodCapabilities = {
   tool_commonlibs_clean: ['main'],
   tool_media_probe: ['main', 'plugin'],
   tool_media_transcode_run: ['main', 'plugin'],
+  tool_media_capture_sources: ['main', 'plugin'],
+  tool_media_capture_start: ['main', 'plugin'],
+  tool_media_capture_stop: ['main', 'plugin'],
+  tool_media_capture_status: ['main', 'plugin'],
   tool_download_stream_probe: ['main', 'plugin'],
   tool_download_stream_run: ['main', 'plugin'],
   tool_download_transfer_add: ['main', 'plugin'],
   tool_download_transfer_pause: ['main', 'plugin'],
   tool_download_transfer_resume: ['main', 'plugin'],
   tool_download_transfer_cancel: ['main', 'plugin'],
-  tool_download_transfer_status: ['main', 'plugin']
+  tool_download_transfer_status: ['main', 'plugin'],
+  tool_archive_list: ['main', 'plugin'],
+  tool_archive_extract: ['main', 'plugin'],
+  tool_archive_create: ['main', 'plugin'],
+  tool_document_pdf_inspect: ['main', 'plugin'],
+  tool_document_pdf_transform: ['main', 'plugin'],
+  tool_document_pdf_render: ['main', 'plugin'],
+  tool_image_inspect: ['main', 'plugin'],
+  tool_image_process: ['main', 'plugin']
 } as const satisfies Record<string, readonly CallerType[]>
 
 export type AllowedMethod = keyof typeof methodCapabilities

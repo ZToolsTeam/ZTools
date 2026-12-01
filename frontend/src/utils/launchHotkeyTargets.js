@@ -26,25 +26,44 @@ export function buildLaunchHotkeyMap(triggers, shouldExclude = () => false) {
     if (shouldExclude(trigger)) continue
     const target = getLaunchHotkeyTarget(trigger)
     if (!target) continue
-    const previousTriggerIds = map[target.id]?.triggerIds || []
-    map[target.id] = {
-      triggerId: trigger.id,
-      triggerIds: [...previousTriggerIds, trigger.id],
-      key: trigger.config?.key || '',
-      kind: target.kind,
-      ownerId: target.ownerId
-    }
+    const enabled = trigger.enabled !== false
+    const effectiveEnabled = enabled && trigger.effectiveEnabled !== false
+    const previous = map[target.id]
+    const previousTriggerIds = previous?.triggerIds || []
+    const nextTriggerIds = trigger.id && !previousTriggerIds.includes(trigger.id)
+      ? [...previousTriggerIds, trigger.id]
+      : previousTriggerIds
+    // 同目标存在历史多条触发器时，保留生效中的那条作为主展示项，同时收集全部 triggerIds 供更新/清除时清扫
+    const keepPreviousPrimary = Boolean(
+      previous && previous.effectiveEnabled && !effectiveEnabled
+    )
+    map[target.id] = keepPreviousPrimary
+      ? {
+          ...previous,
+          triggerIds: nextTriggerIds
+        }
+      : {
+          triggerId: trigger.id,
+          triggerIds: nextTriggerIds,
+          key: trigger.config?.key || '',
+          kind: target.kind,
+          ownerId: target.ownerId,
+          enabled,
+          effectiveEnabled
+        }
   }
   return map
 }
 
-export function buildLaunchHotkeyRegistration(target, hotkey) {
+export function buildLaunchHotkeyRegistration(target, hotkey, existingTriggerId = '') {
   const targetId = typeof target?.id === 'string' ? target.id.trim() : ''
   if (!target || target.kind !== 'plugin' || !targetId) {
     throw new Error(t('hotkey.launchModal.pluginOnly'))
   }
 
+  const normalizedId = typeof existingTriggerId === 'string' ? existingTriggerId.trim() : ''
   return {
+    ...(normalizedId ? { id: normalizedId } : {}),
     pluginId: targetId,
     type: 'hotkey',
     enabled: true,

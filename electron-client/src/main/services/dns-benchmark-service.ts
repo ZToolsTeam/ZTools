@@ -3,6 +3,7 @@ import type { CallerIdentity } from '../../contracts/capabilities.js'
 import { ZToolsError, errorCodes } from '../../contracts/errors.js'
 import { DnsBackupStore } from './dns-backup-store.js'
 import { MacDnsNetworkProvider, type DnsNetworkProvider } from './dns-network-provider.js'
+import { WinDnsNetworkProvider } from './win-dns-network-provider.js'
 import { benchmarkDnsServers, DNS_PROBE_DOMAIN } from './dns-resolver-probe.js'
 import { DnsWriteOutcomeUnknownError } from './dns-write-command.js'
 
@@ -15,7 +16,10 @@ export class DnsBenchmarkService {
   #mutation: Promise<unknown> | undefined
   #mutationTask: { operationId: string; owner: string; controller: AbortController } | undefined
   #stopped = false
-  constructor(private readonly backups: DnsBackupStore, private readonly provider: DnsNetworkProvider = new MacDnsNetworkProvider(), private readonly platform = process.platform) {}
+  private readonly provider: DnsNetworkProvider
+  constructor(private readonly backups: DnsBackupStore, provider?: DnsNetworkProvider, private readonly platform = process.platform) {
+    this.provider = provider ?? (platform === 'win32' ? new WinDnsNetworkProvider() : new MacDnsNetworkProvider())
+  }
   async stop() {
     this.#stopped = true
     this.#mutationTask?.controller.abort(new Error('DNS service has stopped'))
@@ -41,7 +45,7 @@ export class DnsBenchmarkService {
   async #handle(value: unknown, caller: CallerIdentity, signal: AbortSignal): Promise<unknown> {
     validateDnsRequest(value); signal.throwIfAborted()
     if (this.#stopped) throw new Error('DNS service has stopped')
-    if (this.platform !== 'darwin') throw new Error('This DNS configuration channel is currently supported only on macOS')
+    if (this.platform !== 'darwin' && this.platform !== 'win32') throw new Error('This DNS configuration channel is only supported on macOS and Windows')
     const key = owner(caller)
     if (value.action === 'cancel') {
       if (this.#mutationTask?.operationId === value.operationId) {

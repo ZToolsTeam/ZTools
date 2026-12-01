@@ -647,7 +647,7 @@ describe('SecureStorage / terminateProcess：走插件专属通道', () => {
   })
 
   it('terminateProcess：带令牌、IPC 超时 = 等待时间 + 5 秒、错误码与 details 透传、宿主过旧报 HOST_FEATURE_UNAVAILABLE', async () => {
-    const { apis, release } = await setup('kill-process')
+    const { apis, release } = await setup('process-monitor')
     expect(await apis.terminateProcess(1234, { mode: 'force', tree: true, expectedName: 'sleep' })).toEqual({
       pid: 1234, mode: 'force', tree: false, terminated: [1234]
     })
@@ -662,9 +662,9 @@ describe('SecureStorage / terminateProcess：走插件专属通道', () => {
     })
     await expect(apis.terminateProcess(77)).rejects.toMatchObject({ code: 'PROCESS_TERMINATE_TIMEOUT', details: { stillRunning: [77] } })
     for (const pid of [0, 1, -5, 1.5, '12', 2 ** 32]) await expect(apis.terminateProcess(pid)).rejects.toMatchObject({ code: 'INVALID_REQUEST' })
-    const unattributed = createPluginHostApis({ pluginId: 'kill-process' })
+    const unattributed = createPluginHostApis({ pluginId: 'process-monitor' })
     await expect(unattributed.terminateProcess(1234)).rejects.toMatchObject({ code: 'PLUGIN_IDENTITY_REQUIRED' })
-    const oldHost = createPluginHostApis({ pluginId: 'kill-process', methods: {} })
+    const oldHost = createPluginHostApis({ pluginId: 'process-monitor', methods: {} })
     await expect(oldHost.terminateProcess(1234)).rejects.toMatchObject({ code: 'HOST_FEATURE_UNAVAILABLE' })
     release()
   })

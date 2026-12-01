@@ -874,7 +874,7 @@ int RunSelfTest() {
       pipe_server->service_sid_string().empty() || manifest == nullptr ||
       dll_loader == nullptr ||
       !dll_loader->system_only_ready() || command_policy == nullptr ||
-      command_policy->allowed_target_count() != 1 ||
+      command_policy->allowed_target_count() != 6 ||
       runtime.command_dispatcher() == nullptr) {
     return 22;
   }

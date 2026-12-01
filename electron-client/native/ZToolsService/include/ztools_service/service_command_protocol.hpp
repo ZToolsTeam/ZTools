@@ -18,7 +18,7 @@ inline constexpr std::size_t kServiceCommandMaxDllPayloadBytes = 256 * 1024;
 // Responses have no command envelope, but must leave room for the frame proof.
 inline constexpr std::size_t kServiceMaxDllResponseBytes =
     kServiceMaxPayloadSize - kServiceProofSize;
-inline constexpr std::size_t kServiceCommandMaxBuiltinPayloadBytes = 64 * 1024;
+inline constexpr std::size_t kServiceCommandMaxBuiltinPayloadBytes = 256 * 1024;
 
 enum class ServiceCommandType : std::uint16_t {
   policy_check = 1,

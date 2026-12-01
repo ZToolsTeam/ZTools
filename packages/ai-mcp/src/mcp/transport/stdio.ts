@@ -188,6 +188,9 @@ function terminatePosixProcess(child: ChildProcess, graceMs = 2000): Promise<voi
   });
 }
 
+/** 单帧 JSON-RPC 接收缓冲区最大字节上限（32 MiB），防止恶意/异常输出导致 OOM */
+const MAX_STDIO_BUFFER_BYTES = 32 * 1024 * 1024;
+
 export class StdioTransport implements McpTransport {
   private childProcess?: ChildProcess;
   private inStream?: Writable;
@@ -199,6 +202,7 @@ export class StdioTransport implements McpTransport {
   private connected: boolean = false;
   private closedEmitted: boolean = false;
   private options?: StdioClientOptions;
+  private onInError?: (err: NodeJS.ErrnoException) => void;
   private onOutData?: (chunk: Buffer) => void;
   private onOutError?: (err: Error) => void;
   private onOutEnd?: () => void;
@@ -222,6 +226,7 @@ export class StdioTransport implements McpTransport {
       const child = spawn(this.options.command, this.options.args || [], {
         cwd: this.options.cwd,
         env: sanitizedEnv,
+        windowsHide: true,
         stdio: ['pipe', 'pipe', 'inherit']
       });
 
@@ -246,6 +251,11 @@ export class StdioTransport implements McpTransport {
     this.connected = true;
     this.closedEmitted = false;
 
+    this.onInError = (err: NodeJS.ErrnoException) => {
+      // 子进程提前退出时写入 stdin 可能触发 EPIPE/EOF，防止未捕获流错误击穿宿主进程
+      if (err.code === 'EPIPE' || err.code === 'EOF') return;
+      this.emitError(err);
+    };
     this.onOutData = (chunk: Buffer) => {
       this.handleData(chunk.toString('utf-8'));
     };
@@ -257,6 +267,7 @@ export class StdioTransport implements McpTransport {
       this.emitClose();
     };
 
+    this.inStream.on('error', this.onInError);
     this.outStream.on('data', this.onOutData);
     this.outStream.on('error', this.onOutError);
     this.outStream.on('end', this.onOutEnd);
@@ -264,6 +275,13 @@ export class StdioTransport implements McpTransport {
 
   private handleData(text: string): void {
     this.buffer += text;
+    if (Buffer.byteLength(this.buffer, 'utf8') > MAX_STDIO_BUFFER_BYTES) {
+      this.buffer = '';
+      this.connected = false;
+      this.emitError(new Error(`StdioTransport incoming frame buffer exceeded ${MAX_STDIO_BUFFER_BYTES} bytes`));
+      void this.close();
+      return;
+    }
     const lines = this.buffer.split('\n');
     this.buffer = lines.pop() || '';
 
@@ -305,7 +323,11 @@ export class StdioTransport implements McpTransport {
     const wasConnected = this.connected;
     this.connected = false;
 
-    // 卸载输出流事件监听，避免关闭过程中触发多余回调
+    // 卸载输入/输出流事件监听，避免关闭过程中触发多余回调
+    if (this.inStream && this.onInError) {
+      this.inStream.removeListener('error', this.onInError);
+    }
+    this.onInError = undefined;
     if (this.outStream) {
       if (this.onOutData) this.outStream.removeListener('data', this.onOutData);
       if (this.onOutError) this.outStream.removeListener('error', this.onOutError);

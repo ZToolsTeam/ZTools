@@ -1,12 +1,30 @@
 import { spawn } from 'node:child_process'
 
-/** 等待 close 后才完成，取消和超时均先终止辅助进程，不把 error 事件当成资源已释放。 */
+/** 等待 close 后才完成，取消和超时均先终止辅助进程；启动 error 立即清理并 reject，防止挂起。 */
 export function runProjectCommand(file: string, args: string[], signal: AbortSignal, timeoutMs: number, env = process.env): Promise<string> {
   signal.throwIfAborted()
   return new Promise((resolve, reject) => {
-    const child = spawn(file, args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'], env })
+    const child = spawn(file, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env })
     let failure: Error | undefined, force: NodeJS.Timeout | undefined, size = 0
+    let settled = false
     const output: Buffer[] = [], errors: Buffer[] = []
+    const cleanup = () => {
+      clearTimeout(timeout)
+      if (force) clearTimeout(force)
+      signal.removeEventListener('abort', abort)
+    }
+    const fail = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+    const succeed = (text: string) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(text)
+    }
     const end = (reason: Error) => {
       failure ??= reason
       if (force) return
@@ -21,12 +39,15 @@ export function runProjectCommand(file: string, args: string[], signal: AbortSig
       else list.push(chunk)
     }
     child.stdout.on('data', chunk => read(output, chunk)); child.stderr.on('data', chunk => read(errors, chunk))
-    child.on('error', error => { failure ??= error })
+    child.once('error', error => {
+      // 可执行文件启动失败（如 ENOENT）可能不触发 close，必须立即清理定时器并 reject
+      failure ??= error
+      fail(failure)
+    })
     child.once('close', (code, exitSignal) => {
-      clearTimeout(timeout); if (force) clearTimeout(force); signal.removeEventListener('abort', abort)
-      if (failure) reject(failure)
-      else if (code !== 0 || exitSignal) reject(new Error(`System open command failed: ${Buffer.concat(errors).toString('utf8').trim().slice(0, 1500) || exitSignal || code}`))
-      else resolve(Buffer.concat(output).toString('utf8'))
+      if (failure) fail(failure)
+      else if (code !== 0 || exitSignal) fail(new Error(`System open command failed: ${Buffer.concat(errors).toString('utf8').trim().slice(0, 1500) || exitSignal || code}`))
+      else succeed(Buffer.concat(output).toString('utf8'))
     })
     signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort()
   })

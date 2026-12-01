@@ -1,10 +1,16 @@
 import { compareOsVersions, inspectMacDeployment, inspectMacBundleMinimumOs } from './macos-minimum-os.mjs'
+import { listPackage, uncache } from '@electron/asar'
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const REQUIRED_ARCHITECTURES = Object.freeze(['arm64', 'x86_64'])
+export const MACOS_CANVAS_UNIVERSAL_ADDON =
+  'Contents/Resources/app.asar.unpacked/node_modules/@napi-rs/canvas/skia.darwin-universal.node'
+const FORBIDDEN_NESTED_PDFJS_NAPI_RS_REGEX = /(?:^|\/)pdfjs-dist\/node_modules\/@napi-rs(?:\/|$)/i
+const FORBIDDEN_SINGLE_ARCH_CANVAS_REGEX =
+  /(?:^|\/)node_modules\/@napi-rs\/canvas-(?!darwin-universal(?:\/|$))[^/]+(?:\/|$)/i
 const MAC_NATIVE_LOAD_PROOF_UNAVAILABLE = 'MAC_NATIVE_SAME_OBJECT_PROOF_UNAVAILABLE'
 const MAC_NATIVE_GROUP_INCOMPLETE = 'MAC_NATIVE_GROUP_INCOMPLETE_UNAVAILABLE'
 const MAC_NATIVE_GROUP_INVALID_MODE = 'MAC_NATIVE_GROUP_MODE_INVALID'
@@ -143,6 +149,61 @@ function inspectNativeHostGroup(fsApi, root, entries, machoFiles) {
   throw codedError(MAC_NATIVE_LOAD_PROOF_UNAVAILABLE)
 }
 
+function defaultListAsarEntries(asarPath) {
+  uncache(asarPath)
+  return listPackage(asarPath)
+}
+
+/**
+ * 校验 macOS Universal 产物中 @napi-rs/canvas 的 skia.darwin-universal.node 存在且通过双切片审计，
+ * 并硬断言 bundle 目录及 app.asar 均不存在 pdfjs-dist/node_modules/@napi-rs 嵌套残留或单架构子包残留。
+ */
+function inspectCanvasAndNestedDependencies({ fsApi, root, entries, machoFiles, listAsarEntries }) {
+  for (const relativePath of entries.keys()) {
+    const normalized = relativePath.replaceAll('\\', '/')
+    if (FORBIDDEN_NESTED_PDFJS_NAPI_RS_REGEX.test(normalized)) {
+      throw new Error(`bundle 包含禁止的嵌套依赖 pdfjs-dist/node_modules/@napi-rs: ${relativePath}`)
+    }
+    if (FORBIDDEN_SINGLE_ARCH_CANVAS_REGEX.test(normalized)) {
+      throw new Error(`bundle 包含禁止的单架构 @napi-rs/canvas 子包残留: ${relativePath}`)
+    }
+  }
+
+  const asarRelativePath = path.join('Contents', 'Resources', 'app.asar')
+  const asarEntry = entries.get(asarRelativePath)
+  if (asarEntry?.isFile && !asarEntry.isSymbolicLink && (listAsarEntries || fsApi === fs)) {
+    const reader = listAsarEntries ?? defaultListAsarEntries
+    let asarEntries
+    try {
+      asarEntries = reader(path.join(root, asarRelativePath))
+    } catch (error) {
+      throw new Error(`无法读取 app.asar 条目清单: ${errorMessage(error)}`)
+    }
+    if (!Array.isArray(asarEntries)) {
+      throw new Error('app.asar 条目清单无效')
+    }
+    for (const rawEntry of asarEntries) {
+      const normalized = String(rawEntry).replaceAll('\\', '/')
+      if (FORBIDDEN_NESTED_PDFJS_NAPI_RS_REGEX.test(normalized)) {
+        throw new Error(`app.asar 包含禁止的嵌套依赖 pdfjs-dist/node_modules/@napi-rs: ${rawEntry}`)
+      }
+      if (FORBIDDEN_SINGLE_ARCH_CANVAS_REGEX.test(normalized)) {
+        throw new Error(`app.asar 包含禁止的单架构 @napi-rs/canvas 子包残留: ${rawEntry}`)
+      }
+    }
+  }
+
+  const expectedCanvasRelative = path.join(...MACOS_CANVAS_UNIVERSAL_ADDON.split('/'))
+  const canvasEntry = entries.get(expectedCanvasRelative)
+  if (!canvasEntry?.isFile || canvasEntry.isSymbolicLink) {
+    throw new Error(`缺少 @napi-rs/canvas macOS Universal native addon: ${MACOS_CANVAS_UNIVERSAL_ADDON}`)
+  }
+  const normalizedMachoSet = new Set(machoFiles.map((file) => file.replaceAll('\\', '/')))
+  if (!normalizedMachoSet.has(MACOS_CANVAS_UNIVERSAL_ADDON)) {
+    throw new Error(`@napi-rs/canvas macOS Universal native addon 未通过 Mach-O 双切片验证: ${MACOS_CANVAS_UNIVERSAL_ADDON}`)
+  }
+}
+
 /**
  * Read-only, injectable bundle verifier. `inspectFile` must return
  * `{ kind: 'other' }` or `{ kind: 'macho', architectures: string[] }`.
@@ -150,7 +211,8 @@ function inspectNativeHostGroup(fsApi, root, entries, machoFiles) {
  * provide a deterministic in-memory filesystem in tests.
  */
 export function verifyMacosUniversalBundle({ bundlePath, fsApi = fs, inspectFile = inspectMacosFile,
-  minimumOs, inspectDeployment = inspectMacDeployment, inspectBundleMinimumOs = inspectMacBundleMinimumOs }) {
+  minimumOs, inspectDeployment = inspectMacDeployment, inspectBundleMinimumOs = inspectMacBundleMinimumOs,
+  listAsarEntries }) {
   if (minimumOs !== undefined) compareOsVersions(minimumOs, minimumOs)
   if (typeof bundlePath !== 'string' || bundlePath.trim() === '') {
     throw new Error('必须提供 .app bundle 路径')
@@ -288,6 +350,13 @@ export function verifyMacosUniversalBundle({ bundlePath, fsApi = fs, inspectFile
     throw new Error('.app bundle 中没有发现 Mach-O 文件')
   }
   const nativeHost = inspectNativeHostGroup(fsApi, root, bundleEntries, machoFiles)
+  inspectCanvasAndNestedDependencies({
+    fsApi,
+    root,
+    entries: bundleEntries,
+    machoFiles,
+    listAsarEntries
+  })
   return {
     bundlePath: root,
     scannedRegularFiles,

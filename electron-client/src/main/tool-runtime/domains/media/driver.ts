@@ -1,9 +1,13 @@
 import type { ToolCapabilityStatus } from '../../../../contracts/tool-runtime/common.js'
 import type {
   MediaAudioCodec,
+  MediaAudioFadeOption,
   MediaContainerFormat,
+  MediaCropOption,
+  MediaFlipDirection,
   MediaPrimitiveId,
   MediaProbeItem,
+  MediaRotateAngle,
   MediaScaleOption,
   MediaTranscodeResponse,
   MediaTrimOption,
@@ -43,6 +47,12 @@ export interface ResolvedMediaTranscodeJob {
   readonly scale?: MediaScaleOption
   readonly trim?: MediaTrimOption
   readonly watermark?: ResolvedMediaWatermarkOption
+  readonly crop?: MediaCropOption
+  readonly rotate?: MediaRotateAngle
+  readonly flip?: MediaFlipDirection
+  readonly speedFactor?: number
+  readonly audioGainDb?: number
+  readonly audioFade?: MediaAudioFadeOption
 }
 
 export interface MediaDriverExecutionContext {

@@ -1,7 +1,6 @@
 export const MAC_PLUGIN_BASELINE_IDS = Object.freeze([
-  'calculator', 'calendar', 'chinese-number-converter', 'color-picker', 'crypto-tool',
-  'exchange-rate', 'text-formatter', 'timestamp', 'todo', 'translator',
-  'unit-converter', 'uuid-generator', 'world-clock'
+  'calculator', 'calendar', 'color-picker', 'crypto-tool', 'exchange-rate',
+  'text-formatter', 'timestamp', 'todo', 'translator', 'uuid-generator', 'world-clock'
 ])
 
 export function isPluginTarget(url, pluginId) {

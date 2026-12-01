@@ -4,6 +4,9 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import type { CallerIdentity } from '../../contracts/capabilities.js'
 import { validateKeyboardLockRequest, type KeyboardLockState } from '../../contracts/keyboard-lock.js'
 import { t } from '../i18n/index.js'
+import { winInputLockPath } from '../platform/windows/win-helper-path.js'
+
+export { winInputLockPath }
 
 const errorCodeKeys: Record<string, string> = {
   ACCESSIBILITY_REQUIRED: 'keyboardLock.error.accessibilityRequired',
@@ -19,6 +22,9 @@ function localizedLockError(code: unknown): string {
 }
 export function macInputLockPath(isPackaged: boolean, resourcesPath: string) {
   return isPackaged ? path.join(resourcesPath, 'native', 'ZToolsMacInputLock') : path.resolve(__dirname, '../../mac-input-lock-native/native/ZToolsMacInputLock')
+}
+export function platformInputLockPath(isPackaged: boolean, resourcesPath: string, platform: NodeJS.Platform = process.platform) {
+  return platform === 'win32' ? winInputLockPath(isPackaged, resourcesPath) : macInputLockPath(isPackaged, resourcesPath)
 }
 function owner(caller: CallerIdentity) { return JSON.stringify([caller.webContentsId, caller.pluginId, caller.pluginInstanceId, caller.attributedPlugin?.sessionId]) }
 type LockJob = {
@@ -39,9 +45,10 @@ export class KeyboardLockService {
     if (job && (job.owner !== key || job.state.operationId !== value.operationId)) throw new Error(t('keyboardLock.error.inUseByAnotherWindow'))
     if (value.action === 'start') {
       if (job) throw new Error(t('keyboardLock.error.busy'))
-      if (this.platform !== 'darwin') throw new Error(t('keyboardLock.error.unsupportedPlatform'))
+      if (this.platform !== 'darwin' && this.platform !== 'win32') throw new Error(t('keyboardLock.error.unsupportedPlatform'))
+      const isAbs = this.platform === 'win32' ? (path.win32.isAbsolute(this.executable) || path.isAbsolute(this.executable)) : path.isAbsolute(this.executable)
       const file = fs.lstatSync(this.executable, { throwIfNoEntry: false })
-      if (!path.isAbsolute(this.executable) || !file?.isFile() || file.isSymbolicLink()) throw new Error(t('keyboardLock.error.helperNotBuilt'))
+      if (!isAbs || !file?.isFile() || file.isSymbolicLink()) throw new Error(t('keyboardLock.error.helperNotBuilt'))
       return this.#start(key, value.operationId, value.durationSeconds!, value.lockPointer!, signal)
     }
     if (!job) return this.#last?.owner === key && this.#last.state.operationId === value.operationId ? { ...this.#last.state } : {

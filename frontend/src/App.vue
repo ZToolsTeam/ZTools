@@ -27,6 +27,7 @@ import {
 } from '@/utils/keymap'
 import { dispatchSyntheticRecorderHotkey } from '@/utils/hotkeyRecorder'
 import { resolveErrorMessage } from '@/utils/errorMessage'
+import { executeDeclarativeNoViewCommand } from '@/utils/declarativePluginLoader'
 import {
   windowModeState,
   WINDOW_MODES,
@@ -291,8 +292,16 @@ onMounted(async () => {
         await window.ztools.events.subscribe('hotkey_conflicts_detected').catch((subErr) => {
           console.warn('订阅 hotkey_conflicts_detected 失败:', subErr)
         })
+        await window.ztools.events.subscribe('hotkey_action_failed').catch((subErr) => {
+          console.warn('订阅 hotkey_action_failed 失败:', subErr)
+        })
+        await window.ztools.events.subscribe('declarative_noview_hotkey').catch((subErr) => {
+          console.warn('订阅 declarative_noview_hotkey 失败:', subErr)
+        })
         if (isAppUnmounted) return
         window.ztools.events.on('hotkey_conflicts_detected', handleHotkeyConflictsDetected)
+        window.ztools.events.on('hotkey_action_failed', handleHotkeyActionFailed)
+        window.ztools.events.on('declarative_noview_hotkey', handleDeclarativeNoViewHotkey)
         window.ztools.events.on('toggle_launcher_mode', handleToggleLauncher)
       }
     } catch (e) {
@@ -300,6 +309,50 @@ onMounted(async () => {
     }
   }
 })
+
+const resolvePluginDisplayName = (pluginId) => {
+  const pid = String(pluginId || '').trim()
+  if (!pid) return ''
+  const matched = (pluginsStore.installedPlugins || []).find(
+    (p) => String(p.pluginId || p.id || '').toLowerCase() === pid.toLowerCase()
+  )
+  return matched ? (getLocalizedPluginName(matched) || pid) : pid
+}
+
+const handleHotkeyActionFailed = (event) => {
+  try {
+    const payload = event?.payload || event || {}
+    const targetName = resolvePluginDisplayName(payload.target)
+    const reason = resolveErrorMessage(payload.message || payload, 'common.unknownError')
+    const notice = targetName
+      ? t('app.hotkeyActionFailed', { target: targetName, reason })
+      : t('app.hotkeyActionFailedGeneric', { reason })
+    window.__ztoolsToast?.('error', notice)
+  } catch (e) {
+    console.error('处理快捷键动作失败事件异常:', e)
+  }
+}
+
+const handleDeclarativeNoViewHotkey = async (event) => {
+  const payload = event?.payload || event || {}
+  const pluginId = typeof payload.pluginId === 'string' ? payload.pluginId.trim() : ''
+  const featureCode = typeof payload.featureCode === 'string' ? payload.featureCode.trim() : ''
+  if (!pluginId || !featureCode) return
+  try {
+    await pluginsStore.markRecent?.(pluginId).catch(() => {})
+    const res = await executeDeclarativeNoViewCommand(pluginId, { featureCode })
+    if (res && res.success === false) {
+      const targetName = resolvePluginDisplayName(pluginId) || pluginId
+      const reason = resolveErrorMessage(res, 'common.unknownError')
+      window.__ztoolsToast?.('error', t('app.noViewHotkeyFailed', { target: targetName, reason }))
+    }
+  } catch (err) {
+    console.error('执行无视图功能快捷键失败:', pluginId, featureCode, err)
+    const targetName = resolvePluginDisplayName(pluginId) || pluginId
+    const reason = resolveErrorMessage(err, 'common.unknownError')
+    window.__ztoolsToast?.('error', t('app.noViewHotkeyFailed', { target: targetName, reason }))
+  }
+}
 
 const handleToggleLauncher = () => {
   switchWindowMode(WINDOW_MODES.LAUNCHER)
@@ -316,6 +369,8 @@ onBeforeUnmount(() => {
     // 清理快捷键与极客模式事件监听
     try {
       window.ztools?.events?.off?.('hotkey_conflicts_detected', handleHotkeyConflictsDetected)
+      window.ztools?.events?.off?.('hotkey_action_failed', handleHotkeyActionFailed)
+      window.ztools?.events?.off?.('declarative_noview_hotkey', handleDeclarativeNoViewHotkey)
       window.ztools?.events?.off?.('toggle_launcher_mode', handleToggleLauncher)
     } catch (e) {
       console.warn('清理快捷键/悬浮条事件监听失败:', e)

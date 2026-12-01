@@ -29,6 +29,11 @@ import type {
   ResolvedDownloadTransferAddJob
 } from '../driver.js'
 import { NativeHttpTransferEngine } from './native-http-transfer.js'
+import {
+  BROWSER_SNIFF_EXTENSION_ID,
+  BrowserSniffResolver,
+  toDownloadStreamProbeResponse
+} from './browser-sniff.js'
 
 /**
  * 下载能力域共享 Driver 基类：
@@ -48,6 +53,10 @@ export interface CommonDownloadDriverBaseOptions {
   readonly mediaExecRelPath?: string
   readonly fetchImpl?: typeof fetch
   readonly transferEngine?: NativeHttpTransferEngine
+  /** 可选断点续传状态索引目录 */
+  readonly transferStateDir?: string
+  /** 可选安全隔离浏览器嗅探解析器（仅白名单域名且常规解析失败时按需兜底） */
+  readonly browserSniffResolver?: BrowserSniffResolver
 }
 
 const STREAM_PROBE_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
@@ -267,7 +276,66 @@ export function parseStreamProbeOutput(rawStdout: string): DownloadStreamProbeRe
   }
 }
 
-export abstract class CommonDownloadDriverBase implements DownloadDomainDriver {
+/**
+ * 支持原生 HTTP 断点续传的下载驱动公共基类：
+ * 统一托管 NativeHttpTransferEngine 生命周期与传输控制方法委托，
+ * 供 CommonDownloadDriverBase 与 UnsupportedDownloadDriver 共享复用。
+ */
+export abstract class TransferDelegatingDownloadDriverBase implements DownloadDomainDriver {
+  abstract readonly platformName: DownloadDomainDriver['platformName']
+  readonly #transferEngine: NativeHttpTransferEngine
+
+  protected constructor(transferEngine: NativeHttpTransferEngine) {
+    this.#transferEngine = transferEngine
+  }
+
+  abstract getStaticToolIds(primitiveId: DownloadPrimitiveId): readonly string[]
+  abstract getOptionalExtensions(primitiveId: DownloadPrimitiveId): readonly string[]
+  abstract getCapabilityStatus(primitiveId: DownloadPrimitiveId): Promise<ToolCapabilityStatus>
+  abstract ensureCapability(
+    primitiveId: DownloadPrimitiveId,
+    signal?: AbortSignal,
+    onProgress?: (payload: ToolTaskProgressPayload) => void
+  ): Promise<{ readonly status: ToolCapabilityStatus; readonly provisioned: boolean }>
+  abstract probeStream(
+    job: ResolvedDownloadStreamProbeJob,
+    context: DownloadDriverExecutionContext
+  ): Promise<DownloadStreamProbeResponse>
+  abstract runStream(
+    job: ResolvedDownloadStreamRunJob,
+    context: DownloadDriverExecutionContext
+  ): Promise<DownloadStreamRunResponse>
+
+  addTransfer(
+    job: ResolvedDownloadTransferAddJob,
+    context: DownloadDriverExecutionContext
+  ): Promise<DownloadTransferRecord> {
+    return this.#transferEngine.add(job, context.onProgress)
+  }
+
+  pauseTransfer(taskId: ToolTaskId): Promise<DownloadTransferRecord> {
+    return this.#transferEngine.pause(taskId)
+  }
+
+  resumeTransfer(taskId: ToolTaskId): Promise<DownloadTransferRecord> {
+    return this.#transferEngine.resume(taskId)
+  }
+
+  cancelTransfer(taskId: ToolTaskId): Promise<DownloadTransferRecord> {
+    return this.#transferEngine.cancel(taskId)
+  }
+
+  async getTransferStatus(taskId?: ToolTaskId): Promise<readonly DownloadTransferRecord[]> {
+    await this.#transferEngine.loadPersistedTransfers()
+    return this.#transferEngine.status(taskId)
+  }
+
+  stop(): Promise<void> {
+    return this.#transferEngine.stop()
+  }
+}
+
+export abstract class CommonDownloadDriverBase extends TransferDelegatingDownloadDriverBase {
   readonly platformName: 'windows' | 'macos'
   readonly #tagPrefix: string
   readonly #commonLibs: CommonLibsManager
@@ -276,9 +344,16 @@ export abstract class CommonDownloadDriverBase implements DownloadDomainDriver {
   readonly #streamExecRelPath: string
   readonly #mediaToolId?: string
   readonly #mediaExecRelPath?: string
-  readonly #transferEngine: NativeHttpTransferEngine
+  readonly #browserSniff: BrowserSniffResolver
 
   protected constructor(options: CommonDownloadDriverBaseOptions) {
+    super(
+      options.transferEngine ??
+        new NativeHttpTransferEngine({
+          ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+          ...(options.transferStateDir ? { stateDir: options.transferStateDir } : {})
+        })
+    )
     this.platformName = options.platformName
     this.#tagPrefix = options.tagPrefix
     this.#commonLibs = options.commonLibs
@@ -289,16 +364,22 @@ export abstract class CommonDownloadDriverBase implements DownloadDomainDriver {
       this.#mediaToolId = options.mediaToolId
       this.#mediaExecRelPath = options.mediaExecRelPath
     }
-    this.#transferEngine =
-      options.transferEngine ??
-      new NativeHttpTransferEngine({
-        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {})
-      })
+    this.#browserSniff = options.browserSniffResolver ?? new BrowserSniffResolver()
   }
 
   getStaticToolIds(primitiveId: DownloadPrimitiveId): readonly string[] {
     if (primitiveId === 'download.stream') {
       return [this.#streamToolId]
+    }
+    return []
+  }
+
+  getOptionalExtensions(primitiveId: DownloadPrimitiveId): readonly string[] {
+    if (primitiveId === 'download.transfer') {
+      return ['resumable-persist']
+    }
+    if (primitiveId === 'download.stream') {
+      return [BROWSER_SNIFF_EXTENSION_ID]
     }
     return []
   }
@@ -389,6 +470,26 @@ export abstract class CommonDownloadDriverBase implements DownloadDomainDriver {
         }
         return parseStreamProbeOutput(res.stdout)
       })
+    } catch (error) {
+      if (!context.signal.aborted && this.#browserSniff.isDomainAllowed(job.url)) {
+        try {
+          const sniffed = await this.#browserSniff.resolve({
+            url: job.url,
+            timeoutMs: Math.min(job.timeoutMs, 20_000),
+            signal: context.signal
+          })
+          return toDownloadStreamProbeResponse(sniffed)
+        } catch (sniffError) {
+          // 遇到人机验证/滑块明确直抛，其余回退原始探测错误
+          if (
+            sniffError instanceof Error &&
+            /CAPTCHA_OR_HUMAN_VERIFICATION_REQUIRED/i.test(sniffError.message)
+          ) {
+            throw sniffError
+          }
+        }
+      }
+      throw error
     } finally {
       releaseActive()
     }
@@ -607,32 +708,5 @@ export abstract class CommonDownloadDriverBase implements DownloadDomainDriver {
       releaseMediaActive?.()
       releaseActive()
     }
-  }
-
-  addTransfer(
-    job: ResolvedDownloadTransferAddJob,
-    context: DownloadDriverExecutionContext
-  ): Promise<DownloadTransferRecord> {
-    return this.#transferEngine.add(job, context.onProgress)
-  }
-
-  pauseTransfer(taskId: ToolTaskId): Promise<DownloadTransferRecord> {
-    return this.#transferEngine.pause(taskId)
-  }
-
-  resumeTransfer(taskId: ToolTaskId): Promise<DownloadTransferRecord> {
-    return this.#transferEngine.resume(taskId)
-  }
-
-  cancelTransfer(taskId: ToolTaskId): Promise<DownloadTransferRecord> {
-    return this.#transferEngine.cancel(taskId)
-  }
-
-  async getTransferStatus(taskId?: ToolTaskId): Promise<readonly DownloadTransferRecord[]> {
-    return this.#transferEngine.status(taskId)
-  }
-
-  stop(): Promise<void> {
-    return this.#transferEngine.stop()
   }
 }

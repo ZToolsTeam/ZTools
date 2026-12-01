@@ -156,21 +156,25 @@ describe('官方标杆声明式应用注册表与端到端集成测试', () => {
     })
 
     it('大小写不敏感与首尾空白容错，且 getOfficialPlugin 始终返回 undefined', () => {
-      expect(isOfficialPlugin('  KILL-PROCESS  ')).toBe(true)
+      expect(isOfficialPlugin('  PROCESS-MONITOR  ')).toBe(true)
       expect(isOfficialPlugin('  GITHUB  ')).toBe(true)
       // 客户端已彻底移除旧示例实现，所有 ID（含大小写与空白）均返回 undefined
-      for (const id of ['github', '  GITHUB  ', 'kill-process', '  KILL-PROCESS  ', 'cleaner']) {
+      for (const id of ['github', '  GITHUB  ', 'process-monitor', '  PROCESS-MONITOR  ', 'cleaner']) {
         expect(getOfficialPlugin(id)).toBeUndefined()
       }
     })
   })
 
   describe('2. Pinia Store 集成与已安装列表合并', () => {
-    it.each(['darwin', 'win32'])('网络测速使用市场真实实现，仅 macOS 开放入口（%s）', async (platform) => {
+    it.each(['darwin', 'win32'])('网络测速使用市场真实实现，macOS 与 Windows 均开放入口（%s）', async (platform) => {
       vi.stubGlobal('__ZTOOLS_PLATFORM_OVERRIDE__', platform)
       const installed = {
         pluginId: 'speedtest', name: '网络测速', author: 'ZTools Team',
-        entry: 'dist/index.js', isDeclarative: true
+        entry: 'dist/index.js', isDeclarative: true,
+        targets: [
+          { id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any' },
+          { id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any' }
+        ]
       }
       vi.mocked(apiServer.getLocalPlugins).mockResolvedValue([installed])
       const store = usePluginsStore()
@@ -181,21 +185,22 @@ describe('官方标杆声明式应用注册表与端到端集成测试', () => {
       expect(getOfficialPlugin('speedtest')).toBeUndefined()
       expect(getOfficialPluginsList().some(p => p.pluginId === 'speedtest')).toBe(false)
       expect(isPluginVisible(' SPEEDTEST ')).toBe(true)
-      expect(isPluginSupportedOnCurrentPlatform(' SPEEDTEST ')).toBe(platform === 'darwin')
+      expect(isPluginSupportedOnCurrentPlatform(' SPEEDTEST ')).toBe(true)
+      expect(isPluginSupportedOnCurrentPlatform(installed)).toBe(true)
       const installedSpeedtest = store.installedPlugins.filter(p => p.pluginId === 'speedtest')
       mockPush.mockClear()
-      if (platform === 'darwin') {
-        expect(installedSpeedtest).toHaveLength(1)
-        expect(installedSpeedtest[0]).toMatchObject(installed)
-        await expect(store.openPlugin('speedtest')).resolves.toMatchObject({ success: true, isDeclarative: true })
-        expect(mockPush).toHaveBeenCalledWith(expect.objectContaining({
-          name: 'declarative', params: { pluginId: 'speedtest' }
-        }))
-      } else {
-        expect(installedSpeedtest).toEqual([])
-        await expect(store.openPlugin(' SPEEDTEST ')).rejects.toThrow('当前系统上暂不可用')
-        expect(mockPush).not.toHaveBeenCalled()
+      expect(installedSpeedtest).toHaveLength(1)
+      expect(installedSpeedtest[0]).toMatchObject(installed)
+      await expect(store.openPlugin('speedtest')).resolves.toMatchObject({ success: true, isDeclarative: true })
+      expect(mockPush).toHaveBeenCalledWith(expect.objectContaining({
+        name: 'declarative', params: { pluginId: 'speedtest' }
+      }))
+      // 仅声明另一平台 targets 的副本仍必须被严格拦截
+      const otherOnly = {
+        pluginId: 'speedtest',
+        targets: [{ id: platform === 'darwin' ? 'windows-electron-any' : 'macos-electron-any', platform: platform === 'darwin' ? 'windows' : 'macos', runtime: 'electron', arch: 'any' }]
       }
+      expect(isPluginSupportedOnCurrentPlatform(otherOnly)).toBe(false)
       expect(apiServer.openPlugin).not.toHaveBeenCalled()
     })
 
@@ -240,7 +245,7 @@ describe('官方标杆声明式应用注册表与端到端集成测试', () => {
       expect(ids.filter((id) => id === 'json-format')).toHaveLength(1)
       // 插件市场分发的官方插件安装后正常展示；草稿、旧示例实现与已合并的旧插件仍隐藏
       expect(ids).toContain('cleaner')
-      for (const hidden of ['speedtest', 'kill-process', 'clipboard-history', 'notes']) {
+      for (const hidden of ['speedtest', 'process-monitor', 'clipboard-history', 'notes']) {
         expect(ids).not.toContain(hidden)
       }
       // 内置插件 + 社区插件 legacy-demo + 插件市场安装的 cleaner
@@ -286,17 +291,17 @@ describe('官方标杆声明式应用注册表与端到端集成测试', () => {
       expect(store.installedSet.has('json-format')).toBe(true)
     })
 
-    it('插件市场分发的官方插件（如 kill-process）装在插件目录里，可以正常卸载', async () => {
+    it('插件市场分发的官方插件（如 process-monitor）装在插件目录里，可以正常卸载', async () => {
       const store = usePluginsStore()
       const uninstall = vi.fn().mockResolvedValue({ success: true })
       const previous = window.ztools
       window.ztools = { ...(previous || {}), plugin: { uninstall } }
       store.fetchInstalledPlugins = vi.fn().mockResolvedValue(undefined)
       try {
-        store.installedSet.add('kill-process')
-        await expect(store.uninstallPlugin('kill-process')).resolves.toEqual({ success: true })
-        expect(uninstall).toHaveBeenCalledWith('kill-process')
-        expect(store.installedSet.has('kill-process')).toBe(false)
+        store.installedSet.add('process-monitor')
+        await expect(store.uninstallPlugin('process-monitor')).resolves.toEqual({ success: true })
+        expect(uninstall).toHaveBeenCalledWith('process-monitor')
+        expect(store.installedSet.has('process-monitor')).toBe(false)
       } finally {
         window.ztools = previous
       }
@@ -308,7 +313,7 @@ describe('官方标杆声明式应用注册表与端到端集成测试', () => {
       const devRes = await store.loadWithCache({ category: '开发工具' }, true)
       expect(devRes.list.some((p) => p.pluginId === 'json-format')).toBe(true)
       expect(devRes.list.some((p) => p.pluginId === 'calculator')).toBe(false)
-      expect(devRes.list.some((p) => p.pluginId === 'kill-process')).toBe(false)
+      expect(devRes.list.some((p) => p.pluginId === 'process-monitor')).toBe(false)
 
       const allRes = await store.loadWithCache({}, true)
       for (const p of allRes.list) expect(isPluginVisible(p)).toBe(true)

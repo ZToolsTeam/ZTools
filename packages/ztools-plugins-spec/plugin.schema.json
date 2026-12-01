@@ -196,8 +196,17 @@
         "enum": [
           "media.probe",
           "media.transcode",
+          "media.capture",
           "download.stream",
-          "download.transfer"
+          "download.transfer",
+          "archive.list",
+          "archive.extract",
+          "archive.create",
+          "document.pdf.inspect",
+          "document.pdf.transform",
+          "document.pdf.render",
+          "image.inspect",
+          "image.process"
         ]
       },
       "description": "插件依赖的宿主平台无关薄原语能力列表（由宿主按平台异构驱动或按需拉取 CommonLibs 签名工具池承接）"

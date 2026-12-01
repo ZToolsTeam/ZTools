@@ -453,8 +453,8 @@ describe('方案 A 架构：MainLayout 与通透侧边栏端到端集成测试',
     mainEl.scrollTop = 260
     await wrapper.find('main').trigger('scroll')
 
-    // 2. 打开未分离声明式插件：进入 /declarative/kill-process
-    await keepAliveRouter.push({ name: 'declarative', params: { pluginId: 'kill-process' } })
+    // 2. 打开未分离声明式插件：进入 /declarative/process-monitor
+    await keepAliveRouter.push({ name: 'declarative', params: { pluginId: 'process-monitor' } })
     await flushPromises()
     expect(keepAliveRouter.currentRoute.value.name).toBe('declarative')
     expect(declMounts).toBe(1)
@@ -476,12 +476,12 @@ describe('方案 A 架构：MainLayout 与通透侧边栏端到端集成测试',
     expect(wrapper.find('main').element.scrollTop).toBe(260, '恢复打开插件前的主视图滚动位置')
 
     // 4. 再从插件详情页（切换到 comments 标签）打开未分离插件，按 Esc 退出后应回到详情页且保持标签状态
-    await keepAliveRouter.push({ name: 'details', params: { pluginId: 'kill-process' } })
+    await keepAliveRouter.push({ name: 'details', params: { pluginId: 'process-monitor' } })
     await flushPromises()
     await wrapper.find('.switch-tab-btn').trigger('click')
     expect(wrapper.find('.switch-tab-btn').text()).toBe('Tab: comments')
 
-    await keepAliveRouter.push({ name: 'declarative', params: { pluginId: 'kill-process' } })
+    await keepAliveRouter.push({ name: 'declarative', params: { pluginId: 'process-monitor' } })
     await flushPromises()
     expect(keepAliveRouter.currentRoute.value.name).toBe('declarative')
 
@@ -490,7 +490,7 @@ describe('方案 A 架构：MainLayout 与通透侧边栏端到端集成测试',
     await flushPromises()
 
     expect(keepAliveRouter.currentRoute.value.name).toBe('details')
-    expect(keepAliveRouter.currentRoute.value.params.pluginId).toBe('kill-process')
+    expect(keepAliveRouter.currentRoute.value.params.pluginId).toBe('process-monitor')
     expect(wrapper.find('.switch-tab-btn').text()).toBe('Tab: comments')
 
     wrapper.unmount()

@@ -237,4 +237,46 @@ describe('更新通知的真实 SDK 链路', () => {
     expect(body().get('.update-changelog h2').text()).toBe('Release Notes')
     expect(body().get('.update-changelog').text()).toContain('Fallback changelog item')
   })
+
+  it('更新进度、重启提示与错误提示固定在日志滚动容器外部，浏览长日志时持续可见', async () => {
+    let failDownload
+    transport.call.mockImplementation(method => {
+      if (method === 'update_download_start') return new Promise((_resolve, reject) => { failDownload = reject })
+      if (method === 'update_cancel') return Promise.reject(new Error('取消请求超时'))
+      return Promise.resolve({ success: true })
+    })
+    await show(macInfo)
+
+    const scrollContainer = body().get('.update-notes-scroll')
+    const statusArea = body().get('.update-status')
+    expect(scrollContainer.find('.update-changelog').exists()).toBe(true)
+    expect(scrollContainer.find('.update-install-hint').exists()).toBe(false)
+    expect(statusArea.find('.update-install-hint').exists()).toBe(true)
+
+    await body().get('.update-btn-primary').trigger('click')
+    await flushPromises()
+    expect(scrollContainer.find('.update-progress').exists()).toBe(false)
+    expect(statusArea.find('.update-progress').exists()).toBe(true)
+    expect(statusArea.find('.update-install-hint').exists()).toBe(false)
+
+    // 取消失败时，进度与错误提示同时固定在状态区内
+    await body().get('.update-btn-ghost').trigger('click')
+    await flushPromises()
+    expect(statusArea.find('.update-progress').exists()).toBe(true)
+    expect(statusArea.find('.update-error').text()).toContain('取消请求超时')
+    expect(scrollContainer.find('.update-error').exists()).toBe(false)
+
+    failDownload(new Error('网络中断'))
+    await flushPromises()
+    expect(scrollContainer.find('.update-error').exists()).toBe(false)
+    expect(statusArea.find('.update-error').text()).toContain('网络中断')
+  })
+
+  it('空日志占位留在滚动容器内，Web 更新且无错误时不渲染空的状态分隔区', async () => {
+    wrapper = mount(UpdateNotification, { attachTo: document.body })
+    await wrapper.vm.show('web', { version: '1.1.8.4', changelog: '' })
+    await flushPromises()
+    expect(body().find('.update-notes-scroll .update-empty').exists()).toBe(true)
+    expect(body().find('.update-status').exists()).toBe(false)
+  })
 })

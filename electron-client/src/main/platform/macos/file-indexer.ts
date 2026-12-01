@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { errorCodes, ZToolsError } from '../../../contracts/errors.js'
 import type { FileRecord, SearchFilesResult, SubdirStatRecord } from '../../services/sidecar-manager.js'
 
 import { createApplicationListCache } from '../common/application-list-cache.js'
@@ -584,6 +585,8 @@ export interface DirectoryScanOptions {
   /** 独立体积统计的总时间预算（墙钟） */
   sizeBudgetMs?: number
   sizeConcurrency?: number
+  /** Top-N 文件保留与返回排序策略：默认按体积降序，下载/录屏等时效场景可传 mtime-desc */
+  sortBy?: 'size-desc' | 'mtime-desc'
 }
 
 async function measureIncompleteSubdirs(
@@ -669,7 +672,11 @@ export async function scanDirectoryForSearch(
 
   if (!fs.existsSync(resolvedRoot)) {
     if (filesMap.size === 0 && subdirMap.size === 0) {
-      throw new Error(`Directory does not exist or is inaccessible: ${resolvedRoot}`)
+      throw new ZToolsError(
+        errorCodes.fileError,
+        `Directory does not exist or is inaccessible: ${resolvedRoot}`,
+        { public: { reason: 'ENOENT' } }
+      )
     }
     const fallbackMatched = Array.from(filesMap.values()).slice(0, safeLimit)
     const fallbackSubdirs = Array.from(subdirMap.values()).map(({ topFiles: _tf, ...rest }) => rest)
@@ -688,6 +695,11 @@ export async function scanDirectoryForSearch(
       source: 'macos-fs'
     }
   }
+
+  const sortByMtime = options.sortBy === 'mtime-desc'
+  const fileRank = (rec: FileRecord): number => (sortByMtime ? (rec.mtime || 0) : (rec.size || 0))
+  const compareFiles = (a: FileRecord, b: FileRecord): number =>
+    (fileRank(b) - fileRank(a)) || ((b.size || 0) - (a.size || 0))
 
   const visitedReal = new Set<string>()
   const allTopFiles: FileRecord[] = []
@@ -824,11 +836,11 @@ export async function scanDirectoryForSearch(
           } else {
             let minIdx = 0
             for (let i = 1; i < subEntry.topFiles.length; i++) {
-              if (subEntry.topFiles[i]!.size < subEntry.topFiles[minIdx]!.size) {
+              if (fileRank(subEntry.topFiles[i]!) < fileRank(subEntry.topFiles[minIdx]!)) {
                 minIdx = i
               }
             }
-            if (sz > subEntry.topFiles[minIdx]!.size) {
+            if (fileRank(rec) > fileRank(subEntry.topFiles[minIdx]!)) {
               subEntry.topFiles[minIdx] = rec
             }
           }
@@ -839,9 +851,9 @@ export async function scanDirectoryForSearch(
 
         if (allTopFiles.length < safeLimit * 2) {
           allTopFiles.push(rec)
-        } else if (sz > allTopFiles[allTopFiles.length - 1]!.size) {
+        } else if (fileRank(rec) > fileRank(allTopFiles[allTopFiles.length - 1]!)) {
           allTopFiles[allTopFiles.length - 1] = rec
-          allTopFiles.sort((a, b) => b.size - a.size)
+          allTopFiles.sort(compareFiles)
         }
       }
     }
@@ -868,23 +880,25 @@ export async function scanDirectoryForSearch(
   }
   approximate ||= failedTop.size > 0
 
-  const sortedSubdirs = Array.from(subdirMap.values()).sort((a, b) => b.sizeBytes - a.sizeBytes)
+  const sortedSubdirs = Array.from(subdirMap.values()).sort((a, b) =>
+    sortByMtime ? ((b.mtime || 0) - (a.mtime || 0)) || (b.sizeBytes - a.sizeBytes) : (b.sizeBytes - a.sizeBytes)
+  )
   for (const sub of sortedSubdirs) {
-    sub.topFiles.sort((a, b) => b.size - a.size)
+    sub.topFiles.sort(compareFiles)
     for (const f of sub.topFiles.slice(0, 18)) {
       if (filesMap.size < safeLimit) {
         filesMap.set(f.path, f)
       }
     }
   }
-  allTopFiles.sort((a, b) => b.size - a.size)
+  allTopFiles.sort(compareFiles)
   for (const f of allTopFiles) {
     if (filesMap.size >= safeLimit) break
     filesMap.set(f.path, f)
   }
 
   const finalFiles = Array.from(filesMap.values())
-    .sort((a, b) => b.size - a.size)
+    .sort(compareFiles)
     .slice(0, safeLimit)
   const elapsedMs = performance.now() - t0
 

@@ -105,6 +105,12 @@ export class WindowsScreenCaptureFallback implements ScreenCaptureFallback {
         }
         finish()
       })
+      child.stdin.on('error', (err: NodeJS.ErrnoException) => {
+        // 子进程提前退出时写入 stdin 可能触发 EPIPE/EOF，由 error/close 统一收口
+        if (err.code !== 'EPIPE' && err.code !== 'EOF') {
+          finish(err)
+        }
+      })
       if (signal.aborted) onAbort()
       else signal.addEventListener('abort', onAbort, { once: true })
       if (!settled) child.stdin.end(JSON.stringify(rect), 'utf8')

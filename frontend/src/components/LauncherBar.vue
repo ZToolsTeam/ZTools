@@ -228,8 +228,8 @@ import { useRouter } from 'vue-router'
 import { usePluginsStore } from '@/stores/plugins'
 import { switchWindowMode, WINDOW_MODES, windowModeState } from '@/utils/windowMode'
 import { getOfficialPlugin } from '@/utils/officialPlugins'
-import { isBundledPlugin, resolveBundledReplacement, resolveBundledReplacementFeature } from '@/utils/bundledPlugins'
-import { isPluginVisible } from '@/utils/pluginVisibility'
+import { isBundledPlugin } from '@/utils/bundledPlugins'
+import { isPluginVisible, resolveTargetFeatureCode, resolveTargetPluginId } from '@/utils/pluginVisibility'
 import {
   loadInstalledDeclarativePlugin,
   executeDeclarativeNoViewCommand
@@ -1568,10 +1568,10 @@ async function runNoViewCommand(item) {
 async function launchPlugin(pluginId, options = {}) {
   // 已合并进内置插件的旧插件（如 notes → memo, dictionary → translator:translate-dict）直接打开保留的那个
   const rawPluginId = String(pluginId || '').trim()
-  const pid = resolveBundledReplacement(rawPluginId)
+  const pid = resolveTargetPluginId(rawPluginId)
   if (!pid) return { success: false, error: t('launcher.pluginIdMissing') }
 
-  const featureCode = resolveBundledReplacementFeature(rawPluginId, options.featureCode)
+  const featureCode = resolveTargetFeatureCode(rawPluginId, options.featureCode)
   if (!isPluginVisible(pid)) {
     declarativeLoadError.value = t('launcher.pluginNotPublic')
     return { success: false, error: declarativeLoadError.value }

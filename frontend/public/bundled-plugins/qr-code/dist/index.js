@@ -1,7 +1,7 @@
 import { List, Form, ActionPanel, Action, Icon, Clipboard, showToast, Toast, useState, useEffect, useNavigation, useLocale, getLocale, confirmAlert } from "@ztools/declarative-ui";
 import { t } from "./i18n.js";
 import { generateQrSvg, generateQrPngBase64, detectQrContentType, buildWifiPayload, getQrHistory, saveQrItem, toggleFavoriteQrItem, deleteQrItem, clearQrHistory } from "./qr-generator.js";
-import { copyPngToClipboard, savePngFile, decodeQrImageFile } from "./host.js";
+import { copyPngToClipboard, savePngFile } from "./host.js";
 import { createCompatFileInputProps } from "./host-compat.js";
 export * from "./qr-generator.js";
 function levelLabel(lv) {
@@ -281,21 +281,10 @@ export default function QrCodeCommand({ initialWifi = false } = {}) {
             ])
         }))));
     }
-    const fileInputProps = createCompatFileInputProps(async (files) => {
-        const targetPath = files[0]?.trim();
-        if (!targetPath)
-            return;
-        try {
-            const decoded = (await decodeQrImageFile(targetPath)).trim();
-            setSearchText(decoded);
-            await showToast(Toast.Style.Success, t("decodedToast"), decoded.slice(0, 60));
-        }
-        catch (err) {
-            await showToast(Toast.Style.Failure, t("decodeFailedToast"), err instanceof Error ? err.message : String(err));
-        }
+    // 仅保留纯文本粘贴生成二维码能力，不再接受图片文件解码（宿主无 qr_scan 接口）
+    const fileInputProps = createCompatFileInputProps(() => {
+        // 二维码生成插件仅支持文本粘贴生成，忽略文件拖放输入
     }, {
-        extensions: [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"],
-        allowClipboardImage: true,
         onTextPaste: (pasted) => {
             const trimmed = pasted.trim();
             if (trimmed)

@@ -719,13 +719,13 @@ describe('usePluginsStore', () => {
             }
           },
           {
-            pluginId: 'md-to-office',
+            pluginId: 'super-markdown',
             icon: 'https://cdn.example.com/md.svg',
             categoryId: 'productivity',
             i18n: {
               'en-US': {
-                name: 'Markdown to Word',
-                description: 'Convert Markdown into formatted Word files.'
+                name: 'Super Markdown',
+                description: 'Edit Markdown and export into formatted Word files.'
               }
             }
           }
@@ -741,9 +741,9 @@ describe('usePluginsStore', () => {
           icon: ''
         },
         {
-          pluginId: 'md-to-office',
-          name: 'AI文档转Word',
-          description: '将 Markdown 转为 Word',
+          pluginId: 'super-markdown',
+          name: '超级 Markdown',
+          description: 'Markdown 编辑与导出 Word',
           category: '',
           icon: ''
         }
@@ -751,12 +751,12 @@ describe('usePluginsStore', () => {
 
       store._patchInstalledIcons()
       await vi.waitFor(() => {
-        const md = store.installedPlugins.find((p) => p.pluginId === 'md-to-office')
-        expect(md?.i18n?.['en-US']?.name).toBe('Markdown to Word')
+        const md = store.installedPlugins.find((p) => p.pluginId === 'super-markdown')
+        expect(md?.i18n?.['en-US']?.name).toBe('Super Markdown')
       })
 
       const archive = store.installedPlugins.find((p) => p.pluginId === 'archive-manager')
-      const md = store.installedPlugins.find((p) => p.pluginId === 'md-to-office')
+      const md = store.installedPlugins.find((p) => p.pluginId === 'super-markdown')
       expect(getLocalizedPluginName(archive, 'en-US')).toBe('ZIP Archive Manager')
       expect(getLocalizedPluginDescription(archive, 'en-US')).toBe('Inspect and extract ZIP archives locally.')
       // 本地已有分类时不被市场覆盖
@@ -764,7 +764,7 @@ describe('usePluginsStore', () => {
       expect(archive.categoryId).toBeUndefined()
 
       // 本地旧版缺失分类时自动由市场目录补齐
-      expect(getLocalizedPluginName(md, 'en-US')).toBe('Markdown to Word')
+      expect(getLocalizedPluginName(md, 'en-US')).toBe('Super Markdown')
       expect(md.categoryId).toBe('productivity')
       expect(md.category).toBe('办公效率')
     })
@@ -1189,6 +1189,64 @@ describe('插件目录里的新版本不再支持当前系统', () => {
     expect(store.getRevokedKind('not-installed-yet')).toBe('revoked')
     store._applyPlatformSupport([{ pluginId: 'not-installed-yet', targets: both }])
     expect(store.isRevoked('not-installed-yet'), '平台恢复支持不能解除官方下架').toBe(true)
+  })
+
+  it('Windows 上本地已装双端新版高于线上旧版仅 macOS 目录时不被误杀；目录先返回再加载本地列表也能竞态自愈', async () => {
+    globalThis.__ZTOOLS_PLATFORM_OVERRIDE__ = 'win32'
+    const macOnly = [{ id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any' }]
+    const store = usePluginsStore()
+
+    // 1. 竞态路径：线上旧目录先于 fetchInstalledPlugins 返回，先暂记平台不支持
+    store._applyPlatformSupport([
+      { pluginId: 'audio-device', version: '1.0.5', targets: macOnly },
+      { pluginId: 'hosts-switcher', version: '1.0.11', targets: macOnly },
+      { pluginId: 'formula-ocr', version: '1.0.0', targets: macOnly }
+    ])
+    expect(store.getRevokedKind('audio-device')).toBe('platform')
+    expect(store.getRevokedKind('hosts-switcher')).toBe('platform')
+    expect(store.getRevokedKind('formula-ocr')).toBe('platform')
+
+    // 2. 本地列表随后返回：
+    //    - audio-device 本机 1.0.8 > 目录 1.0.5 且声明双端 -> 自动解除拦截
+    //    - hosts-switcher 本机同版本但带 devLocalInstalled=true 且声明双端 -> 自动解除拦截
+    //    - formula-ocr 本机自身仍仅 macOS -> 依然严格保留拦截
+    store.installedPlugins = [
+      { pluginId: 'audio-device', version: '1.0.8', targets: both, entry: 'dist/index.js', isDeclarative: true },
+      { pluginId: 'hosts-switcher', version: '1.0.11', targets: both, devLocalInstalled: true, entry: 'dist/index.js', isDeclarative: true }
+    ]
+    store._reconcilePlatformSupportWithInstalled()
+
+    expect(store.isRevoked('audio-device')).toBe(false)
+    expect(store.isRevokedAccessBlocked('audio-device')).toBe(false)
+    expect(store.isRevoked('hosts-switcher')).toBe(false)
+    expect(store.isRevokedAccessBlocked('hosts-switcher')).toBe(false)
+    expect(store.isRevoked('formula-ocr')).toBe(true)
+    expect(store.isRevokedAccessBlocked('formula-ocr')).toBe(true)
+
+    // 3. 目录再次刷新返回旧版本，也不应把已豁免插件重新误杀
+    store._applyPlatformSupport([{ pluginId: 'audio-device', version: '1.0.5', targets: macOnly }])
+    expect(store.isRevoked('audio-device')).toBe(false)
+  })
+
+  it('[边界] 生产模式下目录确实发布了更高版本取消当前平台支持、或版本号非法时，不误放行', () => {
+    globalThis.__ZTOOLS_PLATFORM_OVERRIDE__ = 'win32'
+    const macOnly = [{ id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any' }]
+    const store = usePluginsStore()
+    store.devAllowRevoked = false
+    store.installedPlugins = [
+      { pluginId: 'dropped-win', version: '1.0.0', targets: both },
+      { pluginId: 'bad-ver-plugin', version: 'not-a-semver', targets: both }
+    ]
+
+    store._applyPlatformSupport([
+      { pluginId: 'dropped-win', version: '2.0.0', targets: macOnly },
+      { pluginId: 'bad-ver-plugin', version: '1.0.0', targets: macOnly }
+    ])
+
+    expect(store.getRevokedKind('dropped-win')).toBe('platform')
+    expect(store.isRevokedAccessBlocked('dropped-win')).toBe(true)
+    expect(store.getRevokedKind('bad-ver-plugin')).toBe('platform')
+    expect(store.isRevokedAccessBlocked('bad-ver-plugin')).toBe(true)
   })
 })
 

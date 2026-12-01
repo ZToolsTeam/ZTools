@@ -1207,7 +1207,8 @@ private:
   size_t max_depth_ = 0;
 };
 
-// Generates high-volume realistic mock datasets for stress testing & benchmarking
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
+// 仅在显式开启测试 mock 宏时编译：用于压测与基准验证的高容量模拟数据集生成器
 class MockDatasetGenerator {
 public:
   static void Generate(size_t count, std::vector<FileEntry>& out_entries) {
@@ -1251,5 +1252,6 @@ public:
     }
   }
 };
+#endif // ZTOOLS_ENABLE_SIDECAR_MOCK
 
 } // namespace ztools::indexer

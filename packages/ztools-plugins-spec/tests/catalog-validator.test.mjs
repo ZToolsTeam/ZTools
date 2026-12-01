@@ -505,13 +505,13 @@ describe('Store Catalog & Plugin Item Validator (Beyond Happy Path)', () => {
     const base = { name: '测试', version: '1.0.0', description: '测试', category: ['办公效率'], entry: 'dist/index.js', icon: 'icon.svg', permissions: [], targets: buildPlatformTargets(['windows']), nativeComponents: [] }
     const authorErrors = (manifest) => validatePluginManifest(manifest).errors.filter((e) => e.includes('official name'))
 
-    it('名单来自 official-ids.json：109 个 ID、无重复、格式合法', () => {
+    it('名单来自 official-ids.json：103 个 ID、无重复、格式合法', () => {
       const raw = JSON.parse(fs.readFileSync(new URL('../official-ids.json', import.meta.url), 'utf8'))
-      assert.equal(raw.ids.length, 109)
+      assert.equal(raw.ids.length, 103)
       assert.equal(new Set(raw.ids).size, raw.ids.length)
       assert.deepEqual([...raw.ids].sort(), raw.ids, '名单按字母排序，方便审核 diff')
       for (const id of raw.ids) assert.match(id, /^[a-z][a-z0-9-]{1,63}$/, id)
-      assert.equal(OFFICIAL_PLUGIN_IDS.size, 109)
+      assert.equal(OFFICIAL_PLUGIN_IDS.size, 103)
     })
 
     it('官方作者名识别：大小写、空格、连字符变体都算；ZTools Community、普通名字不算', () => {

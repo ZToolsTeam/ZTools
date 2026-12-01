@@ -77,6 +77,27 @@ const configuredCount = computed(
 /** 返回原始热键字符串，由 HotkeyCaptureField 按平台统一渲染键帽 */
 const getItemHotkey = (itemId) => featureHotkeyMap.value[itemId]?.key || ''
 
+/** 获取功能快捷键未实际生效/已禁用状态提示徽标 */
+const getItemStatusBadge = (itemId) => {
+  const entry = featureHotkeyMap.value[itemId]
+  if (!entry?.key) return null
+  if (entry.enabled === false) {
+    return {
+      tone: 'disabled',
+      text: t('hotkey.featureModal.statusDisabled'),
+      title: t('hotkey.featureModal.statusDisabledTitle')
+    }
+  }
+  if (entry.effectiveEnabled === false) {
+    return {
+      tone: 'inactive',
+      text: t('hotkey.featureModal.statusInactive'),
+      title: t('hotkey.featureModal.statusInactiveTitle')
+    }
+  }
+  return null
+}
+
 const getItemStatusText = (item) => {
   if (item.pluginId === 'screenshot') {
     return t('hotkey.featureModal.statusScreenshot')
@@ -212,9 +233,13 @@ const loadFeatureHotkeys = async () => {
       const item = getPluginFeatureHotkeyItemByTrigger(trigger, featureHotkeyItems.value)
       if (!item || isDeprecatedPluginFeatureHotkeyItem(item)) continue
 
+      const enabled = trigger?.enabled !== false
+      const effectiveEnabled = enabled && trigger?.effectiveEnabled !== false
       nextMap[item.id] = {
         triggerId: trigger?.id || item.triggerId,
-        key: trigger?.config?.key || ''
+        key: trigger?.config?.key || '',
+        enabled,
+        effectiveEnabled
       }
     }
 
@@ -389,30 +414,37 @@ const registerHotkey = async (item, hotkeyStr) => {
       }
     }
 
-    if (
-      currentTriggerId &&
-      currentTriggerId !== item.triggerId &&
-      window.ztools?.trigger?.unregister
-    ) {
-      await window.ztools.trigger.unregister(currentTriggerId)
-    }
-
+    // 先注册新快捷键，注册成功后再清理历史异名 triggerId，防止新键被占用时丢失旧绑定
     const result = await window.ztools.trigger.register(
       buildRegisterPayload(item, hotkeyStr)
     )
     const data = result?.data || result || {}
 
-    if (data.success === false || data.error) {
+    if (result === false || data.success === false || data.error) {
       message.error(t('hotkey.featureModal.registerOccupied'))
       await loadFeatureHotkeys()
       return false
+    }
+
+    if (
+      currentTriggerId &&
+      currentTriggerId !== item.triggerId &&
+      window.ztools?.trigger?.unregister
+    ) {
+      try {
+        await window.ztools.trigger.unregister(currentTriggerId)
+      } catch (cleanupError) {
+        console.warn('清理旧功能快捷键触发器失败:', currentTriggerId, cleanupError)
+      }
     }
 
     featureHotkeyMap.value = {
       ...featureHotkeyMap.value,
       [item.id]: {
         triggerId: item.triggerId,
-        key: hotkeyStr
+        key: hotkeyStr,
+        enabled: true,
+        effectiveEnabled: true
       }
     }
     emit('update:count', Object.keys(featureHotkeyMap.value).length)
@@ -518,6 +550,14 @@ defineExpose({ show, hide, configuredCount })
               <span class="feature-plugin">{{ item.pluginName }}</span>
               <span class="feature-separator">/</span>
               <span>{{ item.featureName }}</span>
+              <span
+                v-if="getItemStatusBadge(item.id)"
+                class="feature-status-badge"
+                :class="`is-${getItemStatusBadge(item.id).tone}`"
+                :title="getItemStatusBadge(item.id).title"
+              >
+                {{ getItemStatusBadge(item.id).text }}
+              </span>
             </div>
             <button
               v-if="item.pluginId === 'screenshot'"
@@ -639,6 +679,25 @@ defineExpose({ show, hide, configuredCount })
 }
 
 .feature-separator {
+  color: var(--rc-text-muted);
+}
+
+.feature-status-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--rc-radius-sm, 4px);
+  font-size: var(--rc-fs-xs, 11px);
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.feature-status-badge.is-inactive {
+  background: var(--rc-warning-subtle);
+  color: var(--rc-warning);
+}
+
+.feature-status-badge.is-disabled {
+  background: var(--rc-surface-subtle);
   color: var(--rc-text-muted);
 }
 

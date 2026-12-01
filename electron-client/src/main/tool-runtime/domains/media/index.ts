@@ -2,6 +2,7 @@ import { TOOL_RUNTIME_ERROR_CODES } from '../../../../contracts/tool-runtime/com
 import type { MediaPrimitiveId } from '../../../../contracts/tool-runtime/domains/media.js'
 import type { ToolDomainRegistration, ToolRuntimeCoreContext } from '../../core/domain-types.js'
 import { createToolRuntimeError } from '../../core/errors.js'
+import type { MediaCaptureAdapter } from './capture.js'
 import type { MediaDomainDriver } from './driver.js'
 import { DarwinMediaDriver } from './drivers/darwin-media.js'
 import { Win32MediaDriver } from './drivers/win32-media.js'
@@ -9,6 +10,7 @@ import { createMediaDomainRegistration } from './ipc.js'
 
 export interface CreateMediaDomainOptions {
   readonly driver?: MediaDomainDriver
+  readonly captureAdapter?: MediaCaptureAdapter
 }
 
 class UnsupportedMediaDriver implements MediaDomainDriver {
@@ -71,11 +73,12 @@ export function createMediaDomain(
           })
         : new UnsupportedMediaDriver(core.platform))
 
-  return createMediaDomainRegistration(core, driver)
+  return createMediaDomainRegistration(core, driver, options.captureAdapter)
 }
 
 export * from './driver.js'
 export * from './policy.js'
+export * from './capture.js'
 export * from './drivers/win32-media.js'
 export * from './drivers/darwin-media.js'
 export * from './ipc.js'

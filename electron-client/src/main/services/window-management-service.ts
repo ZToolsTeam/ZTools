@@ -347,7 +347,7 @@ export class WindowManagementService {
   public listActions(): WindowActionMeta[] {
     return (Object.keys(WINDOW_ACTION_SPECS) as WindowActionName[])
       .filter((name) => process.platform === 'win32'
-        ? name !== 'restore'
+        ? true
         : name !== 'next-display' && name !== 'previous-display')
       .map((name) => getWindowActionMeta(name))
   }
@@ -572,24 +572,73 @@ export class WindowManagementService {
   private async applyWindowsAction(action: WindowActionName, context: ApplyWindowActionContext): Promise<WindowActionResult> {
     const meta = getWindowActionMeta(action)
     const failure = (error: string): WindowActionResult => ({ success: false, action, title: meta.title, error })
-    if (action === 'restore') return failure(t('windowActions.error.restoreNotSupported'))
     if (!this.options.sidecarManager) return failure(t('windowActions.error.sidecarUnavailable'))
     const hwnd = Number(context.windowId), pid = context.targetProcessId
     if (!Number.isSafeInteger(hwnd) || hwnd <= 0 || !pid || !Number.isSafeInteger(pid) || pid === process.pid) return failure(t('windowActions.error.missingExternalTarget'))
+    const hwndKey = String(hwnd)
+    const isValidBounds = (b: WindowBounds | undefined): b is WindowBounds =>
+      Boolean(b && [b.x, b.y, b.width, b.height].every(Number.isFinite) && b.width > 0 && b.height > 0)
+
     try {
-      const result = await this.options.sidecarManager.manageWindow(action, undefined, { hwnd, pid })
-      if (result?.success !== true) {
-        if (result?.error) {
-          console.warn('[WindowManagementService] Windows sidecar action not confirmed:', action, result.error)
+      // restore 动作：从已保存状态中读取该 HWND 的上一位置，透传给原生侧车还原并消费已用状态
+      if (action === 'restore') {
+        const savedBounds = this.savedWindowStates.get(hwndKey)
+        if (!savedBounds) {
+          return failure(t('windowActions.error.noPreviousState'))
+        }
+        const sidecarRes = await this.options.sidecarManager.manageWindow('restore', savedBounds, { hwnd, pid })
+        if (sidecarRes?.success !== true) {
+          if (sidecarRes?.error) {
+            console.warn('[WindowManagementService] Windows sidecar restore not confirmed:', sidecarRes.error)
+          }
+          return failure(t('windowActions.error.notConfirmed'))
+        }
+        const rect = sidecarRes.rect
+        if (!isValidBounds(rect)) {
+          return failure(t('windowActions.error.invalidRect'))
+        }
+        this.savedWindowStates.delete(hwndKey)
+        const previousRect = isValidBounds(sidecarRes.previousRect) ? sidecarRes.previousRect : undefined
+        void this.options.hudService?.showHUD(t('windowActions.hud.applied', { title: meta.title }), { icon: meta.icon, durationMs: 1200 })
+        return {
+          success: true,
+          action,
+          preset: action,
+          title: meta.title,
+          targetWindowId: hwndKey,
+          rect,
+          bounds: rect,
+          ...(previousRect ? { previousRect } : {})
+        }
+      }
+
+      // 非 restore 动作：由原生侧车基于真实 GetWindowRect 与工作区执行移动，并回传移动前的 previousRect
+      const sidecarRes = await this.options.sidecarManager.manageWindow(action, undefined, { hwnd, pid })
+      if (sidecarRes?.success !== true) {
+        if (sidecarRes?.error) {
+          console.warn('[WindowManagementService] Windows sidecar action not confirmed:', action, sidecarRes.error)
         }
         return failure(t('windowActions.error.notConfirmed'))
       }
-      const rect = result.rect
-      if (!rect || ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) {
+      const rect = sidecarRes.rect
+      if (!isValidBounds(rect)) {
         return failure(t('windowActions.error.invalidRect'))
       }
+      const previousRect = isValidBounds(sidecarRes.previousRect) ? sidecarRes.previousRect : undefined
+      if (previousRect && hasWindowBoundsChanged(previousRect, rect)) {
+        this.saveWindowState(hwndKey, previousRect)
+      }
       void this.options.hudService?.showHUD(t('windowActions.hud.applied', { title: meta.title }), { icon: meta.icon, durationMs: 1200 })
-      return { success: true, action, preset: action, title: meta.title, rect, bounds: rect }
+      return {
+        success: true,
+        action,
+        preset: action,
+        title: meta.title,
+        targetWindowId: hwndKey,
+        rect,
+        bounds: rect,
+        ...(previousRect ? { previousRect } : {})
+      }
     } catch (error) {
       return failure(error instanceof Error ? error.message : String(error))
     }

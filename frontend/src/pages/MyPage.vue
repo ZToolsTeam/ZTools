@@ -744,7 +744,7 @@ function hideMenu() {
 async function handleOpenPlugin(pluginId) {
   const id = getPluginId(pluginId)
   if (!id) return
-  if (pluginsStore.isRevoked(id)) {
+  if (pluginsStore.isRevokedAccessBlocked(id)) {
     const reason = pluginsStore.getRevokedReason(id) || t('market.revokedDefaultReason')
     toastError(t('market.cannotLaunch', { reason }))
     return
@@ -770,7 +770,7 @@ async function openApp(id) {
   const pluginId = getPluginId(id)
   if (!pluginId) return
 
-  if (pluginsStore.isRevoked(pluginId)) {
+  if (pluginsStore.isRevokedAccessBlocked(pluginId)) {
     const reason = pluginsStore.getRevokedReason(pluginId) || t('market.revokedDefaultReason')
     toastError(t('market.cannotLaunch', { reason }))
     return
@@ -1092,7 +1092,7 @@ const contextMenuItems = computed(() => {
   if (!pid) return []
 
   const items = []
-  if (pluginsStore.isRevoked(pid)) {
+  if (pluginsStore.isRevokedAccessBlocked(pid)) {
     items.push({
       key: 'revoked',
       label:
@@ -1112,6 +1112,14 @@ const contextMenuItems = computed(() => {
         handleOpenPlugin(pid)
         hideMenu()
       }
+    })
+  } else if (pluginsStore.isRevoked(pid)) {
+    items.push({
+      key: 'revoked',
+      label: t('myPage.menu.revoked'),
+      disabled: true,
+      title: pluginsStore.getRevokedReason(pid),
+      style: 'opacity: 0.5; cursor: not-allowed; color: var(--rc-error);'
     })
   } else if (downloadingSet.value.has(pid)) {
     items.push({

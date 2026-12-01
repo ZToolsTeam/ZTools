@@ -1,4 +1,31 @@
 export type DockerAction = 'start' | 'stop' | 'restart' | 'remove'
+export const dockerErrorCodes = {
+  cliNotFound: 'DOCKER_CLI_NOT_FOUND',
+  daemonOffline: 'DOCKER_DAEMON_OFFLINE',
+  permissionDenied: 'DOCKER_PERMISSION_DENIED',
+  remoteContext: 'DOCKER_REMOTE_CONTEXT',
+  invalidContext: 'DOCKER_INVALID_CONTEXT',
+  contextEndpointUnavailable: 'DOCKER_CONTEXT_ENDPOINT_UNAVAILABLE',
+  timeout: 'DOCKER_REQUEST_TIMEOUT',
+  cancelled: 'DOCKER_REQUEST_CANCELLED',
+  outputTooLarge: 'DOCKER_OUTPUT_TOO_LARGE',
+  commandFailed: 'DOCKER_COMMAND_FAILED',
+  serviceStopped: 'DOCKER_SERVICE_STOPPED',
+  operationInProgress: 'DOCKER_OPERATION_IN_PROGRESS',
+  daemonInvalidIdentity: 'DOCKER_DAEMON_INVALID_IDENTITY',
+  tooManySessions: 'DOCKER_TOO_MANY_SESSIONS',
+  sessionExpired: 'DOCKER_SESSION_EXPIRED',
+  contextChanged: 'DOCKER_CONTEXT_CHANGED',
+  containerNotInList: 'DOCKER_CONTAINER_NOT_IN_LIST',
+  containerStateUnverifiable: 'DOCKER_CONTAINER_STATE_UNVERIFIABLE',
+  containerStateChanged: 'DOCKER_CONTAINER_STATE_CHANGED',
+  containerStateUnsupported: 'DOCKER_CONTAINER_STATE_UNSUPPORTED',
+  containerStateUnconfirmed: 'DOCKER_CONTAINER_STATE_UNCONFIRMED',
+  invalidContainerList: 'DOCKER_INVALID_CONTAINER_LIST',
+  removeNotStopped: 'DOCKER_REMOVE_NOT_STOPPED',
+  invalidRequest: 'DOCKER_INVALID_REQUEST'
+} as const
+export type DockerHostErrorCode = (typeof dockerErrorCodes)[keyof typeof dockerErrorCodes]
 export interface DockerContainer {
   id: string; name: string; image: string; state: string; status: string; ports: string; createdAt: string
   cpu: string | null; memory: string | null

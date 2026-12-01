@@ -10,11 +10,14 @@ import { validateHostsRequest } from './hosts-manager.js'
 import { validateFolderSyncRequest } from './folder-sync.js'
 import { validateFontRequest } from './font-manager.js'
 import { validateBookmarkRequest } from './browser-bookmarks.js'
+import { validateBrowserHistoryCancel, validateBrowserHistoryQuery } from './browser-history.js'
 import { validateKeyboardLockRequest } from './keyboard-lock.js'
 import { validateDockerRequest } from './docker-manager.js'
 import { validateEnvironmentRequest } from './environment-manager.js'
 import { validateFileUnlockRequest } from './file-unlock.js'
 import { validateDnsRequest } from './dns-benchmark.js'
+import { validateNetworkAdapterRequest } from './network-adapter.js'
+import { validateContextMenuRequest } from './context-menu.js'
 import { validateMediaMetadataParams } from './media-metadata.js'
 import { validateOfficeParams } from './office-document.js'
 import { validateMarkdownParams } from './markdown-document.js'
@@ -578,11 +581,14 @@ export interface SystemFileIconParams {
  */
 export type SystemSearchFilesScope = 'all' | 'files' | 'applications'
 const SYSTEM_SEARCH_FILES_SCOPES: readonly string[] = ['all', 'files', 'applications']
+export type SystemSearchFilesSortBy = 'size-desc' | 'mtime-desc'
+const SYSTEM_SEARCH_FILES_SORT_BY: readonly string[] = ['size-desc', 'mtime-desc']
 
 export interface SystemSearchFilesParams {
   query: string
   limit?: number
   scope?: SystemSearchFilesScope
+  sortBy?: SystemSearchFilesSortBy
 }
 
 export interface SystemShutdownParams {
@@ -1950,13 +1956,16 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       requireFilePath(params, 'filePath')
       return
     case 'system_search_files':
-      rejectUnknownKeys(params, ['query', 'limit', 'scope'])
+      rejectUnknownKeys(params, ['query', 'limit', 'scope', 'sortBy'])
       requireString(params, 'query', { min: 0, max: 512 })
       if (params.limit !== undefined) {
         requireInteger(params, 'limit', { min: 1, max: 200 })
       }
       if (params.scope !== undefined && (typeof params.scope !== 'string' || !SYSTEM_SEARCH_FILES_SCOPES.includes(params.scope))) {
         throw new ZToolsError(errorCodes.invalidRequest, 'Invalid scope', { path: 'scope' })
+      }
+      if (params.sortBy !== undefined && (typeof params.sortBy !== 'string' || !SYSTEM_SEARCH_FILES_SORT_BY.includes(params.sortBy))) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'Invalid sortBy', { path: 'sortBy' })
       }
       return
     case 'system_shutdown':
@@ -2990,6 +2999,12 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
     case 'dns_benchmark':
       validateDnsRequest(params)
       return
+    case 'network_adapter':
+      validateNetworkAdapterRequest(params)
+      return
+    case 'context_menu':
+      validateContextMenuRequest(params)
+      return
     case 'keyboard_lock':
       validateKeyboardLockRequest(params)
       return
@@ -3089,6 +3104,12 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       if (params.toolId !== undefined) requireString(params, 'toolId', { min: 1, max: 128 })
       if (params.runGc !== undefined) requireBoolean(params, 'runGc')
       return
+    case 'browser_history_query':
+      validateBrowserHistoryQuery(params)
+      return
+    case 'browser_history_cancel':
+      validateBrowserHistoryCancel(params)
+      return
     case 'tool_media_probe':
       rejectUnknownKeys(params, ['inputs'])
       return
@@ -3110,7 +3131,106 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
         'stripAudio',
         'scale',
         'trim',
-        'watermark'
+        'watermark',
+        'crop',
+        'rotate',
+        'flip',
+        'speedFactor',
+        'audioGainDb',
+        'audioFade'
+      ])
+      return
+    case 'tool_media_capture_sources':
+      rejectUnknownKeys(params, ['includeScreens', 'includeWindows'])
+      return
+    case 'tool_media_capture_start':
+      rejectUnknownKeys(params, [
+        'taskId',
+        'sourceId',
+        'mode',
+        'output',
+        'overwrite',
+        'container',
+        'frameRate',
+        'includeSystemAudio',
+        'includeMicrophone',
+        'showCursor',
+        'region'
+      ])
+      return
+    case 'tool_media_capture_stop':
+      rejectUnknownKeys(params, ['taskId'])
+      requireString(params, 'taskId', { min: 1, max: 128 })
+      return
+    case 'tool_media_capture_status':
+      rejectUnknownKeys(params, ['taskId'])
+      if (params.taskId !== undefined) requireString(params, 'taskId', { min: 1, max: 128 })
+      return
+    case 'tool_archive_list':
+      rejectUnknownKeys(params, ['archive', 'password'])
+      return
+    case 'tool_archive_extract':
+      rejectUnknownKeys(params, ['taskId', 'archive', 'outputDir', 'password', 'overwrite', 'entries'])
+      return
+    case 'tool_archive_create':
+      rejectUnknownKeys(params, [
+        'taskId',
+        'inputs',
+        'output',
+        'format',
+        'compressionLevel',
+        'password',
+        'overwrite',
+        'manifestJson'
+      ])
+      return
+    case 'tool_document_pdf_inspect':
+      rejectUnknownKeys(params, ['input', 'password', 'extractText', 'maxTextPages'])
+      return
+    case 'tool_document_pdf_transform':
+      rejectUnknownKeys(params, [
+        'taskId',
+        'operation',
+        'inputs',
+        'output',
+        'overwrite',
+        'pageRanges',
+        'pageOrder',
+        'rotateDegrees',
+        'userPassword',
+        'ownerPassword',
+        'password',
+        'watermarkText',
+        'watermarkOpacity'
+      ])
+      return
+    case 'tool_document_pdf_render':
+      rejectUnknownKeys(params, ['taskId', 'input', 'outputDir', 'pages', 'dpi', 'format', 'password'])
+      return
+    case 'tool_image_inspect':
+      rejectUnknownKeys(params, ['inputs'])
+      return
+    case 'tool_image_process':
+      rejectUnknownKeys(params, [
+        'taskId',
+        'input',
+        'output',
+        'overwrite',
+        'format',
+        'quality',
+        'width',
+        'height',
+        'keepAspectRatio',
+        'crop',
+        'rotate',
+        'flip',
+        'stripExif',
+        'borderRadiusPx',
+        'paddingPx',
+        'backgroundColor',
+        'watermarkText',
+        'watermarkOpacity',
+        'toBase64'
       ])
       return
     case 'tool_download_stream_probe':

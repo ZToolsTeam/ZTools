@@ -46,6 +46,9 @@ const pluginDesc = computed(() => getLocalizedPluginDescription(props.plugin) ||
 const isRevoked = computed(() =>
   Boolean(props.plugin.revoked || pluginsStore.isRevoked(props.plugin.pluginId))
 )
+const isAccessBlocked = computed(() =>
+  pluginsStore.isRevokedAccessBlocked(props.plugin)
+)
 const revokedReason = computed(() =>
   getLocalizedPluginField(props.plugin, 'revokedReason') || pluginsStore.getRevokedReason(props.plugin.pluginId) || t('market.revokedDefaultReason')
 )
@@ -106,7 +109,8 @@ const onCardBodyClick = (e) => {
 const handleActionClick = (e) => {
   e?.stopPropagation()
   e?.preventDefault()
-  if (isRevoked.value) return
+  if (isAccessBlocked.value) return
+  if (isRevoked.value && !props.isInstalled) return
   const pluginId = props.plugin.pluginId
   if (props.isInstalled) {
     emit('open-app', pluginId)
@@ -238,8 +242,8 @@ const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed, showImgOverlay, 
             <RotateCwIcon  :class="{ 'animate-spin': isUpdating }" />
           </button>
 
-          <!-- 已下架插件：禁用启动，标红提示 [已下架]，引导一键安全卸载 -->
-          <template v-if="isRevoked">
+          <!-- 已下架插件：生产模式禁用启动并引导卸载；测试模式下已安装则允许打开，同时标题旁保留已下架徽标 -->
+          <template v-if="isRevoked && (isAccessBlocked || !isInstalled)">
             <RouterLink
               v-if="isInstalled && isBundled"
               v-slot="{ navigate }"

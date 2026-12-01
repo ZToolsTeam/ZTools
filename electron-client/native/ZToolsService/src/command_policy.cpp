@@ -13,6 +13,29 @@ CommandPolicyResult CommandPolicy::Check(
       plugin_id == "context-menu" && target_id == "restart-explorer") {
     return {true, {}, {}};
   }
+  if (command == ServiceCommandType::file_write &&
+      (plugin_id == "hosts-switcher" || plugin_id == "host") &&
+      target_id == "hosts-file") {
+    return {true, {}, {}};
+  }
+  if ((command == ServiceCommandType::registry_write ||
+       command == ServiceCommandType::registry_delete) &&
+      (plugin_id == "context-menu" || plugin_id == "host") &&
+      (target_id == "context-menu-blocked" ||
+       target_id == "context-menu-legacy-disable")) {
+    return {true, {}, {}};
+  }
+  if ((command == ServiceCommandType::registry_write ||
+       command == ServiceCommandType::registry_delete) &&
+      (plugin_id == "startup-manager" || plugin_id == "host") &&
+      target_id == "startup-approved") {
+    return {true, {}, {}};
+  }
+  if (command == ServiceCommandType::system_action &&
+      (plugin_id == "dns-switcher" || plugin_id == "network" || plugin_id == "host") &&
+      target_id == "network-dns") {
+    return {true, {}, {}};
+  }
   return {
       false,
       "TARGET_NOT_ALLOWED",
@@ -50,7 +73,7 @@ CommandPolicyResult CommandPolicy::CheckDll(
 }
 
 std::size_t CommandPolicy::allowed_target_count() const noexcept {
-  return 1;
+  return 6;
 }
 
 }  // namespace ztools::service

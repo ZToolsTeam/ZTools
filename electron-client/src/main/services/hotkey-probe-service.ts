@@ -3,6 +3,7 @@ import { promisify } from 'node:util'
 import path from 'node:path'
 import { parseHotkeyProbeRequest, type HotkeyProbeResult } from '../../contracts/hotkey-probe.js'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
+import { winHotkeyProbe, type WinHotkeyProbeOptions } from './win-hotkey-probe.js'
 export interface HotkeyProbePort { isRegistered(combo: string): boolean; isSuspended(): boolean }
 export type HotkeyNativeProbe = (combos: string[], signal?: AbortSignal) => Promise<HotkeyProbeResult[]>
 const exec = promisify(execFile)
@@ -18,12 +19,22 @@ export function nativeHotkeyProbe(executable: string): HotkeyNativeProbe {
     return result.results
   }
 }
+/** 按运行平台创建热键探测器：macOS 用 ZToolsMacHotkeys，Windows 用 winHotkeyProbe（Wave 2 可注入 winHelper） */
+export function createPlatformHotkeyProbe(
+  platform: NodeJS.Platform,
+  isPackaged: boolean,
+  resourcesPath: string,
+  winOptions?: WinHotkeyProbeOptions
+): HotkeyNativeProbe {
+  if (platform === 'win32') return winHotkeyProbe(winOptions)
+  return nativeHotkeyProbe(macHotkeysHelperPath(isPackaged, resourcesPath))
+}
 export class HotkeyProbeService {
   #busy = false
   constructor(private readonly native: HotkeyNativeProbe, private readonly shortcuts: HotkeyProbePort, private readonly ready: () => boolean, private readonly platform = process.platform) {}
   async probe(request: unknown, signal?: AbortSignal) {
     const combos = parseHotkeyProbeRequest(request)
-    if (this.platform !== 'darwin') throw new ZToolsError(errorCodes.platformNotSupported, 'Hotkey probe API is only supported on macOS')
+    if (this.platform !== 'darwin' && this.platform !== 'win32') throw new ZToolsError(errorCodes.platformNotSupported, 'Hotkey probe API is only supported on macOS and Windows')
     if (this.#busy || !this.ready() || this.shortcuts.isSuspended()) throw new ZToolsError(errorCodes.pluginBusy, 'Hotkey service is not ready, suspended, or currently probing; try again later')
     this.#busy = true
     try {

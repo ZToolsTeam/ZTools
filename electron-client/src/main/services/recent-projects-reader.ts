@@ -3,7 +3,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { validateRecentProjectsScan, type RecentProject, type ProjectEditor } from '../../contracts/recent-projects.js'
-import { describeProject, isAbsent, parseJetBrainsHistory, parseVscHistory, projectError, readProjectText, type ProjectSource } from './recent-projects-parser.js'
+import { compareJetBrainsDirNames, describeProject, isAbsent, parseJetBrainsHistory, parseVscHistory, projectError, readProjectText, type ProjectSource } from './recent-projects-parser.js'
 
 export interface ProjectsEnvironment { home: string; support: string }
 export const projectsEnvironment = (platform = process.platform): ProjectsEnvironment => ({
@@ -72,7 +72,7 @@ export function scanRecentProjects(env: ProjectsEnvironment) {
   }
   const root = path.join(env.support, 'JetBrains')
   let dirs: string[] = []
-  try { dirs = fs.readdirSync(root); if (dirs.length > 256) throw new Error('JetBrains configuration directories exceed 256') }
+  try { dirs = fs.readdirSync(root).sort(compareJetBrainsDirNames); if (dirs.length > 256) throw new Error('JetBrains configuration directories exceed 256') }
   catch (error) { if (!isAbsent(error)) warnings.push(`JetBrains：${projectError(error)}`); dirs = [] }
   for (const dir of dirs) {
     const editor = jetbrains.find(([prefix]) => prefix.test(dir))

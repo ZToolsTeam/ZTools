@@ -59,6 +59,8 @@ export interface PluginWindowManagerOptions {
   isDarkMode?: () => boolean
   createWindow?: (options: Electron.BrowserWindowConstructorOptions) => BrowserWindow
   requestExit?: (owner: CallerIdentity, isKill: boolean) => Promise<PluginExitStatus>
+  /** 仅非打包开发态传入：放行已下架插件窗口打开（系统不支持的插件仍被前置目标校验拒绝） */
+  allowDevRevoked?: boolean
   suspendTimeoutMs?: number
   maxActiveBackgroundPlugins?: number
   onPluginSuspend?: (pluginId: string, instanceId: string) => void
@@ -506,10 +508,14 @@ export class PluginWindowManager {
   async #openSerialized(params: PluginOpenParams): Promise<PluginOpenResult> {
     this.#requireRunning()
     return this.options.manifests.withPluginManifest(params.pluginId, async (manifest, runtimeMetadata) => {
-      if (this.options.state && !(await this.options.state.isEnabled(manifest.id, manifest.enabled !== false))) {
-        throw new ZToolsError(errorCodes.pluginNotFound, t('pluginWindow.error.pluginDisabled'), {
-          i18nKey: 'pluginWindow.error.pluginDisabled'
-        })
+      if (this.options.state) {
+        const rev = this.options.state.isRevoked ? await this.options.state.isRevoked(manifest.id) : { revoked: false }
+        const isRevoked = rev.revoked || manifest.revoked === true
+        if (!(this.options.allowDevRevoked && isRevoked) && !(await this.options.state.isEnabled(manifest.id, manifest.enabled !== false))) {
+          throw new ZToolsError(errorCodes.pluginNotFound, t('pluginWindow.error.pluginDisabled'), {
+            i18nKey: 'pluginWindow.error.pluginDisabled'
+          })
+        }
       }
       const crashed = this.#findCrashed(params.pluginId)
       const previousCrashedId = crashed?.instanceId

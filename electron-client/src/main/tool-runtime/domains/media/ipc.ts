@@ -1,7 +1,12 @@
 import type { CallerIdentity } from '../../../../contracts/capabilities.js'
+import { TOOL_RUNTIME_ERROR_CODES } from '../../../../contracts/tool-runtime/common.js'
 import {
   MEDIA_DOMAIN_ID,
   MEDIA_PRIMITIVE_IDS,
+  type MediaCaptureSourcesResponse,
+  type MediaCaptureStartResponse,
+  type MediaCaptureStatusResponse,
+  type MediaCaptureStopResponse,
   type MediaPrimitiveId,
   type MediaProbeResponse,
   type MediaTranscodeResponse
@@ -12,21 +17,52 @@ import {
   type ToolDomainRegistration,
   type ToolRuntimeCoreContext
 } from '../../core/domain-types.js'
+import { createToolRuntimeError } from '../../core/errors.js'
+import { MediaCaptureSessionManager, type MediaCaptureAdapter } from './capture.js'
 import type { MediaDomainDriver, ResolvedMediaTranscodeJob } from './driver.js'
-import { validateMediaProbeRequest, validateMediaTranscodeRequest } from './policy.js'
+import {
+  validateMediaCaptureSourcesRequest,
+  validateMediaCaptureStartRequest,
+  validateMediaCaptureStatusRequest,
+  validateMediaCaptureStopRequest,
+  validateMediaProbeRequest,
+  validateMediaTranscodeRequest
+} from './policy.js'
 
 function assertMediaPrimitive(primitiveId: ToolPrimitiveId): MediaPrimitiveId {
-  if (primitiveId === MEDIA_PRIMITIVE_IDS.probe || primitiveId === MEDIA_PRIMITIVE_IDS.transcode) {
+  if (
+    primitiveId === MEDIA_PRIMITIVE_IDS.probe ||
+    primitiveId === MEDIA_PRIMITIVE_IDS.transcode ||
+    primitiveId === MEDIA_PRIMITIVE_IDS.capture
+  ) {
     return primitiveId
   }
   throw new Error(`Unsupported media primitiveId: ${primitiveId}`)
 }
 
+async function enforceCapturePermission(
+  caller: CallerIdentity,
+  manifests: ToolRuntimeCoreContext['manifests']
+): Promise<{ readonly pluginKey: string; readonly pluginId?: string }> {
+  try {
+    return await enforceToolRuntimePermission(caller, 'screen', manifests)
+  } catch (screenErr) {
+    try {
+      return await enforceToolRuntimePermission(caller, 'media.process', manifests)
+    } catch {
+      throw screenErr
+    }
+  }
+}
+
 /** 装配媒体能力域 IPC 处理器与域级元数据清单 */
 export function createMediaDomainRegistration(
   core: ToolRuntimeCoreContext,
-  driver: MediaDomainDriver
+  driver: MediaDomainDriver,
+  captureAdapter?: MediaCaptureAdapter
 ): ToolDomainRegistration {
+  const captureManager = new MediaCaptureSessionManager(core, driver, captureAdapter)
+
   const handleProbe = async (
     params: unknown,
     caller: CallerIdentity,
@@ -125,7 +161,13 @@ export function createMediaDomainRegistration(
                   ...(validated.watermark.marginPx !== undefined ? { marginPx: validated.watermark.marginPx } : {})
                 }
               }
-            : {})
+            : {}),
+          ...(validated.crop !== undefined ? { crop: validated.crop } : {}),
+          ...(validated.rotate !== undefined ? { rotate: validated.rotate } : {}),
+          ...(validated.flip !== undefined ? { flip: validated.flip } : {}),
+          ...(validated.speedFactor !== undefined ? { speedFactor: validated.speedFactor } : {}),
+          ...(validated.audioGainDb !== undefined ? { audioGainDb: validated.audioGainDb } : {}),
+          ...(validated.audioFade !== undefined ? { audioFade: validated.audioFade } : {})
         }
 
         return core.limiter.run(auth.pluginKey, task.signal, async () =>
@@ -141,19 +183,122 @@ export function createMediaDomainRegistration(
     )
   }
 
+  const handleCaptureSources = async (
+    params: unknown,
+    caller: CallerIdentity
+  ): Promise<MediaCaptureSourcesResponse> => {
+    await enforceCapturePermission(caller, core.manifests)
+    const validated = validateMediaCaptureSourcesRequest(params)
+    const sources = await captureManager.listSources(validated)
+    return { sources }
+  }
+
+  const handleCaptureStart = async (
+    params: unknown,
+    caller: CallerIdentity,
+    signal: AbortSignal
+  ): Promise<MediaCaptureStartResponse> => {
+    const auth = await enforceCapturePermission(caller, core.manifests)
+    const validated = validateMediaCaptureStartRequest(params)
+    const resolvedOutput = await core.pathGuard.resolveSlot(validated.output, caller, {
+      access: 'write',
+      expectKind: 'file',
+      allowMissing: true
+    })
+    return captureManager.start(
+      {
+        taskId: validated.taskId ?? `capture_${Date.now()}`,
+        sourceId: validated.sourceId,
+        mode: validated.mode,
+        outputPath: resolvedOutput.resolvedPath,
+        overwrite: validated.overwrite === true,
+        container: validated.container ?? 'mp4',
+        ...(validated.frameRate !== undefined ? { frameRate: validated.frameRate } : {}),
+        includeSystemAudio: validated.includeSystemAudio === true,
+        includeMicrophone: validated.includeMicrophone === true,
+        showCursor: validated.showCursor !== false,
+        ...(validated.region !== undefined ? { region: validated.region } : {})
+      },
+      caller,
+      auth,
+      signal
+    )
+  }
+
+  const handleCaptureStop = async (
+    params: unknown,
+    caller: CallerIdentity,
+    signal: AbortSignal
+  ): Promise<MediaCaptureStopResponse> => {
+    await enforceCapturePermission(caller, core.manifests)
+    const validated = validateMediaCaptureStopRequest(params)
+    return captureManager.stop(validated.taskId, caller, signal)
+  }
+
+  const handleCaptureStatus = async (
+    params: unknown,
+    caller: CallerIdentity
+  ): Promise<MediaCaptureStatusResponse> => {
+    await enforceCapturePermission(caller, core.manifests)
+    const validated = validateMediaCaptureStatusRequest(params)
+    return captureManager.getStatus(validated, caller)
+  }
+
+  const isDesktopSupported = core.platform === 'win32' || core.platform === 'darwin'
+
   return {
     domain: MEDIA_DOMAIN_ID,
-    primitiveIds: [MEDIA_PRIMITIVE_IDS.probe, MEDIA_PRIMITIVE_IDS.transcode],
+    primitiveIds: [
+      MEDIA_PRIMITIVE_IDS.probe,
+      MEDIA_PRIMITIVE_IDS.transcode,
+      MEDIA_PRIMITIVE_IDS.capture
+    ],
     handlers: {
       tool_media_probe: handleProbe,
-      tool_media_transcode_run: handleTranscodeRun
+      tool_media_transcode_run: handleTranscodeRun,
+      tool_media_capture_sources: handleCaptureSources,
+      tool_media_capture_start: handleCaptureStart,
+      tool_media_capture_stop: handleCaptureStop,
+      tool_media_capture_status: handleCaptureStatus
     },
-    getCapabilityStatus: (primitiveId) => driver.getCapabilityStatus(assertMediaPrimitive(primitiveId)),
-    ensureCapability: (primitiveId, signal, onProgress) =>
-      driver.ensureCapability(assertMediaPrimitive(primitiveId), signal, onProgress),
-    getOptionalExtensions: (primitiveId) =>
-      driver.getOptionalExtensions?.(assertMediaPrimitive(primitiveId)) ?? [],
-    getStaticToolIds: (primitiveId) => driver.getStaticToolIds(assertMediaPrimitive(primitiveId)),
-    ...(driver.stop ? { stop: () => driver.stop?.() } : {})
+    getCapabilityStatus: async (primitiveId) => {
+      const prim = assertMediaPrimitive(primitiveId)
+      if (prim === MEDIA_PRIMITIVE_IDS.capture) {
+        return isDesktopSupported ? 'ready' : 'unsupported'
+      }
+      return driver.getCapabilityStatus(prim)
+    },
+    ensureCapability: async (primitiveId, signal, onProgress) => {
+      const prim = assertMediaPrimitive(primitiveId)
+      if (prim === MEDIA_PRIMITIVE_IDS.capture) {
+        if (!isDesktopSupported) {
+          throw createToolRuntimeError(
+            TOOL_RUNTIME_ERROR_CODES.capabilityUnsupported,
+            `Primitive "media.capture" is not supported on platform "${core.platform}"`,
+            { primitiveId: 'media.capture' }
+          )
+        }
+        return { status: 'ready', provisioned: false }
+      }
+      return driver.ensureCapability(prim, signal, onProgress)
+    },
+    getOptionalExtensions: (primitiveId) => {
+      const prim = assertMediaPrimitive(primitiveId)
+      if (prim === MEDIA_PRIMITIVE_IDS.capture) {
+        return isDesktopSupported ? ['screen', 'window', 'region'] : []
+      }
+      return driver.getOptionalExtensions?.(prim) ?? []
+    },
+    getStaticToolIds: (primitiveId) => {
+      const prim = assertMediaPrimitive(primitiveId)
+      if (prim === MEDIA_PRIMITIVE_IDS.capture) {
+        return driver.getStaticToolIds(MEDIA_PRIMITIVE_IDS.transcode)
+      }
+      return driver.getStaticToolIds(prim)
+    },
+    stop: async () => {
+      await captureManager.stopAll()
+      await driver.stop?.()
+    }
   }
 }

@@ -24,7 +24,12 @@ import type {
   ResolvedMediaProbeFile,
   ResolvedMediaTranscodeJob
 } from '../driver.js'
-import { buildSafeMediaTranscodeArgv } from './win32-media.js'
+import {
+  buildAtomicMediaTempOutputPath,
+  commitAtomicMediaOutput,
+  prepareAtomicMediaOutputTarget,
+  runCommonLibMediaTranscode
+} from './media-driver-shared.js'
 
 /**
  * macOS 媒体能力域异构 Driver：
@@ -85,7 +90,7 @@ export class DarwinMediaDriver implements MediaDomainDriver {
 
   getOptionalExtensions(primitiveId: MediaPrimitiveId): readonly string[] {
     if (primitiveId === 'media.transcode') {
-      return ['videotoolbox']
+      return ['videotoolbox', 'geometry', 'speed', 'audio-filters']
     }
     return []
   }
@@ -225,7 +230,9 @@ export class DarwinMediaDriver implements MediaDomainDriver {
     context: MediaDriverExecutionContext
   ): Promise<MediaTranscodeResponse> {
     const startMs = Date.now()
-    // 简单纯音频容器转换在 macOS 下优先走系统原生 /usr/bin/afconvert（无需外部包下载）；失败时自动回退签名媒体工具包
+    await prepareAtomicMediaOutputTarget(job.outputPath, job.overwrite)
+    // 简单纯音频容器转换在 macOS 下优先走系统原生 /usr/bin/afconvert（无需外部包下载）；
+    // 遇到新增几何变换、变速或音频滤镜时跳过 afconvert，直接走签名媒体工具包路径。
     const nativeAudioSpec = DARWIN_NATIVE_AUDIO_CONTAINERS[job.container]
     const canUseNativeAudio =
       this.#enableSystemNativeTools &&
@@ -233,11 +240,20 @@ export class DarwinMediaDriver implements MediaDomainDriver {
       job.trim === undefined &&
       job.scale === undefined &&
       job.watermark === undefined &&
+      job.crop === undefined &&
+      job.rotate === undefined &&
+      job.flip === undefined &&
+      job.speedFactor === undefined &&
+      job.audioGainDb === undefined &&
+      job.audioFade === undefined &&
       !job.stripAudio &&
       (job.extractAudioOnly || job.videoCodec === undefined)
 
     if (canUseNativeAudio && !(await this.#commonLibs.isToolReadyOffline(this.#toolId, this.#transcodeExecRelPath))) {
       let nativeFallbackError: unknown
+      const nativeTempOutputPath = buildAtomicMediaTempOutputPath(job.outputPath, `${job.taskId}-native`)
+      await fs.unlink(nativeTempOutputPath).catch(() => undefined)
+      let nativeCommitted = false
       try {
         context.onProgress?.({ phase: 'running', percent: 10 })
         const argv: string[] = ['-f', nativeAudioSpec.format, '-d', nativeAudioSpec.codec]
@@ -250,7 +266,7 @@ export class DarwinMediaDriver implements MediaDomainDriver {
         if (job.audioBitrateKbps !== undefined) {
           argv.push('-b', String(job.audioBitrateKbps * 1000))
         }
-        argv.push('--', job.inputPath, job.outputPath)
+        argv.push('--', job.inputPath, nativeTempOutputPath)
         const res = await this.#processRunner.run({
           exePath: '/usr/bin/afconvert',
           argv,
@@ -265,12 +281,19 @@ export class DarwinMediaDriver implements MediaDomainDriver {
           })
         }
         if (!res.timedOut && res.exitCode === 0) {
-          const stat = await fs.stat(job.outputPath).catch(() => null)
-          if (stat && stat.isFile()) {
+          const stat = await fs.stat(nativeTempOutputPath).catch(() => null)
+          if (stat && stat.isFile() && stat.size > 0) {
+            const outputBytes = await commitAtomicMediaOutput(
+              nativeTempOutputPath,
+              job.outputPath,
+              job.overwrite,
+              'macOS native audio transcode produced an empty output file'
+            )
+            nativeCommitted = true
             context.onProgress?.({ phase: 'completed', percent: 100 })
             return {
               taskId: job.taskId,
-              outputBytes: stat.size,
+              outputBytes,
               durationMs: Math.max(0, Date.now() - startMs),
               container: job.container
             }
@@ -294,10 +317,18 @@ export class DarwinMediaDriver implements MediaDomainDriver {
             )
       } catch (error) {
         const hostCode = (error as { details?: { hostCode?: string } } | null)?.details?.hostCode
-        if (hostCode === TOOL_RUNTIME_ERROR_CODES.taskCancelled || context.signal.aborted) {
+        if (
+          hostCode === TOOL_RUNTIME_ERROR_CODES.taskCancelled ||
+          hostCode === TOOL_RUNTIME_ERROR_CODES.policyViolation ||
+          context.signal.aborted
+        ) {
           throw error
         }
         nativeFallbackError = error
+      } finally {
+        if (!nativeCommitted) {
+          await fs.unlink(nativeTempOutputPath).catch(() => undefined)
+        }
       }
 
       // 原生 afconvert 不支持当前输入或执行失败时，无缝回退至签名媒体工具包
@@ -310,103 +341,19 @@ export class DarwinMediaDriver implements MediaDomainDriver {
       await this.#ensureCommonLibTool('media.transcode', context.signal, context.onProgress)
     }
 
-    context.onToolUsed?.(this.#toolId)
-    const releaseActive = this.#commonLibs.acquireActiveProcess(this.#toolId)
-
-    try {
-      return await runWithCommonLibBinaryRecovery(
-        this.#commonLibs,
-        {
-          toolId: this.#toolId,
-          relativeExecPath: this.#transcodeExecRelPath,
-          primitiveId: 'media.transcode',
-          signal: context.signal,
-          ...(context.onProgress ? { onProgress: context.onProgress } : {})
-        },
-        async (resolved) => {
-          context.onProgress?.({ phase: 'running', percent: 0 })
-          const argv = buildSafeMediaTranscodeArgv(job)
-          const res = await this.#processRunner.run({
-            exePath: resolved.executablePath,
-            argv,
-            signal: context.signal,
-            timeoutMs: 300_000,
-            tag: `darwin.media.transcode:${job.taskId}`
-          })
-          if (res.cancelled) {
-            context.onProgress?.({ phase: 'cancelled' })
-            throw createToolRuntimeError(TOOL_RUNTIME_ERROR_CODES.taskCancelled, 'Media transcode cancelled', {
-              primitiveId: 'media.transcode'
-            })
-          }
-          if (res.timedOut) {
-            const timeoutErr = createToolRuntimeError(
-              TOOL_RUNTIME_ERROR_CODES.executionTimeout,
-              'macOS media transcode timed out',
-              {
-                primitiveId: 'media.transcode',
-                stage: 'executing',
-                timedOut: true,
-                ...(res.stderr ? { detail: res.stderr } : {})
-              }
-            )
-            context.onProgress?.({
-              phase: 'failed',
-              errorCode: TOOL_RUNTIME_ERROR_CODES.executionTimeout,
-              retryable: true,
-              userAction: 'retry',
-              message: timeoutErr.message
-            })
-            throw timeoutErr
-          }
-          if (res.exitCode !== 0) {
-            const execErr = createToolRuntimeError(
-              TOOL_RUNTIME_ERROR_CODES.executionFailed,
-              `macOS media transcode failed (exitCode=${String(res.exitCode)}): ${res.stderr.slice(0, 512)}`,
-              {
-                primitiveId: 'media.transcode',
-                stage: 'executing',
-                exitCode: res.exitCode,
-                ...(res.stderr ? { detail: res.stderr } : {})
-              }
-            )
-            context.onProgress?.({
-              phase: 'failed',
-              errorCode: TOOL_RUNTIME_ERROR_CODES.executionFailed,
-              retryable: true,
-              userAction: 'retry',
-              message: execErr.message
-            })
-            throw execErr
-          }
-          const stat = await fs.stat(job.outputPath).catch(() => null)
-          if (!stat || !stat.isFile()) {
-            const missingOutErr = createToolRuntimeError(
-              TOOL_RUNTIME_ERROR_CODES.executionFailed,
-              'macOS media transcode finished without producing an output file',
-              { primitiveId: 'media.transcode', stage: 'finalizing' }
-            )
-            context.onProgress?.({
-              phase: 'failed',
-              errorCode: TOOL_RUNTIME_ERROR_CODES.executionFailed,
-              retryable: true,
-              userAction: 'retry',
-              message: missingOutErr.message
-            })
-            throw missingOutErr
-          }
-          context.onProgress?.({ phase: 'completed', percent: 100 })
-          return {
-            taskId: job.taskId,
-            outputBytes: stat.size,
-            durationMs: Math.max(0, Date.now() - startMs),
-            container: job.container
-          }
-        }
-      )
-    } finally {
-      releaseActive()
-    }
+    return runCommonLibMediaTranscode({
+      commonLibs: this.#commonLibs,
+      processRunner: this.#processRunner,
+      toolId: this.#toolId,
+      transcodeExecRelPath: this.#transcodeExecRelPath,
+      job,
+      context,
+      startMs,
+      tagPrefix: 'darwin.media.transcode',
+      errorLabel: 'macOS media transcode',
+      cancelledMessage: 'Media transcode cancelled',
+      parseProgressStdout: false
+    })
   }
 
   async #probeWithCommonLib(

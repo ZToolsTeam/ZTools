@@ -63,7 +63,7 @@ describe('isPluginSupportedOnCurrentPlatform', () => {
         'emoji-picker',
         'everything-file-search',
         'google-translate',
-        'kill-process',
+        'process-monitor',
         'password-vault',
         'quicklinks',
         'snippets',

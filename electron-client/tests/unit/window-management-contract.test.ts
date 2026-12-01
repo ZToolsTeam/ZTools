@@ -12,28 +12,45 @@ async function windows(work: () => Promise<void>) {
 }
 const actual = { x: -1919, y: 11, width: 960, height: 1041 }
 
-test('Windows 窗口清单与原生可执行动作一致，四角别名规范化，拒绝虚假还原', async () => windows(async () => {
+test('Windows 窗口清单与原生可执行动作 21 项 1:1 一致，四角别名规范化，并支持真实 previousRect 还原', async () => windows(async () => {
   const calls: unknown[][] = []
+  const initialRect = { x: 120, y: 80, width: 1000, height: 700 }
   const service = new WindowManagementService({ sidecarManager: { manageWindow: async (...args: unknown[]) => {
     calls.push(args)
-    return { success: true, action: args[0], rect: actual }
+    const action = args[0]
+    const bounds = args[1]
+    return {
+      success: true,
+      action,
+      rect: action === 'restore' && bounds ? bounds : actual,
+      previousRect: action === 'restore' ? actual : initialRect
+    }
   } } as unknown as SidecarManager })
   const native = await fs.readFile(path.resolve('native/ztools-uiaccess/uiaccess_worker.hpp'), 'utf8')
   const block = native.match(/validActions = \{([\s\S]*?)\};/)?.[1]
   assert.ok(block)
   const nativeActions = Array.from(block.matchAll(/"([a-z-]+)"/g), match => match[1]!).sort()
   assert.deepEqual(service.listActions().map(action => action.name).sort(), nativeActions)
-  assert.equal(nativeActions.length, 20)
-  assert.ok(!nativeActions.includes('restore'))
-  for (const action of service.listActions()) {
+  assert.equal(nativeActions.length, 21)
+  assert.ok(nativeActions.includes('restore'))
+  // 未移动前直接 restore 应拒绝，不盲调侧车
+  const beforeRestore = calls.length
+  assert.equal((await service.applyAction('restore', { windowId: '98765', targetProcessId: process.pid + 1 })).success, false)
+  assert.equal(calls.length, beforeRestore)
+  for (const action of service.listActions().filter(item => item.name !== 'restore')) {
     const result = await service.applyAction(action.name, { windowId: '98765', targetProcessId: process.pid + 1, currentBounds: { x: 0, y: 0, width: 1, height: 1 } })
     assert.equal(result.success, true)
     assert.deepEqual(result.rect, actual)
     assert.deepEqual(calls.at(-1), [action.name, undefined, { hwnd: 98765, pid: process.pid + 1 }], '只传递宿主确认的窗口身份，禁止注入虚构坐标')
   }
+  // 移动后可凭真实 previousRect 执行 restore 并透传 bounds，且还原后消费状态
+  const restored = await service.applyAction('restore', { windowId: '98765', targetProcessId: process.pid + 1 })
+  assert.equal(restored.success, true)
+  assert.deepEqual(restored.rect, initialRect)
+  assert.deepEqual(calls.at(-1), ['restore', initialRect, { hwnd: 98765, pid: process.pid + 1 }])
+  assert.equal((await service.applyAction('restore', { windowId: '98765', targetProcessId: process.pid + 1 })).success, false)
   assert.equal((await service.applyAction('top_left_quarter', { windowId: '98765', targetProcessId: process.pid + 1 })).action, 'top-left')
   const before = calls.length
-  assert.equal((await service.applyAction('restore')).success, false)
   assert.equal((await service.applyAction('center-half')).success, false)
   assert.equal(calls.length, before)
 }))

@@ -2,6 +2,7 @@
 #include "ztools_service/console_log.hpp"
 
 #include "ztools_service/privileged_dll_task_manager.hpp"
+#include "ztools_service/privileged_write_executor.hpp"
 #include "ztools_service/service_command_protocol.hpp"
 
 #include <Windows.h>
@@ -287,6 +288,8 @@ CommandDispatchResult CommandDispatcher::Dispatch(
     CommandPolicyResult policy = policy_->Check(
         command.type, command.plugin_id, command.target_id);
     if (!policy.allowed) {
+      AppendPrivilegedWriteAudit(
+          command.plugin_id, command.target_id, "policy_check", false, policy.code);
       return Failure(policy.code);
     }
     if (command.type == ServiceCommandType::restart_explorer) {
@@ -303,6 +306,12 @@ CommandDispatchResult CommandDispatcher::Dispatch(
       result.success = true;
       result.payload.assign(response.begin(), response.end());
       return result;
+    }
+    if (command.type == ServiceCommandType::file_write ||
+        command.type == ServiceCommandType::registry_write ||
+        command.type == ServiceCommandType::registry_delete ||
+        command.type == ServiceCommandType::system_action) {
+      return ExecutePrivilegedWriteCommand(command);
     }
     return Failure("TARGET_NOT_ALLOWED");
   }

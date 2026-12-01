@@ -5,6 +5,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # 静态链接 MSVC 运行库（/MT），避免目标机器缺少 VC++ Redistributable 时启动失败
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# 正式 Release 构建默认禁用测试 mock 分支，仅独立测试构建显式开启
+option(ZTOOLS_ENABLE_SIDECAR_MOCK "Enable test mock hooks" OFF)
 
 add_executable(ztools-indexer
   main.cpp
@@ -20,6 +22,10 @@ target_include_directories(ztools-indexer PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/../shared
 )
+
+if(ZTOOLS_ENABLE_SIDECAR_MOCK)
+  target_compile_definitions(ztools-indexer PRIVATE ZTOOLS_ENABLE_SIDECAR_MOCK=1)
+endif()
 
 if(MSVC)
   target_compile_options(ztools-indexer PRIVATE

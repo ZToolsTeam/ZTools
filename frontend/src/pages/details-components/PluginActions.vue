@@ -34,6 +34,10 @@ const props = defineProps({
     type: Boolean,
     default: false
   },
+  allowRevokedOpen: {
+    type: Boolean,
+    default: false
+  },
   revokedReason: {
     type: String,
     default: ''
@@ -113,8 +117,8 @@ const onMoreSelect = (key) => {
       </RcButton>
     </a-tooltip>
 
-    <!-- 下架状态强拦截：置灰禁用并展示下架原因 -->
-    <a-tooltip v-if="isRevoked" :title="revokedReason || t('market.revokedDefaultReason')">
+    <!-- 下架状态强拦截：生产模式或未安装时置灰禁用并展示下架原因；测试模式已安装时放行打开（标题旁仍保留下架标识） -->
+    <a-tooltip v-if="isRevoked && (!allowRevokedOpen || !isInstalled)" :title="revokedReason || t('market.revokedDefaultReason')">
       <RcButton variant="danger" size="md" :icon="BanIcon" disabled>{{ t('market.card.revoked') }}</RcButton>
     </a-tooltip>
 

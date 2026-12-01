@@ -1409,6 +1409,14 @@ export class NativeHostClient implements NativeDllClientPort, NativeInputInjecti
       if (this.#stderr.length >= MAX_STDERR_BYTES) return
       this.#stderr = (this.#stderr + chunk.toString('utf8')).slice(0, MAX_STDERR_BYTES)
     })
+    if (typeof child.stdin?.on === 'function') {
+      child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+        // 宿主进程提前退出或管道关闭时可能触发 EPIPE/EOF，避免未捕获错误击穿主进程
+        if (this.#child !== child) return
+        if (error.code === 'EPIPE' || error.code === 'EOF') return
+        this.#terminate(error)
+      })
+    }
     child.once('error', () => {
       if (this.#child !== child) return
       this.#terminate(new ZToolsError(errorCodes.nativeHostUnavailable, 'NativeHost32 failed to start'))

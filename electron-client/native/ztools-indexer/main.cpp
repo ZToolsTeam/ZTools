@@ -94,7 +94,9 @@ int main(int argc, char* argv[]) {
   _setmode(_fileno(stdout), _O_BINARY);
 #endif
 
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
   size_t auto_mock_count = 0;
+#endif
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -103,7 +105,13 @@ int main(int argc, char* argv[]) {
       std::cerr << "[ztools-indexer] Named pipe transport (--pipe) is disabled for security reasons. Use stdin/stdout JSON-RPC transport.\n";
       return 2;
     } else if (arg.rfind("--mock-count=", 0) == 0) {
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
       auto_mock_count = std::stoull(arg.substr(13));
+#else
+      // 正式构建未开启测试 mock 宏，遇 --mock-count 直接 Fail-Closed 退出
+      std::cerr << "[ztools-indexer] Mock mode (--mock-count) is disabled in release builds.\n";
+      return 2;
+#endif
     }
   }
 
@@ -116,11 +124,13 @@ int main(int argc, char* argv[]) {
   std::vector<ConcurrentDirectoryScanner::DriveVolumeInfo> tracked_volumes;
   std::string active_cache_path;
 
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
   if (auto_mock_count > 0) {
     std::vector<FileEntry> entries;
     MockDatasetGenerator::Generate(auto_mock_count, entries);
     index.Build(std::move(entries));
   }
+#endif
 
   auto build_indexed_drives_json = [&]() -> JsonValue {
     JsonValue arr = JsonValue::Array();
@@ -442,6 +452,7 @@ int main(int argc, char* argv[]) {
   };
 
   auto execute_heavy_rpc = [&](const JsonRpcRequest& req) -> JsonRpcResponse {
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
     if (req.method == "generate_mock_dataset") {
       ScopedAtomicFlag indexing_guard(is_indexing);
       all_drives_mode.store(false, std::memory_order_relaxed);
@@ -465,6 +476,7 @@ int main(int argc, char* argv[]) {
       res.set("elapsed_ms", JsonValue(ms));
       return JsonRpcResponse::Success(req.id, res);
     }
+#endif
 
     if (req.method == "sync_drives") {
       std::vector<ConcurrentDirectoryScanner::DriveVolumeInfo> desired;
@@ -724,6 +736,12 @@ int main(int argc, char* argv[]) {
       return JsonRpcResponse::Success(req.id, res);
     }
 
+#ifndef ZTOOLS_ENABLE_SIDECAR_MOCK
+    if (req.method == "generate_mock_dataset") {
+      return JsonRpcResponse::Error(req.id, -32601, "Mock dataset generation is disabled in release builds");
+    }
+#endif
+
     return JsonRpcResponse::Error(req.id, -32601, "Method not found: " + req.method);
   };
 
@@ -737,8 +755,14 @@ int main(int argc, char* argv[]) {
     }
 
     // 已被鉴权放行的重耗时索引请求，投递到后台工作线程异步执行，不阻塞主循环心跳与查询
-    if ((req.method == "index_path" || req.method == "generate_mock_dataset" || req.method == "sync_drives") &&
-        SidecarSecurityGuard::Instance().CheckAccess(req.method)) {
+    const bool is_heavy_method =
+      req.method == "index_path" ||
+      req.method == "sync_drives"
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
+      || req.method == "generate_mock_dataset"
+#endif
+      ;
+    if (is_heavy_method && SidecarSecurityGuard::Instance().CheckAccess(req.method)) {
       std::lock_guard<std::mutex> lk(bg_mutex);
       bg_queue.push([req, write_fn, &execute_heavy_rpc]() {
         JsonRpcResponse resp = execute_heavy_rpc(req);

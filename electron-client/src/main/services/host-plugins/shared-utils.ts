@@ -510,25 +510,65 @@ export function escapePsSingleQuoted(value: string): string {
 
 interface RawProcessOutput { stdout: Buffer; stderr: Buffer; exitCode: number; extraError: string }
 
-/** 启动子进程并收集原始字节；永不拒绝：超时 124、取消 130、无法启动 1 */
-function collectProcessOutput(command: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<RawProcessOutput> {
-  return new Promise((resolve) => {
+interface CollectProcessOptions {
+  stdinText?: string
+  maxBufferBytes?: number
+}
+
+/** 子进程标准输出/标准错误默认最大缓冲上限（12 MiB） */
+const DEFAULT_PROCESS_MAX_BUFFER_BYTES = 12 * 1024 * 1024
+
+/** 启动子进程并收集原始字节；常规错误不拒绝（超时 124、取消 130、无法启动 1），输出超出 maxBuffer 时终止子进程并 reject */
+function collectProcessOutput(
+  command: string,
+  args: string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+  options: CollectProcessOptions = {}
+): Promise<RawProcessOutput> {
+  const maxBufferBytes = options.maxBufferBytes ?? DEFAULT_PROCESS_MAX_BUFFER_BYTES
+  return new Promise((resolve, reject) => {
     const stdout: Buffer[] = []
     const stderr: Buffer[] = []
+    let stdoutBytes = 0
+    let stderrBytes = 0
     let settled = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let child: ReturnType<typeof spawn> | undefined
+
+    const cleanup = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+
+    const terminateChild = () => {
+      try {
+        child?.kill()
+      } catch (err: unknown) {
+        // 进程可能已退出，忽略终止异常
+        void err
+      }
+    }
+
     const finish = (exitCode: number, extraError = '') => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', onAbort)
+      cleanup()
       resolve({ stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr), exitCode, extraError })
     }
+
+    const fail = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      terminateChild()
+      reject(err)
+    }
+
     const onAbort = () => {
       if (settled) return
       finish(130, t('hostPlugin.shared.commandCancelled'))
-      try { child?.kill() } catch { /* 进程可能已退出；仍按取消报告。 */ }
+      terminateChild()
     }
 
     if (signal?.aborted) {
@@ -536,7 +576,11 @@ function collectProcessOutput(command: string, args: string[], timeoutMs: number
       return
     }
     try {
-      child = spawn(command, args, { windowsHide: true })
+      const hasStdin = options.stdinText !== undefined
+      child = spawn(command, args, {
+        windowsHide: true,
+        stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe']
+      })
     } catch (err) {
       finish(1, err instanceof Error ? err.message : String(err))
       return
@@ -544,15 +588,33 @@ function collectProcessOutput(command: string, args: string[], timeoutMs: number
 
     timer = setTimeout(() => {
       finish(124, t('hostPlugin.shared.commandTimeout', { timeoutMs }))
-      try {
-        child?.kill()
-      } catch {
-        // 进程可能已退出；结果仍按超时（124）报告
-      }
+      terminateChild()
     }, timeoutMs)
 
-    child.stdout?.on('data', (chunk: Buffer) => { stdout.push(Buffer.from(chunk)) })
-    child.stderr?.on('data', (chunk: Buffer) => { stderr.push(Buffer.from(chunk)) })
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const buf = Buffer.from(chunk)
+      stdoutBytes += buf.byteLength
+      if (stdoutBytes + stderrBytes > maxBufferBytes) {
+        fail(new Error(`Process output exceeded maxBuffer (${maxBufferBytes} bytes)`))
+        return
+      }
+      stdout.push(buf)
+    })
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const buf = Buffer.from(chunk)
+      stderrBytes += buf.byteLength
+      if (stdoutBytes + stderrBytes > maxBufferBytes) {
+        fail(new Error(`Process output exceeded maxBuffer (${maxBufferBytes} bytes)`))
+        return
+      }
+      stderr.push(buf)
+    })
+    child.stdin?.on('error', (err: NodeJS.ErrnoException) => {
+      // 子进程在读完 stdin 前提前退出时可能触发 EPIPE/EOF，由 error/close 统一收口
+      if (err.code !== 'EPIPE' && err.code !== 'EOF') {
+        finish(1, err.message)
+      }
+    })
     child.on('error', (err) => {
       finish(1, err.message)
     })
@@ -561,7 +623,13 @@ function collectProcessOutput(command: string, args: string[], timeoutMs: number
     })
     signal?.addEventListener('abort', onAbort, { once: true })
     // spawn 与监听注册之间的取消不能丢失；监听先注册，再复查状态。
-    if (signal?.aborted) onAbort()
+    if (signal?.aborted) {
+      onAbort()
+      return
+    }
+    if (options.stdinText !== undefined && child.stdin) {
+      child.stdin.end(options.stdinText, 'utf8')
+    }
   })
 }
 
@@ -630,18 +698,42 @@ export function buildPowerShellArgs(script: string): string[] {
   return ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded]
 }
 
+/** 固定短引导脚本：经 UTF-8 stdin 接收任意长度脚本并通过 ScriptBlock 执行，避免触碰 Windows 32767 命令行上限 */
+const POWERSHELL_STDIN_BOOTSTRAP_ENCODED = Buffer.from(
+  '$utf8 = New-Object System.Text.UTF8Encoding $false; ' +
+    '[Console]::InputEncoding = $utf8; ' +
+    '[Console]::OutputEncoding = $utf8; ' +
+    '$OutputEncoding = $utf8; ' +
+    '$code = [Console]::In.ReadToEnd(); ' +
+    '& ([ScriptBlock]::Create($code))',
+  'utf16le'
+).toString('base64')
+
 /**
- * 执行 PowerShell 脚本，退出码非 0 抛 PowerShellError。注意 -EncodedCommand 的退出码取最后一条语句的 $?：
- * 以 -ErrorAction SilentlyContinue 的命令结尾、且该命令写过非终止错误时，退出码也是 1。
- * 确认这类错误可以忽略的脚本要在末尾显式 exit 0，不能让可忽略的错误变成整体失败。
+ * 执行 PowerShell 脚本，退出码非 0 抛 PowerShellError。
+ * 主通道固定通过短引导 -EncodedCommand + UTF-8 stdin 传入脚本，彻底规避 Windows 32767 命令行长度上限。
+ * 注意：引导脚本的退出码取 ScriptBlock 最后一条语句的 $?；
+ * 以 -ErrorAction SilentlyContinue 的命令结尾、且该命令写过非终止错误时，退出码也是 1，
+ * 确认这类错误可以忽略的脚本要在末尾显式 exit 0。
  */
 export async function runPowerShell(script: string, timeoutMs = 15_000, signal?: AbortSignal): Promise<string> {
   if (signal?.aborted) throw new PowerShellError(130, t('hostPlugin.shared.commandCancelled'))
   if (process.platform !== 'win32') {
     return ''
   }
-  const { stdout, stderr, exitCode } = await runCommand('powershell.exe', buildPowerShellArgs(script), timeoutMs, signal)
-  if (exitCode !== 0) throw new PowerShellError(exitCode, stderr)
+  const codePagePromise = probeSystemOemCodePage()
+  const raw = await collectProcessOutput(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', POWERSHELL_STDIN_BOOTSTRAP_ENCODED],
+    timeoutMs,
+    signal,
+    { stdinText: script }
+  )
+  const codePage = await codePagePromise
+  const stdout = decodeCommandOutput(raw.stdout, codePage).trim()
+  const errorText = decodeCommandOutput(raw.stderr, codePage).trim()
+  const stderr = [errorText, raw.extraError].filter(Boolean).join('\n')
+  if (raw.exitCode !== 0) throw new PowerShellError(raw.exitCode, stderr)
   return stdout
 }
 

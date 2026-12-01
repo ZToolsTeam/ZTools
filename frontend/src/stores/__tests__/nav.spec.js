@@ -74,8 +74,8 @@ describe('useNavStore', () => {
     })
     store.recordWorkbenchRoute({
       name: 'declarative',
-      path: '/declarative/kill-process',
-      fullPath: '/declarative/kill-process'
+      path: '/declarative/process-monitor',
+      fullPath: '/declarative/process-monitor'
     })
     expect(store.lastWorkbenchRoute.name).toBe('list')
     expect(store.lastWorkbenchRoute.fullPath).toBe('/list/系统工具?q=清理')

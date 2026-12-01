@@ -607,10 +607,10 @@ describe('Details Page', () => {
 
     it('插件市场分发的官方插件：以实际安装状态为准，装了就能卸载', async () => {
       pluginsStore.installedSet = new Set()
-      expect((await mountDetailsFor('kill-process', 'win32')).text()).toBe('false|true|true')
+      expect((await mountDetailsFor('process-monitor', 'win32')).text()).toBe('false|true|true')
       wrapper.unmount()
-      pluginsStore.installedSet = new Set(['kill-process'])
-      expect((await mountDetailsFor('kill-process', 'win32')).text()).toBe('true|true|true')
+      pluginsStore.installedSet = new Set(['process-monitor'])
+      expect((await mountDetailsFor('process-monitor', 'win32')).text()).toBe('true|true|true')
     })
 
     it('点击设置快捷键时携带 openPluginHotkey=true 与当前 pluginId 跳转设置页', async () => {

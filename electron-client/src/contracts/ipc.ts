@@ -20,7 +20,13 @@ const longRunningToolMethods = new Set([
   'tool_runtime_ensure',
   'tool_download_stream_probe',
   'tool_download_stream_run',
-  'tool_media_transcode_run'
+  'tool_media_transcode_run',
+  'tool_media_capture_stop',
+  'tool_archive_extract',
+  'tool_archive_create',
+  'tool_document_pdf_transform',
+  'tool_document_pdf_render',
+  'tool_image_process'
 ])
 
 const infiniteTimeoutMethods = new Set([

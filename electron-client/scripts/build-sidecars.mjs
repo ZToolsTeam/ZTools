@@ -164,6 +164,8 @@ function getWindowsSidecarSpecs() {
   const sharedRpc = path.join(nativeDir, 'shared', 'json_rpc.hpp')
   const uiaccessDir = path.join(nativeDir, 'ztools-uiaccess')
   const indexerDir = path.join(nativeDir, 'ztools-indexer')
+  const winHelperDir = path.join(nativeDir, 'ztools-win-helper')
+  const inputLockDir = path.join(nativeDir, 'ztools-input-lock')
   const uiaccessSources = ['CMakeLists.txt', 'main.cpp', 'uiaccess_worker.hpp', 'app.manifest', 'uiaccess.rc']
     .map(file => path.join(uiaccessDir, file))
     .concat(sharedRpc)
@@ -179,11 +181,26 @@ function getWindowsSidecarSpecs() {
   ]
     .map(file => path.join(indexerDir, file))
     .concat(sharedRpc)
+  const winHelperSources = [
+    'CMakeLists.txt',
+    'main.cpp',
+    'win_utf8.hpp',
+    'audio_handler.hpp',
+    'rm_query_handler.hpp',
+    'hotkey_probe_handler.hpp',
+    'ddc_handler.hpp'
+  ]
+    .map(file => path.join(winHelperDir, file))
+    .concat(sharedRpc)
+  const inputLockSources = ['CMakeLists.txt', 'main.cpp']
+    .map(file => path.join(inputLockDir, file))
 
   return [
     { name: 'ztools-uiaccess', sourceDir: uiaccessDir, sources: uiaccessSources },
     { name: 'ztools-uiaccess-standard', sourceDir: uiaccessDir, sources: uiaccessSources },
-    { name: 'ztools-indexer', sourceDir: indexerDir, sources: indexerSources }
+    { name: 'ztools-indexer', sourceDir: indexerDir, sources: indexerSources },
+    { name: 'ztools-win-helper', sourceDir: winHelperDir, sources: winHelperSources },
+    { name: 'ztools-input-lock', sourceDir: inputLockDir, sources: inputLockSources }
   ]
 }
 
@@ -210,7 +227,9 @@ export function buildAllSidecars() {
   return {
     uiaccess: results['ztools-uiaccess'],
     uiaccessStandard: results['ztools-uiaccess-standard'],
-    indexer: results['ztools-indexer']
+    indexer: results['ztools-indexer'],
+    winHelper: results['ztools-win-helper'],
+    inputLock: results['ztools-input-lock']
   }
 }
 

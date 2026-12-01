@@ -34,6 +34,7 @@ add_executable(ZToolsService
   src/privileged_dll_loader.cpp
   src/privileged_dll_task_manager.cpp
   src/privileged_dll_resolver.cpp
+  src/privileged_write_executor.cpp
   src/service_command_protocol.cpp
   src/service_auth.cpp
   src/service_runtime.cpp
@@ -89,6 +90,7 @@ if(ZTOOLS_BUILD_SERVICE_MANIFEST_TESTS)
     src/privileged_dll_loader.cpp
     src/privileged_dll_task_manager.cpp
     src/privileged_dll_resolver.cpp
+    src/privileged_write_executor.cpp
     src/service_command_protocol.cpp
     src/service_auth.cpp
     src/trust_state_store.cpp

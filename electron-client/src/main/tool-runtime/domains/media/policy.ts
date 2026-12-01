@@ -1,8 +1,19 @@
 import { TOOL_RUNTIME_ERROR_CODES } from '../../../../contracts/tool-runtime/common.js'
 import type {
   MediaAudioCodec,
+  MediaAudioFadeOption,
+  MediaCaptureContainer,
+  MediaCaptureMode,
+  MediaCaptureRegion,
+  MediaCaptureSourcesRequest,
+  MediaCaptureStartRequest,
+  MediaCaptureStatusRequest,
+  MediaCaptureStopRequest,
   MediaContainerFormat,
+  MediaCropOption,
+  MediaFlipDirection,
   MediaProbeRequest,
+  MediaRotateAngle,
   MediaScaleOption,
   MediaTranscodeRequest,
   MediaTrimOption,
@@ -12,6 +23,7 @@ import type {
 } from '../../../../contracts/tool-runtime/domains/media.js'
 import { createToolRuntimeError, isPlainObject } from '../../core/errors.js'
 import { assertValidToolPathSlotStructure, DEFAULT_MAX_FILES_PER_TASK } from '../../core/path-slot-guard.js'
+import { assertFiniteRange, rejectUnknownFields } from '../../core/policy-utils.js'
 
 /**
  * 媒体能力域第一层平台无关参数白名单（Fail-Closed）：
@@ -67,6 +79,14 @@ export const MEDIA_WATERMARK_POSITIONS: ReadonlySet<MediaWatermarkPosition> = ne
   'center'
 ])
 
+export const MEDIA_ROTATE_ANGLES: ReadonlySet<MediaRotateAngle> = new Set([90, 180, 270])
+
+export const MEDIA_FLIP_DIRECTIONS: ReadonlySet<MediaFlipDirection> = new Set([
+  'horizontal',
+  'vertical',
+  'both'
+])
+
 const PROBE_ALLOWED_KEYS = new Set(['inputs'])
 const TRANSCODE_ALLOWED_KEYS = new Set([
   'taskId',
@@ -85,54 +105,20 @@ const TRANSCODE_ALLOWED_KEYS = new Set([
   'stripAudio',
   'scale',
   'trim',
-  'watermark'
+  'watermark',
+  'crop',
+  'rotate',
+  'flip',
+  'speedFactor',
+  'audioGainDb',
+  'audioFade'
 ])
 const SCALE_ALLOWED_KEYS = new Set(['width', 'height', 'keepAspectRatio'])
 const TRIM_ALLOWED_KEYS = new Set(['startSec', 'durationSec', 'endSec'])
 const WATERMARK_ALLOWED_KEYS = new Set(['imageSlot', 'position', 'opacity', 'marginPx'])
+const CROP_ALLOWED_KEYS = new Set(['x', 'y', 'width', 'height'])
+const AUDIO_FADE_ALLOWED_KEYS = new Set(['fadeInSec', 'fadeOutSec', 'totalDurationSec'])
 const TASK_ID_REGEX = /^[A-Za-z0-9._:-]{1,128}$/
-
-function rejectUnknownFields(record: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
-  const unknown = Object.keys(record).filter((key) => !allowed.has(key))
-  if (unknown.length > 0) {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.policyViolation,
-      `${label} contains unsupported fields: ${unknown.join(', ')}`,
-      { fields: unknown }
-    )
-  }
-}
-
-function assertFiniteRange(
-  value: unknown,
-  field: string,
-  min: number,
-  max: number,
-  requireInteger = false
-): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.policyViolation,
-      `${field} must be a finite number`,
-      { fields: [field] }
-    )
-  }
-  if (requireInteger && !Number.isInteger(value)) {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.policyViolation,
-      `${field} must be an integer`,
-      { fields: [field] }
-    )
-  }
-  if (value < min || value > max) {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.policyViolation,
-      `${field} must be within [${min}, ${max}]`,
-      { fields: [field] }
-    )
-  }
-  return value
-}
 
 /** 校验 media.probe 请求参数 */
 export function validateMediaProbeRequest(raw: unknown): MediaProbeRequest {
@@ -276,6 +262,74 @@ function validateWatermarkOption(raw: unknown): MediaWatermarkOption {
   }
 }
 
+function validateCropOption(raw: unknown): MediaCropOption {
+  if (!isPlainObject(raw)) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'crop must be an object',
+      { fields: ['crop'] }
+    )
+  }
+  rejectUnknownFields(raw, CROP_ALLOWED_KEYS, 'crop')
+  // 注意：crop.x 与 crop.y 允许为 0，必须严格使用 !== undefined 判空
+  if (raw.x === undefined || raw.y === undefined || raw.width === undefined || raw.height === undefined) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'crop requires integer x, y, width, and height',
+      { fields: ['crop'] }
+    )
+  }
+  const x = assertFiniteRange(raw.x, 'crop.x', 0, 16_384, true)
+  const y = assertFiniteRange(raw.y, 'crop.y', 0, 16_384, true)
+  const width = assertFiniteRange(raw.width, 'crop.width', 1, 16_384, true)
+  const height = assertFiniteRange(raw.height, 'crop.height', 1, 16_384, true)
+  return { x, y, width, height }
+}
+
+function validateAudioFadeOption(raw: unknown): MediaAudioFadeOption {
+  if (!isPlainObject(raw)) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'audioFade must be an object',
+      { fields: ['audioFade'] }
+    )
+  }
+  rejectUnknownFields(raw, AUDIO_FADE_ALLOWED_KEYS, 'audioFade')
+  // 注意：fadeInSec 与 fadeOutSec 允许为 0，必须严格使用 !== undefined 判空
+  const fadeInSec =
+    raw.fadeInSec !== undefined
+      ? assertFiniteRange(raw.fadeInSec, 'audioFade.fadeInSec', 0, 3_600)
+      : undefined
+  const fadeOutSec =
+    raw.fadeOutSec !== undefined
+      ? assertFiniteRange(raw.fadeOutSec, 'audioFade.fadeOutSec', 0, 3_600)
+      : undefined
+  const totalDurationSec =
+    raw.totalDurationSec !== undefined
+      ? assertFiniteRange(raw.totalDurationSec, 'audioFade.totalDurationSec', 0.001, 86_400 * 7)
+      : undefined
+
+  if (fadeInSec === undefined && fadeOutSec === undefined) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'audioFade requires at least fadeInSec or fadeOutSec',
+      { fields: ['audioFade'] }
+    )
+  }
+  if (fadeOutSec !== undefined && fadeOutSec > 0 && totalDurationSec === undefined) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'audioFade.fadeOutSec > 0 requires audioFade.totalDurationSec',
+      { fields: ['audioFade.fadeOutSec', 'audioFade.totalDurationSec'] }
+    )
+  }
+  return {
+    ...(fadeInSec !== undefined ? { fadeInSec } : {}),
+    ...(fadeOutSec !== undefined ? { fadeOutSec } : {}),
+    ...(totalDurationSec !== undefined ? { totalDurationSec } : {})
+  }
+}
+
 /** 校验 media.transcode 请求参数（全字段白名单 + 数值范围 + 互斥冲突拦截） */
 export function validateMediaTranscodeRequest(raw: unknown): MediaTranscodeRequest {
   if (!isPlainObject(raw)) {
@@ -376,6 +430,42 @@ export function validateMediaTranscodeRequest(raw: unknown): MediaTranscodeReque
   const scale = raw.scale !== undefined ? validateScaleOption(raw.scale) : undefined
   const trim = raw.trim !== undefined ? validateTrimOption(raw.trim) : undefined
   const watermark = raw.watermark !== undefined ? validateWatermarkOption(raw.watermark) : undefined
+  const crop = raw.crop !== undefined ? validateCropOption(raw.crop) : undefined
+
+  let rotate: MediaRotateAngle | undefined
+  if (raw.rotate !== undefined) {
+    if (typeof raw.rotate !== 'number' || !MEDIA_ROTATE_ANGLES.has(raw.rotate as MediaRotateAngle)) {
+      throw createToolRuntimeError(
+        TOOL_RUNTIME_ERROR_CODES.policyViolation,
+        `Unsupported rotate angle: ${String(raw.rotate)} (allowed: 90, 180, 270)`,
+        { fields: ['rotate'] }
+      )
+    }
+    rotate = raw.rotate as MediaRotateAngle
+  }
+
+  let flip: MediaFlipDirection | undefined
+  if (raw.flip !== undefined) {
+    if (typeof raw.flip !== 'string' || !MEDIA_FLIP_DIRECTIONS.has(raw.flip as MediaFlipDirection)) {
+      throw createToolRuntimeError(
+        TOOL_RUNTIME_ERROR_CODES.policyViolation,
+        `Unsupported flip direction: ${String(raw.flip)}`,
+        { fields: ['flip'] }
+      )
+    }
+    flip = raw.flip as MediaFlipDirection
+  }
+
+  const speedFactor =
+    raw.speedFactor !== undefined
+      ? assertFiniteRange(raw.speedFactor, 'speedFactor', 0.25, 4.0)
+      : undefined
+  // 注意：audioGainDb 允许为 0，必须严格使用 !== undefined 判空
+  const audioGainDb =
+    raw.audioGainDb !== undefined
+      ? assertFiniteRange(raw.audioGainDb, 'audioGainDb', -30, 30)
+      : undefined
+  const audioFade = raw.audioFade !== undefined ? validateAudioFadeOption(raw.audioFade) : undefined
 
   // 互斥冲突组合拦截
   if (extractAudioOnly && stripAudio) {
@@ -398,7 +488,10 @@ export function validateMediaTranscodeRequest(raw: unknown): MediaTranscodeReque
       videoBitrateKbps !== undefined ||
       frameRate !== undefined ||
       scale !== undefined ||
-      watermark !== undefined)
+      watermark !== undefined ||
+      crop !== undefined ||
+      rotate !== undefined ||
+      flip !== undefined)
   ) {
     throw createToolRuntimeError(
       TOOL_RUNTIME_ERROR_CODES.policyViolation,
@@ -411,22 +504,41 @@ export function validateMediaTranscodeRequest(raw: unknown): MediaTranscodeReque
     (audioCodec !== undefined ||
       audioBitrateKbps !== undefined ||
       audioSampleRateHz !== undefined ||
-      audioChannels !== undefined)
+      audioChannels !== undefined ||
+      audioGainDb !== undefined ||
+      audioFade !== undefined)
   ) {
     throw createToolRuntimeError(
       TOOL_RUNTIME_ERROR_CODES.policyViolation,
-      'Audio encoding options cannot be combined with stripAudio',
+      'Audio encoding/filter options cannot be combined with stripAudio',
       { fields: ['stripAudio'] }
     )
   }
   if (
     videoCodec === 'copy' &&
-    (scale !== undefined || watermark !== undefined || videoBitrateKbps !== undefined || frameRate !== undefined)
+    (scale !== undefined ||
+      watermark !== undefined ||
+      videoBitrateKbps !== undefined ||
+      frameRate !== undefined ||
+      crop !== undefined ||
+      rotate !== undefined ||
+      flip !== undefined ||
+      speedFactor !== undefined)
   ) {
     throw createToolRuntimeError(
       TOOL_RUNTIME_ERROR_CODES.policyViolation,
-      'videoCodec="copy" cannot be combined with video filters, bitrate, or frameRate',
+      'videoCodec="copy" cannot be combined with video filters, geometry, speed, bitrate, or frameRate',
       { fields: ['videoCodec'] }
+    )
+  }
+  if (
+    audioCodec === 'copy' &&
+    (audioGainDb !== undefined || audioFade !== undefined || speedFactor !== undefined)
+  ) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'audioCodec="copy" cannot be combined with audioGainDb, audioFade, or speedFactor',
+      { fields: ['audioCodec'] }
     )
   }
 
@@ -447,6 +559,219 @@ export function validateMediaTranscodeRequest(raw: unknown): MediaTranscodeReque
     ...(raw.stripAudio !== undefined ? { stripAudio: raw.stripAudio } : {}),
     ...(scale !== undefined ? { scale } : {}),
     ...(trim !== undefined ? { trim } : {}),
-    ...(watermark !== undefined ? { watermark } : {})
+    ...(watermark !== undefined ? { watermark } : {}),
+    ...(crop !== undefined ? { crop } : {}),
+    ...(rotate !== undefined ? { rotate } : {}),
+    ...(flip !== undefined ? { flip } : {}),
+    ...(speedFactor !== undefined ? { speedFactor } : {}),
+    ...(audioGainDb !== undefined ? { audioGainDb } : {}),
+    ...(audioFade !== undefined ? { audioFade } : {})
+  }
+}
+
+const CAPTURE_SOURCES_ALLOWED_KEYS = new Set(['includeScreens', 'includeWindows'])
+const CAPTURE_START_ALLOWED_KEYS = new Set([
+  'taskId',
+  'sourceId',
+  'mode',
+  'output',
+  'overwrite',
+  'container',
+  'frameRate',
+  'includeSystemAudio',
+  'includeMicrophone',
+  'showCursor',
+  'region'
+])
+const CAPTURE_REGION_ALLOWED_KEYS = new Set(['x', 'y', 'width', 'height', 'scaleFactor'])
+const CAPTURE_STOP_ALLOWED_KEYS = new Set(['taskId'])
+const CAPTURE_STATUS_ALLOWED_KEYS = new Set(['taskId'])
+const CAPTURE_MODES: ReadonlySet<MediaCaptureMode> = new Set(['fullscreen', 'window', 'region'])
+const CAPTURE_CONTAINERS: ReadonlySet<MediaCaptureContainer> = new Set(['mp4', 'webm', 'gif'])
+
+/** 校验 media.capture 列举录制源请求 */
+export function validateMediaCaptureSourcesRequest(raw: unknown): MediaCaptureSourcesRequest {
+  if (raw === undefined || raw === null) return {}
+  if (!isPlainObject(raw)) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
+      'media.capture sources request must be an object'
+    )
+  }
+  rejectUnknownFields(raw, CAPTURE_SOURCES_ALLOWED_KEYS, 'media.capture.sources')
+  if (raw.includeScreens !== undefined && typeof raw.includeScreens !== 'boolean') {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'includeScreens must be a boolean',
+      { fields: ['includeScreens'] }
+    )
+  }
+  if (raw.includeWindows !== undefined && typeof raw.includeWindows !== 'boolean') {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'includeWindows must be a boolean',
+      { fields: ['includeWindows'] }
+    )
+  }
+  return {
+    ...(raw.includeScreens !== undefined ? { includeScreens: raw.includeScreens } : {}),
+    ...(raw.includeWindows !== undefined ? { includeWindows: raw.includeWindows } : {})
+  }
+}
+
+function validateCaptureRegion(raw: unknown): MediaCaptureRegion {
+  if (!isPlainObject(raw)) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'region must be an object',
+      { fields: ['region'] }
+    )
+  }
+  rejectUnknownFields(raw, CAPTURE_REGION_ALLOWED_KEYS, 'region')
+  // region.x 与 region.y 允许为 0，必须严格使用 !== undefined 判空
+  if (raw.x === undefined || raw.y === undefined || raw.width === undefined || raw.height === undefined) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'region requires numeric x, y, width, and height',
+      { fields: ['region'] }
+    )
+  }
+  const x = assertFiniteRange(raw.x, 'region.x', 0, 32_768)
+  const y = assertFiniteRange(raw.y, 'region.y', 0, 32_768)
+  const width = assertFiniteRange(raw.width, 'region.width', 2, 32_768)
+  const height = assertFiniteRange(raw.height, 'region.height', 2, 32_768)
+  const scaleFactor =
+    raw.scaleFactor !== undefined ? assertFiniteRange(raw.scaleFactor, 'region.scaleFactor', 0.5, 4) : undefined
+  return {
+    x,
+    y,
+    width,
+    height,
+    ...(scaleFactor !== undefined ? { scaleFactor } : {})
+  }
+}
+
+/** 校验 media.capture 开始录制请求 */
+export function validateMediaCaptureStartRequest(raw: unknown): MediaCaptureStartRequest {
+  if (!isPlainObject(raw)) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
+      'media.capture start request must be an object'
+    )
+  }
+  rejectUnknownFields(raw, CAPTURE_START_ALLOWED_KEYS, 'media.capture.start')
+  if (raw.taskId !== undefined && (typeof raw.taskId !== 'string' || !TASK_ID_REGEX.test(raw.taskId))) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
+      'Invalid media.capture taskId',
+      { fields: ['taskId'] }
+    )
+  }
+  if (typeof raw.sourceId !== 'string' || raw.sourceId.trim().length === 0 || raw.sourceId.length > 256) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
+      'sourceId must be a non-empty string',
+      { fields: ['sourceId'] }
+    )
+  }
+  if (typeof raw.mode !== 'string' || !CAPTURE_MODES.has(raw.mode as MediaCaptureMode)) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      `Unsupported capture mode: ${String(raw.mode)} (allowed: fullscreen, window, region)`,
+      { fields: ['mode'] }
+    )
+  }
+  const mode = raw.mode as MediaCaptureMode
+  assertValidToolPathSlotStructure(raw.output, 'output')
+
+  if (raw.overwrite !== undefined && typeof raw.overwrite !== 'boolean') {
+    throw createToolRuntimeError(TOOL_RUNTIME_ERROR_CODES.policyViolation, 'overwrite must be a boolean', {
+      fields: ['overwrite']
+    })
+  }
+  let container: MediaCaptureContainer | undefined
+  if (raw.container !== undefined) {
+    if (typeof raw.container !== 'string' || !CAPTURE_CONTAINERS.has(raw.container as MediaCaptureContainer)) {
+      throw createToolRuntimeError(
+        TOOL_RUNTIME_ERROR_CODES.policyViolation,
+        `Unsupported capture container: ${String(raw.container)} (allowed: mp4, webm, gif)`,
+        { fields: ['container'] }
+      )
+    }
+    container = raw.container as MediaCaptureContainer
+  }
+  const frameRate =
+    raw.frameRate !== undefined ? assertFiniteRange(raw.frameRate, 'frameRate', 1, 120) : undefined
+  for (const boolField of ['includeSystemAudio', 'includeMicrophone', 'showCursor'] as const) {
+    if (raw[boolField] !== undefined && typeof raw[boolField] !== 'boolean') {
+      throw createToolRuntimeError(
+        TOOL_RUNTIME_ERROR_CODES.policyViolation,
+        `${boolField} must be a boolean`,
+        { fields: [boolField] }
+      )
+    }
+  }
+  const region = raw.region !== undefined ? validateCaptureRegion(raw.region) : undefined
+  if (mode === 'region' && region === undefined) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'mode="region" requires a valid region object',
+      { fields: ['region'] }
+    )
+  }
+
+  return {
+    ...(raw.taskId !== undefined ? { taskId: raw.taskId } : {}),
+    sourceId: raw.sourceId.trim(),
+    mode,
+    output: raw.output,
+    ...(raw.overwrite !== undefined ? { overwrite: raw.overwrite } : {}),
+    ...(container !== undefined ? { container } : {}),
+    ...(frameRate !== undefined ? { frameRate } : {}),
+    ...(raw.includeSystemAudio !== undefined ? { includeSystemAudio: raw.includeSystemAudio as boolean } : {}),
+    ...(raw.includeMicrophone !== undefined ? { includeMicrophone: raw.includeMicrophone as boolean } : {}),
+    ...(raw.showCursor !== undefined ? { showCursor: raw.showCursor as boolean } : {}),
+    ...(region !== undefined ? { region } : {})
+  }
+}
+
+/** 校验 media.capture 停止录制请求 */
+export function validateMediaCaptureStopRequest(raw: unknown): MediaCaptureStopRequest {
+  if (!isPlainObject(raw)) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
+      'media.capture stop request must be an object'
+    )
+  }
+  rejectUnknownFields(raw, CAPTURE_STOP_ALLOWED_KEYS, 'media.capture.stop')
+  if (typeof raw.taskId !== 'string' || !TASK_ID_REGEX.test(raw.taskId)) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
+      'media.capture stop requires a valid taskId',
+      { fields: ['taskId'] }
+    )
+  }
+  return { taskId: raw.taskId }
+}
+
+/** 校验 media.capture 状态查询请求 */
+export function validateMediaCaptureStatusRequest(raw: unknown): MediaCaptureStatusRequest {
+  if (raw === undefined || raw === null) return {}
+  if (!isPlainObject(raw)) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
+      'media.capture status request must be an object'
+    )
+  }
+  rejectUnknownFields(raw, CAPTURE_STATUS_ALLOWED_KEYS, 'media.capture.status')
+  if (raw.taskId !== undefined && (typeof raw.taskId !== 'string' || !TASK_ID_REGEX.test(raw.taskId))) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
+      'Invalid taskId',
+      { fields: ['taskId'] }
+    )
+  }
+  return {
+    ...(raw.taskId !== undefined ? { taskId: raw.taskId } : {})
   }
 }

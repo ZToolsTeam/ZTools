@@ -31,6 +31,7 @@ export interface Win32DownloadDriverOptions {
   readonly mediaExecRelPath?: string
   readonly fetchImpl?: typeof fetch
   readonly transferEngine?: NativeHttpTransferEngine
+  readonly transferStateDir?: string
 }
 
 export { buildSafeStreamProbeArgv, buildSafeStreamRunArgv, parseReportedOutputPath, parseStreamProbeOutput }
@@ -47,7 +48,8 @@ export class Win32DownloadDriver extends CommonDownloadDriverBase {
       mediaToolId: options.mediaToolId ?? DEFAULT_WIN32_MEDIA_TOOL_ID,
       mediaExecRelPath: options.mediaExecRelPath ?? DEFAULT_WIN32_MEDIA_TRANSCODE_REL,
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-      ...(options.transferEngine ? { transferEngine: options.transferEngine } : {})
+      ...(options.transferEngine ? { transferEngine: options.transferEngine } : {}),
+      ...(options.transferStateDir ? { transferStateDir: options.transferStateDir } : {})
     })
   }
 }

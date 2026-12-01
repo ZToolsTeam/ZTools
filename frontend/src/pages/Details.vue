@@ -80,6 +80,10 @@ const installFailed = computed(() =>
 const isRevoked = computed(() =>
   Boolean(plugin.value?.revoked || pluginsStore.isRevoked(pluginId.value))
 )
+const isRevokedAccessBlocked = computed(() =>
+  pluginsStore.isRevokedAccessBlocked(plugin.value || pluginId.value)
+)
+const allowRevokedOpen = computed(() => isRevoked.value && !isRevokedAccessBlocked.value)
 const revokedReason = computed(() =>
   getLocalizedPluginField(plugin.value, 'revokedReason') || pluginsStore.getRevokedReason(pluginId.value) || ''
 )
@@ -442,7 +446,7 @@ const open = async () => {
   const pid = pluginId.value
   if (!pid) return
 
-  if (isRevoked.value) {
+  if (isRevokedAccessBlocked.value) {
     toastError(t('market.cannotLaunch', { reason: revokedReason.value || t('market.revokedDefaultReason') }))
     return
   }
@@ -781,6 +785,7 @@ onBeforeUnmount(() => {
           :installFailed="installFailed"
           :installError="installError"
           :isRevoked="isRevoked"
+          :allowRevokedOpen="allowRevokedOpen"
           :revokedReason="revokedReason"
           :isFavorite="isFavorite"
           :downloadProgress="downloadProgress"

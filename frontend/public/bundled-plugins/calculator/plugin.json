@@ -1,8 +1,8 @@
 {
   "id": "calculator",
   "name": "计算器",
-  "version": "2.2.1",
-  "description": "输入算式即时计算，内置科学函数、单位换算、多币种实时汇率（含黄金/比特币）、人民币大写金额转换与日期推算",
+  "version": "2.3.0",
+  "description": "输入算式即时计算，内置科学函数、9 大类单位换算（长度/质量/面积/体积/速度/角度/存储/能量/温度，含市制）、多币种实时汇率（含黄金/比特币）、人民币大写与中文数字双向转换和日期推算",
   "author": "ZTools Team",
   "entry": "dist/index.js",
   "icon": "icon.svg",
@@ -53,19 +53,41 @@
     "人民币大写",
     "财务大写",
     "日期计算",
-    "科学计算"
+    "科学计算",
+    "面积换算",
+    "体积换算",
+    "速度换算",
+    "角度换算",
+    "能量换算",
+    "温度换算",
+    "度量衡",
+    "市制",
+    "斤",
+    "亩",
+    "中文数字",
+    "数字转中文",
+    "中文转数字",
+    "大写数字",
+    "金额大写",
+    "发票大写"
   ],
   "features": [
     {
       "code": "calc-unit",
-      "explain": "长度/重量/存储/温度单位换算",
+      "explain": "长度/质量/面积/体积/速度/角度/存储/能量/温度单位换算与全单位对照",
       "mode": "view",
       "cmds": [
         "单位换算",
         "长度换算",
         "重量换算",
         "存储换算",
-        "温度换算"
+        "温度换算",
+        "面积换算",
+        "体积换算",
+        "速度换算",
+        "角度换算",
+        "能量换算",
+        "度量衡"
       ]
     },
     {
@@ -86,13 +108,18 @@
     },
     {
       "code": "calc-rmb",
-      "explain": "财务人民币大写金额转换",
+      "explain": "人民币大写金额与中文数字双向转换",
       "mode": "view",
       "cmds": [
         "大写金额",
         "人民币大写",
         "财务大写",
-        "数字转大写"
+        "数字转大写",
+        "中文数字",
+        "数字转中文",
+        "中文转数字",
+        "大写数字",
+        "金额大写"
       ]
     }
   ],
@@ -105,7 +132,7 @@
   "i18n": {
     "en-US": {
       "name": "Calculator",
-      "description": "Instant expression calculator with scientific functions, unit conversions, live multi-currency exchange rates (including gold and Bitcoin), Chinese RMB uppercase formatting, and date math.",
+      "description": "Instant expression calculator with scientific functions, unit conversion across 9 categories (length, mass, area, volume, speed, angle, data, energy, temperature, including Chinese units), live multi-currency exchange rates (including gold and Bitcoin), two-way Chinese RMB uppercase and Chinese numeral conversion, and date math.",
       "keywords": [
         "calc",
         "calculator",
@@ -119,16 +146,28 @@
         "date math",
         "convert",
         "money",
-        "rmb"
+        "rmb",
+        "area",
+        "volume",
+        "speed",
+        "angle",
+        "energy",
+        "chinese numerals",
+        "number to chinese"
       ],
       "features": {
         "calc-unit": {
-          "explain": "Convert length, weight, storage, and temperature units",
+          "explain": "Convert length, mass, area, volume, speed, angle, data, energy, and temperature units with a full comparison board",
           "cmds": [
             "unit convert",
             "length convert",
             "weight convert",
-            "temperature convert"
+            "temperature convert",
+            "area convert",
+            "volume convert",
+            "speed convert",
+            "angle convert",
+            "energy convert"
           ]
         },
         "calc-currency": {
@@ -142,11 +181,13 @@
           ]
         },
         "calc-rmb": {
-          "explain": "Convert numbers to Chinese financial uppercase RMB format",
+          "explain": "Convert numbers to Chinese RMB uppercase and Chinese numerals, and back to digits",
           "cmds": [
             "rmb uppercase",
             "chinese currency",
-            "financial uppercase"
+            "financial uppercase",
+            "chinese numerals",
+            "chinese to number"
           ]
         }
       },

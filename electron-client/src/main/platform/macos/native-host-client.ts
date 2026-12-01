@@ -362,6 +362,13 @@ export class MacNativeHostClient implements OrdinaryNativeRuntimePort {
       windowsHide: true
     })
     this.#child = child
+    if (typeof child.stdin?.on === 'function') {
+      child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+        // 原生宿主提前退出时写入管道可能触发 EPIPE/EOF，避免未捕获流错误崩溃进程
+        if (error.code === 'EPIPE' || error.code === 'EOF') return
+        this.#onExit(error)
+      })
+    }
     child.stdout.on('data', (chunk: Buffer) => this.#onStdout(chunk))
     child.stderr.on('data', (chunk: Buffer) => { this.#stderr = boundedAppend(this.#stderr, chunk) })
     child.once('error', (error) => this.#onExit(error))

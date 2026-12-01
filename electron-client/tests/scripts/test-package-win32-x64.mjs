@@ -12,9 +12,14 @@ import {
   getWindowsPortableZipFileName,
   resolveWindowsNativeSidecarSources,
   stageWindowsNativeSidecars,
+  verifyWindowsNativeNodeBindings,
   verifyWindowsNativeSidecars,
   verifyWindowsPathAccessBrokerDependency,
+  WINDOWS_CANVAS_ASAR_ENTRY,
+  WINDOWS_CLASSIC_LEVEL_ASAR_ENTRY,
+  WINDOWS_NAPI_RS_CANVAS_VERSION,
   WINDOWS_NATIVE_SIDECARS,
+  WINDOWS_PDFJS_DIST_VERSION,
   WINDOWS_TARGET
 } from '../../scripts/windows-package-contract.mjs'
 import {
@@ -53,6 +58,23 @@ test('selects one win32-x64 application package and keeps only its classic-level
   assert.equal(isIgnored('/node_modules/classic-level/prebuilds/win32-x64/classic-level.node'), false)
   assert.equal(isIgnored('/node_modules/classic-level/prebuilds/win32-ia32/classic-level.node'), true)
   assert.equal(isIgnored('/node_modules/classic-level/prebuilds/linux-x64/classic-level.node'), true)
+  // @napi-rs/canvas 仅放行顶层与 win32-x64-msvc，拦截其他平台子包及 pdfjs-dist 嵌套旧版 Skia
+  assert.equal(isIgnored('/node_modules/@napi-rs/canvas/index.js'), false)
+  assert.equal(isIgnored('/node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node'), false)
+  assert.equal(isIgnored('/node_modules/@napi-rs/canvas-win32-x64-msvc/icudtl.dat'), false)
+  assert.equal(isIgnored('/node_modules/pdfjs-dist/legacy/build/pdf.mjs'), false)
+  assert.equal(isIgnored('/node_modules/pdfjs-dist/node_modules/@napi-rs'), true)
+  assert.equal(isIgnored('/node_modules/pdfjs-dist/node_modules/@napi-rs/canvas/index.js'), true)
+  assert.equal(isIgnored('/node_modules/@napi-rs/canvas-darwin-arm64/skia.darwin-arm64.node'), true)
+  assert.equal(isIgnored('/node_modules/@napi-rs/canvas-darwin-x64/skia.darwin-x64.node'), true)
+  assert.equal(isIgnored('/node_modules/@napi-rs/canvas-win32-ia32-msvc/skia.win32-ia32-msvc.node'), true)
+  assert.equal(isIgnored('/node_modules/@napi-rs/canvas-linux-x64-gnu/skia.linux-x64-gnu.node'), true)
+  assert.equal(isIgnored('/node_modules/ztools/package.json'), true)
+  assert.equal(isIgnored('/node_modules/ztools/electron-client/out-test/runtime-data/linked'), true)
+  assert.equal(
+    options.asar.unpackDir,
+    '{**/node_modules/exiftool-vendored.*,**/node_modules/onnxruntime-web,**/node_modules/@napi-rs/canvas*}'
+  )
   assert.equal(isIgnored('/out/native/win32-ia32/ZToolsNativeHost32.exe'), true)
   // 顶层只放行 package.json、node_modules、out：开发机上的编译缓存、无用的冒烟页面、测试误建的目录都不能进包
   assert.equal(isIgnored('/package.json'), false)
@@ -76,11 +98,15 @@ test('exposes x64 Windows packaging commands and removes the former ia32 distrib
   const packageScript = fs.readFileSync(new URL('../../scripts/package.mjs', import.meta.url), 'utf8')
   assert.match(packageScript, /ZToolsPathAccessBroker 产物不存在/)
   assert.match(packageScript, /stageWindowsNativeSidecars/)
+  assert.match(packageScript, /@napi-rs\/canvas 版本未精确锁定/)
+  assert.match(packageScript, /pdfjs-dist 版本未精确锁定/)
   assert.doesNotMatch(packageScript, /文件引用运行时将报告 unavailable/)
   assert.deepEqual(WINDOWS_NATIVE_SIDECARS, [
     'ztools-indexer.exe',
     'ztools-uiaccess.exe',
-    'ztools-uiaccess-standard.exe'
+    'ztools-uiaccess-standard.exe',
+    'ztools-win-helper.exe',
+    'ztools-input-lock.exe'
   ])
   assert.equal(
     packageJson.scripts['package:win32:x64'],
@@ -117,7 +143,13 @@ test('records x64 main-process support and keeps isolated native processes expli
     { name: 'classic-level', version: '3.0.0', arch: 'x64' },
     { name: 'ZToolsNativeHost32', protocolVersion: 1, arch: 'ia32' },
     { name: 'ZToolsService', protocolVersion: 1, arch: 'ia32' },
-    { name: 'ZToolsPathAccessBroker', optional: true, status: 'unavailable', reason: 'not-built' }
+    { name: 'ZToolsPathAccessBroker', optional: true, status: 'unavailable', reason: 'not-built' },
+    { name: '@napi-rs/canvas', version: WINDOWS_NAPI_RS_CANVAS_VERSION, arch: 'x64' }
+  ])
+  assert.deepEqual(manifest.runtimeDependencies, [
+    { name: 'yauzl', version: '3.4.0' },
+    { name: 'onnxruntime-web', version: '1.31.1' },
+    { name: 'pdfjs-dist', version: WINDOWS_PDFJS_DIST_VERSION }
   ])
   assert.equal(getWindowsArtifactRoot('C:/workspace/electron-client', '1.1.7.1'),
     path.join('C:/workspace/electron-client', 'artifacts', '1.1.7.1', 'windows-x64'))
@@ -312,7 +344,7 @@ test('packages only the fixed fresh-builder x64 broker and leaves missing broker
   }
 })
 
-test('stages and verifies all Windows native sidecars (indexer & uiaccess) and rejects missing or wrong-arch binaries', () => {
+test('stages and verifies all Windows native sidecars and rejects missing or wrong-arch binaries', () => {
   const temporaryRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-win-sidecars-package-')))
   const sourceBinDir = path.join(temporaryRoot, 'out', 'native', 'win32-x64', 'bin')
   const applicationRoot = path.join(temporaryRoot, 'package', 'ZTools-win32-x64')
@@ -347,6 +379,99 @@ test('stages and verifies all Windows native sidecars (indexer & uiaccess) and r
     // 4. 错配 x86 PE 拒绝
     writePe(path.join(resourcesNative, 'ztools-indexer.exe'), PE_MACHINE_X86)
     assert.throws(() => verifyWindowsNativeSidecars({ applicationRoot, sidecarFilesByName }), /必须为 x64 PE/)
+  } finally {
+    fs.rmSync(temporaryRoot, { recursive: true, force: true })
+  }
+})
+
+test('校验 Windows 双 x64 原生 .node 白名单、icudtl.dat 非空存在性，并阻断嵌套旧版 @napi-rs 残留', () => {
+  const temporaryRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-win-native-nodes-')))
+  const applicationRoot = path.join(temporaryRoot, 'ZTools-win32-x64')
+  const unpackedRoot = path.join(applicationRoot, 'resources', 'app.asar.unpacked', 'node_modules')
+  const classicLevelNode = path.join(unpackedRoot, 'classic-level', 'prebuilds', 'win32-x64', 'classic-level.node')
+  const canvasNode = path.join(unpackedRoot, '@napi-rs', 'canvas-win32-x64-msvc', 'skia.win32-x64-msvc.node')
+  const icuDataPath = path.join(unpackedRoot, '@napi-rs', 'canvas-win32-x64-msvc', 'icudtl.dat')
+  const baseAsarEntries = [
+    '/package.json',
+    WINDOWS_CLASSIC_LEVEL_ASAR_ENTRY,
+    WINDOWS_CANVAS_ASAR_ENTRY,
+    '/node_modules/@napi-rs/canvas-win32-x64-msvc/icudtl.dat'
+  ]
+
+  try {
+    writePe(classicLevelNode, PE_MACHINE_X64)
+    writePe(canvasNode, PE_MACHINE_X64)
+    fs.writeFileSync(icuDataPath, Buffer.from('ICU-DATA-FIXTURE'))
+
+    const verified = verifyWindowsNativeNodeBindings({
+      applicationRoot,
+      nativeFiles: [classicLevelNode, canvasNode],
+      asarEntries: baseAsarEntries
+    })
+    assert.equal(verified.nativeFiles.length, 2)
+    assert.equal(verified.icuDataPath, icuDataPath)
+    assert.ok(verified.icuDataSize > 0)
+
+    // 破坏性 1：缺失任意一枚白名单 .node 或混入额外 .node 均拒绝
+    assert.throws(() => verifyWindowsNativeNodeBindings({
+      applicationRoot,
+      nativeFiles: [classicLevelNode],
+      asarEntries: baseAsarEntries
+    }), /\.node 数量无效/)
+
+    const extraNode = path.join(unpackedRoot, 'extra', 'extra.node')
+    writePe(extraNode, PE_MACHINE_X64)
+    assert.throws(() => verifyWindowsNativeNodeBindings({
+      applicationRoot,
+      nativeFiles: [classicLevelNode, canvasNode, extraNode],
+      asarEntries: baseAsarEntries
+    }), /\.node 数量无效/)
+    fs.rmSync(path.join(unpackedRoot, 'extra'), { recursive: true, force: true })
+
+    // 破坏性 2：任一 .node 非 x64 PE 架构拒绝
+    writePe(canvasNode, PE_MACHINE_X86)
+    assert.throws(() => verifyWindowsNativeNodeBindings({
+      applicationRoot,
+      nativeFiles: [classicLevelNode, canvasNode],
+      asarEntries: baseAsarEntries
+    }), /必须为 x64 PE/)
+    writePe(canvasNode, PE_MACHINE_X64)
+
+    // 破坏性 3：icudtl.dat 缺失或为空文件均拒绝
+    fs.writeFileSync(icuDataPath, Buffer.alloc(0))
+    assert.throws(() => verifyWindowsNativeNodeBindings({
+      applicationRoot,
+      nativeFiles: [classicLevelNode, canvasNode],
+      asarEntries: baseAsarEntries
+    }), /icudtl\.dat 不能为空文件/)
+    fs.rmSync(icuDataPath)
+    assert.throws(() => verifyWindowsNativeNodeBindings({
+      applicationRoot,
+      nativeFiles: [classicLevelNode, canvasNode],
+      asarEntries: baseAsarEntries
+    }), /icudtl\.dat不存在/)
+    fs.writeFileSync(icuDataPath, Buffer.from('ICU-DATA-FIXTURE'))
+
+    // 破坏性 4：ASAR 或解包目录包含 pdfjs-dist/node_modules/@napi-rs 嵌套残留均拒绝
+    assert.throws(() => verifyWindowsNativeNodeBindings({
+      applicationRoot,
+      nativeFiles: [classicLevelNode, canvasNode],
+      asarEntries: [...baseAsarEntries, '/node_modules/pdfjs-dist/node_modules/@napi-rs/canvas/index.js']
+    }), /pdfjs-dist\/node_modules\/@napi-rs/)
+
+    assert.throws(() => verifyWindowsNativeNodeBindings({
+      applicationRoot,
+      nativeFiles: [classicLevelNode, canvasNode],
+      asarEntries: [...baseAsarEntries, '/node_modules/@napi-rs/canvas-darwin-arm64/skia.darwin-arm64.node']
+    }), /非 win32-x64-msvc 平台/)
+
+    const nestedDir = path.join(unpackedRoot, 'pdfjs-dist', 'node_modules', '@napi-rs', 'canvas')
+    fs.mkdirSync(nestedDir, { recursive: true })
+    assert.throws(() => verifyWindowsNativeNodeBindings({
+      applicationRoot,
+      nativeFiles: [classicLevelNode, canvasNode],
+      asarEntries: baseAsarEntries
+    }), /pdfjs-dist\/node_modules\/@napi-rs/)
   } finally {
     fs.rmSync(temporaryRoot, { recursive: true, force: true })
   }

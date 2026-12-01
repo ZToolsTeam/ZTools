@@ -25,6 +25,7 @@ const ENGINE_MESSAGES = {
         overflowOrNonReal: "计算结果溢出或无实数解",
         belowAbsoluteZero: "温度不能低于绝对零度（0 K / -273.15 °C / -459.67 °F）",
         unitOverflow: "换算结果超出数值范围",
+        unitCategoryMismatch: '单位类型不一致，无法换算："{from}" 属于 {fromCategory}，"{to}" 属于 {toCategory}',
         unitDetails: "单位换算 ({category}): {from} -> {to}",
         dateOutOfRange: "日期超出可表示范围",
         dateNotExist: '日期不存在: "{expr}"',
@@ -57,6 +58,7 @@ const ENGINE_MESSAGES = {
         overflowOrNonReal: "Result overflowed or is not a real number",
         belowAbsoluteZero: "Temperature cannot be below absolute zero (0 K / -273.15 °C / -459.67 °F)",
         unitOverflow: "Conversion result exceeds numeric range",
+        unitCategoryMismatch: 'Cannot convert between different unit types: "{from}" is {fromCategory}, "{to}" is {toCategory}',
         unitDetails: "Unit conversion ({category}): {from} -> {to}",
         dateOutOfRange: "Date is out of representable range",
         dateNotExist: 'Date does not exist: "{expr}"',
@@ -442,47 +444,243 @@ export function evaluateMathExpression(input, options = {}) {
         };
     }
 }
-// =========================================================================
-// 2. Unit Conversions (px<->rem, distance, mass, temperature, storage, radix)
-// =========================================================================
-const LENGTH_RATIOS = {
-    m: 1,
-    km: 1000,
-    cm: 0.01,
-    mm: 0.001,
-    mi: 1609.344,
-    miles: 1609.344,
-    mile: 1609.344,
-    ft: 0.3048,
-    feet: 0.3048,
-    foot: 0.3048,
-    in: 0.0254,
-    inch: 0.0254,
-    inches: 0.0254,
-    yd: 0.9144,
-    yard: 0.9144,
-    yards: 0.9144
-};
-const MASS_RATIOS = {
-    g: 1,
-    kg: 1000,
-    mg: 0.001,
-    lb: 453.59237,
-    lbs: 453.59237,
-    pound: 453.59237,
-    pounds: 453.59237,
-    oz: 28.349523125,
-    ounce: 28.349523125,
-    ounces: 28.349523125
-};
-const DIGITAL_RATIOS = {
-    b: 1,
-    kb: 1024,
-    mb: 1024 * 1024,
-    gb: 1024 * 1024 * 1024,
-    tb: 1024 * 1024 * 1024 * 1024,
-    pb: 1024 * 1024 * 1024 * 1024 * 1024
-};
+/** 绝对零度（摄氏度） */
+const ABSOLUTE_ZERO_CELSIUS = -273.15;
+export const UNIT_CATEGORIES = [
+    {
+        id: "length",
+        defaultFrom: "meter",
+        units: [
+            { id: "millimeter", symbol: "mm", system: "metric", factor: 0.001, names: { "zh-CN": "毫米", "en-US": "Millimeter" }, aliases: { "zh-CN": ["毫米"], "en-US": ["mm", "millimeter", "millimeters", "millimetre", "millimetres"] } },
+            { id: "centimeter", symbol: "cm", system: "metric", factor: 0.01, names: { "zh-CN": "厘米", "en-US": "Centimeter" }, aliases: { "zh-CN": ["厘米"], "en-US": ["cm", "centimeter", "centimeters", "centimetre", "centimetres"] } },
+            { id: "meter", symbol: "m", system: "metric", factor: 1, names: { "zh-CN": "米", "en-US": "Meter" }, aliases: { "zh-CN": ["米", "公尺"], "en-US": ["m", "meter", "meters", "metre", "metres"] } },
+            { id: "kilometer", symbol: "km", system: "metric", factor: 1000, names: { "zh-CN": "千米", "en-US": "Kilometer" }, aliases: { "zh-CN": ["千米", "公里"], "en-US": ["km", "kilometer", "kilometers", "kilometre", "kilometres"] } },
+            { id: "inch", symbol: "in", system: "us-imperial", factor: 0.0254, names: { "zh-CN": "英寸", "en-US": "Inch" }, aliases: { "zh-CN": ["英寸", "吋"], "en-US": ["in", "inch", "inches"] } },
+            { id: "foot", symbol: "ft", system: "us-imperial", factor: 0.3048, names: { "zh-CN": "英尺", "en-US": "Foot" }, aliases: { "zh-CN": ["英尺", "呎"], "en-US": ["ft", "foot", "feet"] } },
+            { id: "yard", symbol: "yd", system: "us-imperial", factor: 0.9144, names: { "zh-CN": "码", "en-US": "Yard" }, aliases: { "zh-CN": ["码"], "en-US": ["yd", "yard", "yards"] } },
+            { id: "mile", symbol: "mi", system: "us-imperial", factor: 1609.344, names: { "zh-CN": "英里", "en-US": "Mile" }, aliases: { "zh-CN": ["英里"], "en-US": ["mi", "mile", "miles"] } },
+            { id: "nautical-mile", symbol: "nmi", system: "other", factor: 1852, names: { "zh-CN": "海里", "en-US": "Nautical mile" }, aliases: { "zh-CN": ["海里"], "en-US": ["nmi", "nauticalmile", "nauticalmiles"] } }
+        ]
+    },
+    {
+        id: "mass",
+        defaultFrom: "kilogram",
+        units: [
+            { id: "milligram", symbol: "mg", system: "metric", factor: 0.000001, names: { "zh-CN": "毫克", "en-US": "Milligram" }, aliases: { "zh-CN": ["毫克"], "en-US": ["mg", "milligram", "milligrams"] } },
+            { id: "gram", symbol: "g", system: "metric", factor: 0.001, names: { "zh-CN": "克", "en-US": "Gram" }, aliases: { "zh-CN": ["克"], "en-US": ["g", "gram", "grams"] } },
+            { id: "kilogram", symbol: "kg", system: "metric", factor: 1, names: { "zh-CN": "千克", "en-US": "Kilogram" }, aliases: { "zh-CN": ["千克", "公斤"], "en-US": ["kg", "kilogram", "kilograms", "kilo", "kilos"] } },
+            { id: "tonne", symbol: "t", system: "metric", factor: 1000, names: { "zh-CN": "吨", "en-US": "Tonne" }, aliases: { "zh-CN": ["吨", "公吨"], "en-US": ["t", "tonne", "tonnes"] } },
+            { id: "ounce", symbol: "oz", system: "us-imperial", factor: 0.028349523125, names: { "zh-CN": "盎司", "en-US": "Ounce" }, aliases: { "zh-CN": ["盎司"], "en-US": ["oz", "ounce", "ounces"] } },
+            { id: "pound", symbol: "lb", system: "us-imperial", factor: 0.45359237, names: { "zh-CN": "磅", "en-US": "Pound" }, aliases: { "zh-CN": ["磅"], "en-US": ["lb", "lbs", "pound", "pounds"] } },
+            { id: "jin", symbol: { "zh-CN": "斤", "en-US": "jin" }, system: "chinese", factor: 0.5, names: { "zh-CN": "斤", "en-US": "Jin (catty)" }, aliases: { "zh-CN": ["斤", "市斤"], "en-US": ["jin", "catty"] } },
+            { id: "liang", symbol: { "zh-CN": "两", "en-US": "liang" }, system: "chinese", factor: 0.05, names: { "zh-CN": "两", "en-US": "Liang (tael)" }, aliases: { "zh-CN": ["两"], "en-US": ["liang", "tael"] } }
+        ]
+    },
+    {
+        id: "area",
+        defaultFrom: "square-meter",
+        units: [
+            { id: "square-millimeter", symbol: "mm²", system: "metric", factor: 0.000001, names: { "zh-CN": "平方毫米", "en-US": "Square millimeter" }, aliases: { "zh-CN": ["平方毫米"], "en-US": ["mm2", "mm²", "sqmm"] } },
+            { id: "square-centimeter", symbol: "cm²", system: "metric", factor: 0.0001, names: { "zh-CN": "平方厘米", "en-US": "Square centimeter" }, aliases: { "zh-CN": ["平方厘米"], "en-US": ["cm2", "cm²", "sqcm"] } },
+            { id: "square-meter", symbol: "m²", system: "metric", factor: 1, names: { "zh-CN": "平方米", "en-US": "Square meter" }, aliases: { "zh-CN": ["平方米", "平米"], "en-US": ["m2", "m²", "sqm"] } },
+            { id: "square-kilometer", symbol: "km²", system: "metric", factor: 1000000, names: { "zh-CN": "平方千米", "en-US": "Square kilometer" }, aliases: { "zh-CN": ["平方千米", "平方公里"], "en-US": ["km2", "km²", "sqkm"] } },
+            { id: "hectare", symbol: "ha", system: "metric", factor: 10000, names: { "zh-CN": "公顷", "en-US": "Hectare" }, aliases: { "zh-CN": ["公顷"], "en-US": ["ha", "hectare", "hectares"] } },
+            { id: "mu", symbol: { "zh-CN": "亩", "en-US": "mu" }, system: "chinese", factor: 10000 / 15, names: { "zh-CN": "亩", "en-US": "Mu" }, aliases: { "zh-CN": ["亩", "市亩"], "en-US": ["mu"] } },
+            { id: "square-inch", symbol: "in²", system: "us-imperial", factor: 0.00064516, names: { "zh-CN": "平方英寸", "en-US": "Square inch" }, aliases: { "zh-CN": ["平方英寸"], "en-US": ["in2", "in²", "sqin"] } },
+            { id: "square-foot", symbol: "ft²", system: "us-imperial", factor: 0.09290304, names: { "zh-CN": "平方英尺", "en-US": "Square foot" }, aliases: { "zh-CN": ["平方英尺"], "en-US": ["ft2", "ft²", "sqft"] } },
+            { id: "square-yard", symbol: "yd²", system: "us-imperial", factor: 0.83612736, names: { "zh-CN": "平方码", "en-US": "Square yard" }, aliases: { "zh-CN": ["平方码"], "en-US": ["yd2", "yd²", "sqyd"] } },
+            { id: "square-mile", symbol: "mi²", system: "us-imperial", factor: 2589988.110336, names: { "zh-CN": "平方英里", "en-US": "Square mile" }, aliases: { "zh-CN": ["平方英里"], "en-US": ["mi2", "mi²", "sqmi"] } },
+            { id: "acre", symbol: "ac", system: "us-imperial", factor: 4046.8564224, names: { "zh-CN": "英亩", "en-US": "Acre" }, aliases: { "zh-CN": ["英亩"], "en-US": ["ac", "acre", "acres"] } }
+        ]
+    },
+    {
+        id: "volume",
+        defaultFrom: "liter",
+        units: [
+            { id: "milliliter", symbol: "mL", system: "metric", factor: 0.001, names: { "zh-CN": "毫升", "en-US": "Milliliter" }, aliases: { "zh-CN": ["毫升"], "en-US": ["ml", "milliliter", "milliliters", "millilitre", "millilitres"] } },
+            { id: "liter", symbol: "L", system: "metric", factor: 1, names: { "zh-CN": "升", "en-US": "Liter" }, aliases: { "zh-CN": ["升", "公升"], "en-US": ["l", "liter", "liters", "litre", "litres"] } },
+            { id: "cubic-centimeter", symbol: "cm³", system: "metric", factor: 0.001, names: { "zh-CN": "立方厘米", "en-US": "Cubic centimeter" }, aliases: { "zh-CN": ["立方厘米"], "en-US": ["cm3", "cm³", "cc"] } },
+            { id: "cubic-meter", symbol: "m³", system: "metric", factor: 1000, names: { "zh-CN": "立方米", "en-US": "Cubic meter" }, aliases: { "zh-CN": ["立方米", "方"], "en-US": ["m3", "m³"] } },
+            { id: "teaspoon", symbol: "tsp", system: "us", factor: 0.00492892159375, names: { "zh-CN": "茶匙 (美制)", "en-US": "Teaspoon (US)" }, aliases: { "zh-CN": ["茶匙"], "en-US": ["tsp", "teaspoon", "teaspoons"] } },
+            { id: "tablespoon", symbol: "tbsp", system: "us", factor: 0.01478676478125, names: { "zh-CN": "汤匙 (美制)", "en-US": "Tablespoon (US)" }, aliases: { "zh-CN": ["汤匙"], "en-US": ["tbsp", "tablespoon", "tablespoons"] } },
+            { id: "fluid-ounce", symbol: "fl oz", system: "us", factor: 0.0295735295625, names: { "zh-CN": "液体盎司 (美制)", "en-US": "Fluid ounce (US)" }, aliases: { "zh-CN": ["液体盎司"], "en-US": ["floz", "fluidounce", "fluidounces"] } },
+            { id: "cup", symbol: "cup", system: "us", factor: 0.2365882365, names: { "zh-CN": "杯 (美制)", "en-US": "Cup (US)" }, aliases: { "zh-CN": ["杯"], "en-US": ["cup", "cups"] } },
+            { id: "us-pint", symbol: "pt", system: "us", factor: 0.473176473, names: { "zh-CN": "品脱 (美制)", "en-US": "Pint (US)" }, aliases: { "zh-CN": ["品脱"], "en-US": ["pt", "pint", "pints"] } },
+            { id: "us-quart", symbol: "qt", system: "us", factor: 0.946352946, names: { "zh-CN": "夸脱 (美制)", "en-US": "Quart (US)" }, aliases: { "zh-CN": ["夸脱"], "en-US": ["qt", "quart", "quarts"] } },
+            { id: "gallon", symbol: "gal", system: "us", factor: 3.785411784, names: { "zh-CN": "加仑 (美制)", "en-US": "Gallon (US)" }, aliases: { "zh-CN": ["加仑", "美制加仑"], "en-US": ["gal", "gallon", "gallons"] } },
+            { id: "imperial-gallon", symbol: { "zh-CN": "gal (英)", "en-US": "gal (UK)" }, system: "imperial", factor: 4.54609, names: { "zh-CN": "加仑 (英制)", "en-US": "Gallon (imperial)" }, aliases: { "zh-CN": ["英制加仑"], "en-US": ["impgal", "ukgal"] } }
+        ]
+    },
+    {
+        id: "speed",
+        defaultFrom: "kilometer-per-hour",
+        units: [
+            { id: "meter-per-second", symbol: "m/s", factor: 1, names: { "zh-CN": "米/秒", "en-US": "Meter per second" }, aliases: { "zh-CN": ["米每秒", "米/秒"], "en-US": ["m/s", "mps"] } },
+            { id: "kilometer-per-hour", symbol: "km/h", factor: 1 / 3.6, names: { "zh-CN": "千米/时", "en-US": "Kilometer per hour" }, aliases: { "zh-CN": ["千米每小时", "公里每小时", "千米/时", "公里/时", "公里/小时"], "en-US": ["km/h", "kmh", "kph"] } },
+            { id: "mile-per-hour", symbol: "mph", factor: 0.44704, names: { "zh-CN": "英里/时", "en-US": "Mile per hour" }, aliases: { "zh-CN": ["英里每小时", "英里/时"], "en-US": ["mph", "mi/h"] } },
+            { id: "foot-per-second", symbol: "ft/s", factor: 0.3048, names: { "zh-CN": "英尺/秒", "en-US": "Foot per second" }, aliases: { "zh-CN": ["英尺每秒", "英尺/秒"], "en-US": ["ft/s", "fps"] } },
+            { id: "knot", symbol: "kn", factor: 1852 / 3600, names: { "zh-CN": "节 (海里/时)", "en-US": "Knot (nmi/h)" }, aliases: { "zh-CN": ["节"], "en-US": ["kn", "kt", "knot", "knots"] } },
+            { id: "mach", symbol: "Mach", factor: 340.29, names: { "zh-CN": "马赫 (标准大气)", "en-US": "Mach (standard atmosphere)" }, aliases: { "zh-CN": ["马赫"], "en-US": ["mach"] } }
+        ]
+    },
+    {
+        id: "angle",
+        defaultFrom: "degree",
+        units: [
+            { id: "degree", symbol: "°", factor: Math.PI / 180, names: { "zh-CN": "度", "en-US": "Degree" }, aliases: { "zh-CN": ["度"], "en-US": ["°", "deg", "degree", "degrees"] } },
+            { id: "circle", symbol: { "zh-CN": "圈", "en-US": "turn" }, factor: Math.PI * 2, names: { "zh-CN": "整圆", "en-US": "Full turn" }, aliases: { "zh-CN": ["圈", "周", "整圆"], "en-US": ["turn", "turns", "circle", "rev"] } },
+            { id: "right-angle", symbol: { "zh-CN": "直角", "en-US": "∟" }, factor: Math.PI / 2, names: { "zh-CN": "直角", "en-US": "Right angle" }, aliases: { "zh-CN": ["直角"], "en-US": ["rightangle"] } },
+            { id: "gradian", symbol: "gon", factor: Math.PI / 200, names: { "zh-CN": "百分度", "en-US": "Gradian" }, aliases: { "zh-CN": ["百分度"], "en-US": ["gon", "grad", "gradian", "gradians"] } },
+            { id: "arcminute", symbol: "′", factor: Math.PI / 10800, names: { "zh-CN": "角分", "en-US": "Arcminute" }, aliases: { "zh-CN": ["角分"], "en-US": ["′", "arcmin", "arcminute", "arcminutes"] } },
+            { id: "arcsecond", symbol: "″", factor: Math.PI / 648000, names: { "zh-CN": "角秒", "en-US": "Arcsecond" }, aliases: { "zh-CN": ["角秒"], "en-US": ["″", "arcsec", "arcsecond", "arcseconds"] } },
+            { id: "radian", symbol: "rad", factor: 1, names: { "zh-CN": "弧度", "en-US": "Radian" }, aliases: { "zh-CN": ["弧度"], "en-US": ["rad", "radian", "radians"] } },
+            { id: "milliradian", symbol: "mrad", factor: 0.001, names: { "zh-CN": "毫弧度", "en-US": "Milliradian" }, aliases: { "zh-CN": ["毫弧度"], "en-US": ["mrad", "milliradian", "milliradians"] } }
+        ]
+    },
+    {
+        // 内联输入的 kb/mb/gb/tb/pb 沿用 Windows 习惯按 1024 进制换算；十进制单位用全称（kilobyte 等）
+        id: "digital",
+        defaultFrom: "mebibyte",
+        units: [
+            { id: "bit", symbol: "bit", factor: 0.125, names: { "zh-CN": "比特", "en-US": "Bit" }, aliases: { "zh-CN": ["比特"], "en-US": ["bit", "bits"] } },
+            { id: "byte", symbol: "B", factor: 1, names: { "zh-CN": "字节", "en-US": "Byte" }, aliases: { "zh-CN": ["字节"], "en-US": ["b", "byte", "bytes"] } },
+            { id: "kilobyte", symbol: "KB", factor: 1e3, names: { "zh-CN": "千字节 (十进制 1000)", "en-US": "Kilobyte (decimal, 1000)" }, aliases: { "zh-CN": [], "en-US": ["kilobyte", "kilobytes"] } },
+            { id: "megabyte", symbol: "MB", factor: 1e6, names: { "zh-CN": "兆字节 (十进制 1000)", "en-US": "Megabyte (decimal, 1000)" }, aliases: { "zh-CN": [], "en-US": ["megabyte", "megabytes"] } },
+            { id: "gigabyte", symbol: "GB", factor: 1e9, names: { "zh-CN": "吉字节 (十进制 1000)", "en-US": "Gigabyte (decimal, 1000)" }, aliases: { "zh-CN": [], "en-US": ["gigabyte", "gigabytes"] } },
+            { id: "terabyte", symbol: "TB", factor: 1e12, names: { "zh-CN": "太字节 (十进制 1000)", "en-US": "Terabyte (decimal, 1000)" }, aliases: { "zh-CN": [], "en-US": ["terabyte", "terabytes"] } },
+            { id: "petabyte", symbol: "PB", factor: 1e15, names: { "zh-CN": "拍字节 (十进制 1000)", "en-US": "Petabyte (decimal, 1000)" }, aliases: { "zh-CN": [], "en-US": ["petabyte", "petabytes"] } },
+            { id: "kibibyte", symbol: "KiB", factor: 1024, names: { "zh-CN": "千字节 (二进制 1024，即 Windows 的 KB)", "en-US": "Kibibyte (binary 1024, Windows \"KB\")" }, aliases: { "zh-CN": [], "en-US": ["kb", "kib", "kibibyte", "kibibytes"] } },
+            { id: "mebibyte", symbol: "MiB", factor: 1024 ** 2, names: { "zh-CN": "兆字节 (二进制 1024，即 Windows 的 MB)", "en-US": "Mebibyte (binary 1024, Windows \"MB\")" }, aliases: { "zh-CN": [], "en-US": ["mb", "mib", "mebibyte", "mebibytes"] } },
+            { id: "gibibyte", symbol: "GiB", factor: 1024 ** 3, names: { "zh-CN": "吉字节 (二进制 1024，即 Windows 的 GB)", "en-US": "Gibibyte (binary 1024, Windows \"GB\")" }, aliases: { "zh-CN": [], "en-US": ["gb", "gib", "gibibyte", "gibibytes"] } },
+            { id: "tebibyte", symbol: "TiB", factor: 1024 ** 4, names: { "zh-CN": "太字节 (二进制 1024，即 Windows 的 TB)", "en-US": "Tebibyte (binary 1024, Windows \"TB\")" }, aliases: { "zh-CN": [], "en-US": ["tb", "tib", "tebibyte", "tebibytes"] } },
+            { id: "pebibyte", symbol: "PiB", factor: 1024 ** 5, names: { "zh-CN": "拍字节 (二进制 1024，即 Windows 的 PB)", "en-US": "Pebibyte (binary 1024, Windows \"PB\")" }, aliases: { "zh-CN": [], "en-US": ["pb", "pib", "pebibyte", "pebibytes"] } }
+        ]
+    },
+    {
+        id: "energy",
+        defaultFrom: "joule",
+        units: [
+            { id: "joule", symbol: "J", factor: 1, names: { "zh-CN": "焦耳", "en-US": "Joule" }, aliases: { "zh-CN": ["焦耳", "焦"], "en-US": ["j", "joule", "joules"] } },
+            { id: "kilojoule", symbol: "kJ", factor: 1000, names: { "zh-CN": "千焦", "en-US": "Kilojoule" }, aliases: { "zh-CN": ["千焦", "千焦耳"], "en-US": ["kj", "kilojoule", "kilojoules"] } },
+            { id: "megajoule", symbol: "MJ", factor: 1000000, names: { "zh-CN": "兆焦", "en-US": "Megajoule" }, aliases: { "zh-CN": ["兆焦", "兆焦耳"], "en-US": ["mj", "megajoule", "megajoules"] } },
+            { id: "watt-hour", symbol: "W·h", factor: 3600, names: { "zh-CN": "瓦时", "en-US": "Watt-hour" }, aliases: { "zh-CN": ["瓦时"], "en-US": ["wh", "w·h", "watthour", "watthours"] } },
+            { id: "kilowatt-hour", symbol: "kW·h", factor: 3600000, names: { "zh-CN": "千瓦时 (度)", "en-US": "Kilowatt-hour" }, aliases: { "zh-CN": ["千瓦时", "度电"], "en-US": ["kwh", "kw·h", "kilowatthour", "kilowatthours"] } },
+            { id: "calorie", symbol: "cal", factor: 4.1868, names: { "zh-CN": "卡路里", "en-US": "Calorie" }, aliases: { "zh-CN": ["卡路里", "卡"], "en-US": ["cal", "calorie", "calories"] } },
+            { id: "kilocalorie", symbol: "kcal", factor: 4186.8, names: { "zh-CN": "千卡 (大卡)", "en-US": "Kilocalorie" }, aliases: { "zh-CN": ["千卡", "大卡"], "en-US": ["kcal", "kilocalorie", "kilocalories"] } },
+            { id: "british-thermal-unit", symbol: "BTU", factor: 1055.05585262, names: { "zh-CN": "英热单位", "en-US": "British thermal unit" }, aliases: { "zh-CN": ["英热单位"], "en-US": ["btu"] } },
+            { id: "foot-pound-force", symbol: "ft·lbf", factor: 1.3558179483314, names: { "zh-CN": "英尺磅", "en-US": "Foot-pound force" }, aliases: { "zh-CN": ["英尺磅"], "en-US": ["ft·lbf", "ftlbf", "ftlb"] } }
+        ]
+    },
+    {
+        id: "temp",
+        defaultFrom: "celsius",
+        units: [
+            { id: "celsius", symbol: "°C", toBase: (v) => v, fromBase: (v) => v, names: { "zh-CN": "摄氏度", "en-US": "Celsius" }, aliases: { "zh-CN": ["摄氏度"], "en-US": ["c", "°c", "celsius"] } },
+            { id: "fahrenheit", symbol: "°F", toBase: (v) => (v - 32) * (5 / 9), fromBase: (v) => v * (9 / 5) + 32, names: { "zh-CN": "华氏度", "en-US": "Fahrenheit" }, aliases: { "zh-CN": ["华氏度"], "en-US": ["f", "°f", "fahrenheit"] } },
+            { id: "kelvin", symbol: "K", toBase: (v) => v + ABSOLUTE_ZERO_CELSIUS, fromBase: (v) => v - ABSOLUTE_ZERO_CELSIUS, names: { "zh-CN": "开尔文", "en-US": "Kelvin" }, aliases: { "zh-CN": ["开尔文", "开"], "en-US": ["k", "kelvin"] } },
+            { id: "rankine", symbol: "°R", toBase: (v) => (v - 491.67) * (5 / 9), fromBase: (v) => (v - ABSOLUTE_ZERO_CELSIUS) * (9 / 5), names: { "zh-CN": "兰氏度", "en-US": "Rankine" }, aliases: { "zh-CN": ["兰氏度"], "en-US": ["r", "°r", "rankine"] } }
+        ]
+    }
+];
+/** 别名 → 单位索引；同一别名只登记第一次出现的单位（测试保证别名不重复） */
+const UNIT_ALIAS_INDEX = (() => {
+    const index = new Map();
+    for (const category of UNIT_CATEGORIES) {
+        for (const unit of category.units) {
+            for (const alias of [...unit.aliases["zh-CN"], ...unit.aliases["en-US"]]) {
+                if (!index.has(alias))
+                    index.set(alias, { category, unit });
+            }
+        }
+    }
+    return index;
+})();
+export function findUnitCategory(categoryId) {
+    return UNIT_CATEGORIES.find((category) => category.id === categoryId);
+}
+/** 按别名查找单位（不区分大小写）；不认识时返回 null */
+export function resolveUnitAlias(token) {
+    if (typeof token !== "string")
+        return null;
+    return UNIT_ALIAS_INDEX.get(token.trim().toLowerCase()) ?? null;
+}
+function pickUnitText(text, explicitLocale) {
+    return typeof text === "string" ? text : text[resolveEngineLocale(explicitLocale)];
+}
+export function getUnitName(unit, explicitLocale) {
+    return pickUnitText(unit.names, explicitLocale);
+}
+export function getUnitSymbol(unit, explicitLocale) {
+    return pickUnitText(unit.symbol, explicitLocale);
+}
+/**
+ * 同一分类内的单位换算：
+ * - 线性单位按倍数换算，结果溢出或非零输入被舍成 0（下溢）都视为超出范围；
+ * - 温度经摄氏度中转，低于绝对零度（留 1e-9 容差避免浮点误报）时拒绝换算。
+ */
+export function convertUnitValue(value, categoryId, fromUnitId, toUnitId) {
+    if (!Number.isFinite(value))
+        return { ok: false, reason: "invalid" };
+    const category = findUnitCategory(categoryId);
+    const fromUnit = category?.units.find((unit) => unit.id === fromUnitId);
+    const toUnit = category?.units.find((unit) => unit.id === toUnitId);
+    if (!fromUnit || !toUnit)
+        return { ok: false, reason: "invalid" };
+    if (fromUnit.toBase || toUnit.fromBase) {
+        const baseValue = fromUnit.toBase ? fromUnit.toBase(value) : value * (fromUnit.factor ?? Number.NaN);
+        if (!Number.isFinite(baseValue))
+            return { ok: false, reason: "overflow" };
+        if (categoryId === "temp" && baseValue < ABSOLUTE_ZERO_CELSIUS - 1e-9) {
+            return { ok: false, reason: "belowAbsoluteZero" };
+        }
+        const result = toUnit.fromBase ? toUnit.fromBase(baseValue) : baseValue / (toUnit.factor ?? Number.NaN);
+        return Number.isFinite(result) ? { ok: true, value: result } : { ok: false, reason: "overflow" };
+    }
+    const fromFactor = fromUnit.factor ?? Number.NaN;
+    const toFactor = toUnit.factor ?? Number.NaN;
+    if (!(fromFactor > 0) || !(toFactor > 0))
+        return { ok: false, reason: "invalid" };
+    const result = fromUnitId === toUnitId ? value : value * (fromFactor / toFactor);
+    if (!Number.isFinite(result) || (value !== 0 && result === 0))
+        return { ok: false, reason: "overflow" };
+    return { ok: true, value: result };
+}
+/** 小数位数限定在 0~12 位，非法值回落到 4 位 */
+export function normalizeUnitPrecision(precision) {
+    if (!Number.isFinite(precision))
+        return 4;
+    return Math.min(12, Math.max(0, Math.round(precision)));
+}
+/** 单位看板的数值格式：按小数位四舍五入；极小值会被舍成 0 时改用科学计数法，不显示误导性的 0 */
+export function formatUnitValue(value, precision = 4) {
+    if (!Number.isFinite(value))
+        return "";
+    const digits = normalizeUnitPrecision(precision);
+    const rounded = Number(value.toFixed(digits));
+    if (rounded === 0 && value !== 0 && digits > 0)
+        return String(Number(value.toExponential(digits)));
+    return Object.is(rounded, -0) ? "0" : String(rounded);
+}
+/** 换算结果：保留 4 位小数，极小值改为 6 位有效数字（避免 1 mm to km 显示为 0） */
+function roundUnitResult(value) {
+    const rounded = roundTo(value, 4);
+    if (rounded === 0 && value !== 0)
+        return Number(value.toPrecision(6));
+    return rounded;
+}
+/** 结果后缀：温度用规范符号；存储单位缩写转成大写（kib → KiB）；其余沿用用户输入的单位写法 */
+function unitResultLabel(categoryId, token, unit, locale) {
+    if (categoryId === "temp")
+        return getUnitSymbol(unit, locale);
+    if (categoryId === "digital") {
+        return /^[kmgtp]?i?b$/.test(token) ? token.toUpperCase().replace("IB", "iB") : getUnitSymbol(unit, locale);
+    }
+    return token;
+}
+/** 内联换算：数字可带科学计数法；单位允许中文、°、²、³、/、·；连接词支持 to / in / = / 转 / 换成 / 等于多少等（长的写在前面） */
+const GENERAL_UNIT_RE = /^([+-]?[\d.]+(?:e[+-]?\d+)?)\s*([a-z\u4e00-\u9fa5°′″][a-z0-9\u4e00-\u9fa5°′″²³/·]*?)\s*(?:to|in|as|=|->|→|转换成|转换为|转成|转为|换算成|换算为|换成|等于多少|合多少|是多少|转)\s*([a-z\u4e00-\u9fa5°′″][a-z0-9\u4e00-\u9fa5°′″²³/·]*)$/;
+/** 度量衡换算里的数字：可带正负号、最多一个小数点与科学计数法 */
+const GENERAL_UNIT_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/;
 export function convertUnits(input, options = {}) {
     if (!input || typeof input !== "string")
         return null;
@@ -575,29 +773,35 @@ export function convertUnits(input, options = {}) {
             category: "radix"
         };
     }
-    // 3. General units with pattern: "<number> <from> to/in <to>"
-    const unitMatch = s.match(/^([+-]?[\d.]+)\s*([a-z]+)\s*(?:to|in|=)\s*([a-z]+)$/);
+    // 3. 度量衡单位：「<数字> <单位> to/in/=/转 <单位>」，单位与别名来自统一注册表
+    const unitMatch = s.match(GENERAL_UNIT_RE);
     if (unitMatch) {
         const from = unitMatch[2];
         const to = unitMatch[3];
-        const category = getUnitCategory(from, to);
-        // 不认识的单位组合不当作换算，交给后面的日期 / 算式判断
-        if (!category)
+        const fromRef = resolveUnitAlias(from);
+        const toRef = resolveUnitAlias(to);
+        // 不认识的单位（如货币代码）不当作换算，交给后面的日期 / 汇率 / 算式判断
+        if (!fromRef || !toRef)
             return null;
-        const val = parseUnitNumber(unitMatch[1]);
+        const categoryId = fromRef.category.id;
+        if (categoryId !== toRef.category.id) {
+            return {
+                isConversion: true,
+                expression: input.trim(),
+                value: NaN,
+                formattedAnswer: "",
+                fromUnit: from,
+                toUnit: to,
+                category: categoryId,
+                error: engineT("unitCategoryMismatch", { from, to, fromCategory: categoryId.toUpperCase(), toCategory: toRef.category.id.toUpperCase() }, locale)
+            };
+        }
+        const val = parseGeneralUnitNumber(unitMatch[1]);
         if (val === null)
-            return unitError(input, unitMatch[1], from, to, category, locale);
-        // Temperature: c, f, k, celsius, fahrenheit, kelvin
-        if (category === "temp") {
-            const fromNorm = from.startsWith("c") ? "c" : from.startsWith("f") ? "f" : "k";
-            const toNorm = to.startsWith("c") ? "c" : to.startsWith("f") ? "f" : "k";
-            let cVal = val;
-            if (fromNorm === "f")
-                cVal = (val - 32) * (5 / 9);
-            if (fromNorm === "k")
-                cVal = val - 273.15;
-            // 低于绝对零度（0 K = -273.15 °C）的温度不存在；留 1e-9 容差避免浮点误差误报
-            if (cVal < -273.15 - 1e-9) {
+            return unitError(input, unitMatch[1], from, to, categoryId, locale);
+        const converted = convertUnitValue(val, categoryId, fromRef.unit.id, toRef.unit.id);
+        if (!converted.ok) {
+            if (converted.reason === "belowAbsoluteZero") {
                 return {
                     isConversion: true,
                     expression: input.trim(),
@@ -605,97 +809,39 @@ export function convertUnits(input, options = {}) {
                     formattedAnswer: "",
                     fromUnit: from,
                     toUnit: to,
-                    category,
+                    category: categoryId,
                     error: engineT("belowAbsoluteZero", undefined, locale)
                 };
             }
-            let targetVal = cVal;
-            if (toNorm === "f")
-                targetVal = cVal * (9 / 5) + 32;
-            if (toNorm === "k")
-                targetVal = cVal + 273.15;
-            const rounded = roundTo(targetVal, 2);
-            if (!Number.isFinite(rounded))
-                return unitOverflow(input, from, to, "temp", locale);
-            return {
-                isConversion: true,
-                expression: input.trim(),
-                value: rounded,
-                formattedAnswer: `${rounded} °${toNorm.toUpperCase()}`,
-                fromUnit: from,
-                toUnit: to,
-                category: "temp"
-            };
+            return unitOverflow(input, from, to, categoryId, locale);
         }
-        // Length
-        if (LENGTH_RATIOS[from] && LENGTH_RATIOS[to]) {
-            const inMeters = val * LENGTH_RATIOS[from];
-            const targetVal = inMeters / LENGTH_RATIOS[to];
-            const rounded = roundTo(targetVal, 4);
-            if (!Number.isFinite(rounded))
-                return unitOverflow(input, from, to, category, locale);
-            return {
-                isConversion: true,
-                expression: input.trim(),
-                value: rounded,
-                formattedAnswer: `${rounded} ${to}`,
-                fromUnit: from,
-                toUnit: to,
-                category: "length"
-            };
-        }
-        // Mass
-        if (MASS_RATIOS[from] && MASS_RATIOS[to]) {
-            const inGrams = val * MASS_RATIOS[from];
-            const targetVal = inGrams / MASS_RATIOS[to];
-            const rounded = roundTo(targetVal, 4);
-            if (!Number.isFinite(rounded))
-                return unitOverflow(input, from, to, category, locale);
-            return {
-                isConversion: true,
-                expression: input.trim(),
-                value: rounded,
-                formattedAnswer: `${rounded} ${to}`,
-                fromUnit: from,
-                toUnit: to,
-                category: "mass"
-            };
-        }
-        // Digital
-        if (DIGITAL_RATIOS[from] && DIGITAL_RATIOS[to]) {
-            const inBytes = val * DIGITAL_RATIOS[from];
-            const targetVal = inBytes / DIGITAL_RATIOS[to];
-            const rounded = roundTo(targetVal, 4);
-            if (!Number.isFinite(rounded))
-                return unitOverflow(input, from, to, category, locale);
-            return {
-                isConversion: true,
-                expression: input.trim(),
-                value: rounded,
-                formattedAnswer: `${rounded} ${to.toUpperCase()}`,
-                fromUnit: from,
-                toUnit: to,
-                category: "digital"
-            };
-        }
+        // 温度保留 2 位小数（舍入后的 -0 规范成 0）；其余保留 4 位，极小值保留 6 位有效数字
+        const rounded = categoryId === "temp" ? roundTo(converted.value, 2) : roundUnitResult(converted.value);
+        if (!Number.isFinite(rounded))
+            return unitOverflow(input, from, to, categoryId, locale);
+        return {
+            isConversion: true,
+            expression: input.trim(),
+            value: rounded,
+            formattedAnswer: `${rounded} ${unitResultLabel(categoryId, to, toRef.unit, locale)}`,
+            fromUnit: from,
+            toUnit: to,
+            category: categoryId,
+            unitSource: { categoryId, unitId: fromRef.unit.id, value: val }
+        };
     }
-    return null;
-}
-const TEMP_UNITS = new Set(["c", "f", "k", "celsius", "fahrenheit", "kelvin"]);
-function getUnitCategory(from, to) {
-    if (TEMP_UNITS.has(from) && TEMP_UNITS.has(to))
-        return "temp";
-    if (LENGTH_RATIOS[from] && LENGTH_RATIOS[to])
-        return "length";
-    if (MASS_RATIOS[from] && MASS_RATIOS[to])
-        return "mass";
-    if (DIGITAL_RATIOS[from] && DIGITAL_RATIOS[to])
-        return "digital";
     return null;
 }
 /** 严格解析换算数字：格式不对（1.5.5、.、1..2）或不是有限数时返回 null */
 function parseUnitNumber(raw) {
     if (!UNIT_NUMBER_RE.test(raw))
+        return null;
+    const val = Number(raw);
+    return Number.isFinite(val) ? val : null;
+}
+/** 度量衡换算的数字：在 parseUnitNumber 基础上允许科学计数法（1e4 m to km） */
+function parseGeneralUnitNumber(raw) {
+    if (!GENERAL_UNIT_NUMBER_RE.test(raw))
         return null;
     const val = Number(raw);
     return Number.isFinite(val) ? val : null;
@@ -1061,7 +1207,8 @@ export function evaluateCalculatorQuery(input, options = {}) {
             // 进制结果原样填回（0xFF、0b1010 单独出现时按转十进制计算；十进制整数按 BigInt 精确显示），
             // 其余换算填回不带单位的数值（与显示一致的舍入值），都能再次计算出同一数值
             fillText: unit.category === "radix" ? unit.formattedAnswer : String(unit.value),
-            details: engineT("unitDetails", { category: unit.category.toUpperCase(), from: unit.fromUnit, to: unit.toUnit }, options.locale)
+            details: engineT("unitDetails", { category: unit.category.toUpperCase(), from: unit.fromUnit, to: unit.toUnit }, options.locale),
+            ...(unit.unitSource ? { unitSource: unit.unitSource } : {})
         };
     }
     // 4. Date calculation check

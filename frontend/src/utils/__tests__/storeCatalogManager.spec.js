@@ -181,7 +181,7 @@ describe('StoreCatalogManager 作者署名与来源分类', () => {
 
   it('[集成] 远端 CDN 返回旧版冗长插件名称或英文分类时，自动对齐为 plugins 仓库最新精简名称与标准四字分类', async () => {
     const staleRemotePlugins = [
-      { id: 'boost', name: '开机加速与启动项管理', description: '旧描述', category: ['系统工具'], author: 'ZTools Team' },
+      { id: 'startup-manager', name: '开机加速与启动项管理', description: '旧描述', category: ['系统工具'], author: 'ZTools Team' },
       { id: 'cleaner', name: '系统垃圾深度清理', description: '旧描述', category: ['系统工具'], author: 'ZTools Team' },
       { id: 'context-menu', name: '系统右键菜单管理', description: '旧描述', category: ['系统工具'], author: 'ZTools Team' },
       { id: 'disk-analyzer', name: '磁盘空间透视分析器', description: '旧描述', category: ['系统工具'], author: 'ZTools Team' },
@@ -194,7 +194,7 @@ describe('StoreCatalogManager 作者署名与来源分类', () => {
     })
     const res = await manager.query({ category: '系统工具', pageSize: 20 })
     const byId = Object.fromEntries(res.list.map((p) => [p.pluginId, p]))
-    expect(byId.boost.name).toBe('开机启动项')
+    expect(byId['startup-manager'].name).toBe('启动管理')
     expect(byId.cleaner.name).toBe('垃圾清理')
     expect(byId['context-menu'].name).toBe('右键菜单管理')
     expect(byId['disk-analyzer'].name).toBe('磁盘空间分析')

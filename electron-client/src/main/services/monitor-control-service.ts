@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
 import { monitorRecord, parseMonitorDisplay, validateMonitorRequest, type MonitorDisplay, type MonitorRequest } from '../../contracts/monitor-control.js'
 import { t } from '../i18n/index.js'
-import { windowsMonitorInvocation, windowsPowerShellPath } from '../platform/windows/monitor-helper.js'
+import { windowsMonitorHelperPath, windowsMonitorInvocation } from '../platform/windows/monitor-helper.js'
 
 export type MonitorRunner = (executable: string, args: string[], input: string | undefined, timeoutMs: number) => Promise<{ stdout: string; exitCode: number }>
 /**
@@ -61,9 +61,9 @@ export function localizeMonitorDisplay(display: MonitorDisplay): MonitorDisplay 
 export function macDisplayHelperPath(packaged: boolean, resources: string) {
   return packaged ? path.join(resources, 'native', 'ZToolsMacDisplay') : path.resolve(__dirname, '../../mac-display-native/native/ZToolsMacDisplay')
 }
-/** 显示器组件：macOS 为原生组件，Windows 为系统自带的 PowerShell（组件源码随请求传入） */
+/** 显示器组件：macOS 为原生组件，Windows 优先 ztools-win-helper.exe ddc 并保留 PowerShell 回退 */
 export function monitorHelperPath(packaged: boolean, resources: string, platform: NodeJS.Platform = process.platform) {
-  return platform === 'win32' ? windowsPowerShellPath() : macDisplayHelperPath(packaged, resources)
+  return platform === 'win32' ? windowsMonitorHelperPath(packaged, resources) : macDisplayHelperPath(packaged, resources)
 }
 export class MonitorControlService {
   #stopped = false
@@ -99,7 +99,7 @@ export class MonitorControlService {
     if (!stat.isFile() || stat.isSymbolicLink()) throw new ZToolsError(errorCodes.screenError, 'Native display helper is invalid')
     this.#checkBeforeStart(signal)
     // 写入开始后由原生进程完成回读或恢复；不能因关闭页面中途杀死恢复过程。
-    const invocation = this.platform === 'win32' ? windowsMonitorInvocation({ version: 1, ...request }) : { args: [], input: JSON.stringify({ version: 1, ...request }) }
+    const invocation = this.platform === 'win32' ? windowsMonitorInvocation({ version: 1, ...request }, this.executable) : { args: [], input: JSON.stringify({ version: 1, ...request }) }
     const result = await this.#run(this.executable, invocation.args, invocation.input, monitorTimeoutMs(request, this.platform))
     let response: unknown
     try { response = JSON.parse(result.stdout) }

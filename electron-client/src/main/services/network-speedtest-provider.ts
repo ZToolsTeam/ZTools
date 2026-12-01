@@ -4,18 +4,27 @@ import os from 'node:os'
 import { performance } from 'node:perf_hooks'
 import { parseProbeTarget, type ProbeTarget, type NetworkProbe, type NetworkSnapshot, type NetworkBandwidth } from '../../contracts/network-speedtest.js'
 
-/** 只供宿主固定命令使用；取消时终止只读测量进程，等 close 后释放操作锁。 */
+/** 只供宿主固定命令使用；取消时终止只读测量进程，由 execFile 回调统一收口。 */
 export async function runNetworkCommand(file: string, args: string[], signal: AbortSignal, timeout = 22000): Promise<string> {
   signal.throwIfAborted()
-  let output = '', failure: Error | null = null
-  const child = execFile(file, args, { encoding: 'utf8', timeout, signal, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, env: { ...process.env, LC_ALL: 'C', LANG: 'C' } }, (error, stdout, stderr) => {
-    output = stdout
-    if (error) failure = new Error(`${error.message}${stderr ? `: ${stderr.trim().slice(0, 800)}` : ''}`)
+  return new Promise<string>((resolve, reject) => {
+    execFile(
+      file,
+      args,
+      { encoding: 'utf8', timeout, signal, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, env: { ...process.env, LC_ALL: 'C', LANG: 'C' } },
+      (error, stdout, stderr) => {
+        if (signal.aborted) {
+          reject(signal.reason ?? new Error('Network command aborted'))
+          return
+        }
+        if (error) {
+          reject(new Error(`${error.message}${stderr ? `: ${stderr.trim().slice(0, 800)}` : ''}`))
+          return
+        }
+        resolve(stdout ?? '')
+      }
+    )
   })
-  await new Promise<void>(resolve => child.once('close', () => resolve()))
-  signal.throwIfAborted()
-  if (failure) throw failure
-  return output
 }
 export function parseNetworkQuality(raw: string, durationMs: number): NetworkBandwidth {
   const value: unknown = JSON.parse(raw)

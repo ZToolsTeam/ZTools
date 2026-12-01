@@ -10,6 +10,7 @@ import type {
 } from '../../../../contracts/tool-runtime/domains/download.js'
 import { createToolRuntimeError, isPlainObject } from '../../core/errors.js'
 import { assertValidToolPathSlotStructure } from '../../core/path-slot-guard.js'
+import { rejectUnknownFields } from '../../core/policy-utils.js'
 
 /**
  * 下载能力域第一层平台无关 URL 与参数白名单（Fail-Closed）：
@@ -76,17 +77,6 @@ const BLOCKED_METADATA_HOSTS: ReadonlySet<string> = new Set([
   '0:0:0:0:0:0:0:0',
   'fd00:ec2::254'
 ])
-
-function rejectUnknownFields(record: Record<string, unknown>, allowed: ReadonlySet<string>, label: string): void {
-  const unknown = Object.keys(record).filter((key) => !allowed.has(key))
-  if (unknown.length > 0) {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.policyViolation,
-      `${label} contains unsupported fields: ${unknown.join(', ')}`,
-      { fields: unknown }
-    )
-  }
-}
 
 function isBlockedLinkLocalOrMetadataHost(hostname: string): boolean {
   const cleaned = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')

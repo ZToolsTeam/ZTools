@@ -100,6 +100,27 @@ const getPluginHotkey = (targetId) => {
   return pluginHotkeyMap.value[String(targetId)]?.key || ''
 }
 
+/** 获取已配置但当前未实际生效/已禁用的状态提示徽标 */
+const getHotkeyStatusBadge = (targetId) => {
+  const entry = pluginHotkeyMap.value[String(targetId)]
+  if (!entry?.key) return null
+  if (entry.enabled === false) {
+    return {
+      tone: 'disabled',
+      text: t('hotkey.launchModal.statusDisabled'),
+      title: t('hotkey.launchModal.statusDisabledTitle')
+    }
+  }
+  if (entry.effectiveEnabled === false) {
+    return {
+      tone: 'inactive',
+      text: t('hotkey.launchModal.statusInactive'),
+      title: t('hotkey.launchModal.statusInactiveTitle')
+    }
+  }
+  return null
+}
+
 /** 获取插件图标 URL */
 const getPluginIcon = (target) => {
   if (target.kind !== 'plugin') return ''
@@ -300,12 +321,12 @@ async function handleHotkeyRecorded(target, hotkeyStr) {
       }
     }
 
-    // 4. 冲突检测通过，执行保存/修改
+    // 4. 冲突检测通过，执行原子原地更新（复用主 triggerId）并清理历史多余残留触发器
     const existing = pluginHotkeyMap.value[target.id]
     const existingTriggerIds = getExistingTriggerIds(existing)
-    const newTriggerId = await doRegister(target, hotkeyStr)
+    const newTriggerId = await doRegister(target, hotkeyStr, existing?.triggerId || '')
 
-    // 先确认新快捷键已经注册，再清理旧触发器；注册失败时保留原来的快捷键。
+    // 先确认新快捷键已经注册，再清理非主 triggerId 的历史残留触发器；注册失败时由宿主自动回滚原快捷键。
     const staleTriggerIds = existingTriggerIds.filter((triggerId) => triggerId !== newTriggerId)
     const failedCleanupIds = []
     for (const triggerId of staleTriggerIds) {
@@ -349,14 +370,14 @@ async function getGlobalWakeHotkey() {
 
 // ========== 触发器注册/注销 ==========
 
-/** 注册新的启动快捷键触发器 */
-async function doRegister(target, hotkeyStr) {
+/** 注册或原子更新启动快捷键触发器 */
+async function doRegister(target, hotkeyStr, existingTriggerId = '') {
   if (!window.ztools?.trigger) {
     throw new Error(t('hotkey.launchModal.triggerApiUnavailable'))
   }
 
   const result = await window.ztools.trigger.register(
-    buildLaunchHotkeyRegistration(target, hotkeyStr)
+    buildLaunchHotkeyRegistration(target, hotkeyStr, existingTriggerId)
   )
 
   const data = result?.data || result || {}
@@ -383,7 +404,9 @@ async function doRegister(target, hotkeyStr) {
     triggerIds: [triggerId],
     key: hotkeyStr,
     kind: target.kind,
-    ownerId: target.id
+    ownerId: target.id,
+    enabled: true,
+    effectiveEnabled: true
   }
   emit('update:count', Object.keys(pluginHotkeyMap.value).length)
   message.success(t('hotkey.launchModal.setSuccess'))
@@ -517,10 +540,18 @@ defineExpose({ show, hide, updateMap, configuredCount })
           />
         </div>
 
-        <!-- 启动项名称 -->
+        <!-- 启动项名称与生效状态 -->
         <div class="plugin-name">
           <!-- 列表里只有插件，逐行再写「插件」只是噪音，不再显示类型 -->
-          <span>{{ getLocalizedPluginName(target) }}</span>
+          <span class="plugin-name-text">{{ getLocalizedPluginName(target) }}</span>
+          <span
+            v-if="getHotkeyStatusBadge(target.id)"
+            class="hotkey-status-badge"
+            :class="`is-${getHotkeyStatusBadge(target.id).tone}`"
+            :title="getHotkeyStatusBadge(target.id).title"
+          >
+            {{ getHotkeyStatusBadge(target.id).text }}
+          </span>
         </div>
 
         <!-- 快捷键区域 -->
@@ -595,15 +626,38 @@ defineExpose({ show, hide, updateMap, configuredCount })
 
 .plugin-name {
   flex: 1;
+  min-width: 0;
   font-size: var(--rc-fs-body);
   font-weight: 500;
   color: var(--rc-text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.plugin-name-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
+}
+
+.hotkey-status-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--rc-radius-sm, 4px);
+  font-size: var(--rc-fs-xs, 11px);
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.hotkey-status-badge.is-inactive {
+  background: var(--rc-warning-subtle);
+  color: var(--rc-warning);
+}
+
+.hotkey-status-badge.is-disabled {
+  background: var(--rc-surface-subtle);
+  color: var(--rc-text-muted);
 }
 
 .hotkey-rule-tip {

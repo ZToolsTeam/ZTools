@@ -77,16 +77,22 @@ export class StorageHostPluginHandler {
       lowerFn === 'scandirectories' ||
       lowerFn === 'getmovableitems'
     ) {
+      const skipSize = params.skipSize === true
       const candidateDirs = [
         { name: t('hostPlugin.storage.mover.dir.npmCache'), path: path.join(localAppData, 'npm-cache'), category: t('hostPlugin.storage.mover.cat.devCache') },
         { name: t('hostPlugin.storage.mover.dir.pnpmStore'), path: path.join(localAppData, 'pnpm', 'store'), category: t('hostPlugin.storage.mover.cat.devCache') },
         { name: t('hostPlugin.storage.mover.dir.yarnCache'), path: path.join(localAppData, 'Yarn', 'Cache'), category: t('hostPlugin.storage.mover.cat.devCache') },
         { name: t('hostPlugin.storage.mover.dir.pipCache'), path: path.join(localAppData, 'pip', 'Cache'), category: t('hostPlugin.storage.mover.cat.devCache') },
+        { name: 'NuGet', path: path.join(home, '.nuget', 'packages'), category: t('hostPlugin.storage.mover.cat.devCache') },
         { name: t('hostPlugin.storage.mover.dir.cargoCache'), path: path.join(home, '.cargo', 'registry'), category: t('hostPlugin.storage.mover.cat.devCache') },
         { name: t('hostPlugin.storage.mover.dir.gradleCache'), path: path.join(home, '.gradle', 'caches'), category: t('hostPlugin.storage.mover.cat.devCache') },
         { name: t('hostPlugin.storage.mover.dir.dockerWsl'), path: path.join(localAppData, 'Docker', 'wsl'), category: t('hostPlugin.storage.mover.cat.containerVm') },
         { name: t('hostPlugin.storage.mover.dir.wechatFiles'), path: path.join(home, 'Documents', 'WeChat Files'), category: t('hostPlugin.storage.mover.cat.social') },
+        { name: 'xwechat_files', path: path.join(home, 'Documents', 'xwechat_files'), category: t('hostPlugin.storage.mover.cat.social') },
         { name: t('hostPlugin.storage.mover.dir.qqFiles'), path: path.join(home, 'Documents', 'Tencent Files'), category: t('hostPlugin.storage.mover.cat.social') },
+        { name: 'Downloads', path: path.join(home, 'Downloads'), category: t('hostPlugin.storage.mover.cat.appConfig') },
+        { name: 'Documents', path: path.join(home, 'Documents'), category: t('hostPlugin.storage.mover.cat.appConfig') },
+        { name: 'Videos', path: path.join(home, 'Videos'), category: t('hostPlugin.storage.mover.cat.appConfig') },
         { name: t('hostPlugin.storage.mover.dir.vscodeExt'), path: path.join(home, '.vscode', 'extensions'), category: t('hostPlugin.storage.mover.cat.ide') },
         { name: t('hostPlugin.storage.mover.dir.cursorExt'), path: path.join(home, '.cursor', 'extensions'), category: t('hostPlugin.storage.mover.cat.ide') },
         { name: t('hostPlugin.storage.mover.dir.jetbrainsCache'), path: path.join(localAppData, 'JetBrains'), category: t('hostPlugin.storage.mover.cat.ide') },
@@ -94,10 +100,18 @@ export class StorageHostPluginHandler {
         { name: t('hostPlugin.storage.mover.dir.roamConfig'), path: roamingAppData, category: t('hostPlugin.storage.mover.cat.appConfig') }
       ]
 
+      const seenCandKeys = new Set<string>(
+        candidateDirs.map((c) => (process.platform === 'win32' ? path.resolve(c.path).toLowerCase() : path.resolve(c.path)))
+      )
       const customDirs = Array.isArray(params.customPaths) ? params.customPaths.map(String) : []
       for (const cp of customDirs) {
+        const key = process.platform === 'win32' ? path.resolve(cp).toLowerCase() : path.resolve(cp)
+        if (seenCandKeys.has(key)) continue
         try {
           const authPath = await this.#ctx.authorizeExistingPath(cp, caller, 'read')
+          const authKey = process.platform === 'win32' ? path.resolve(authPath).toLowerCase() : path.resolve(authPath)
+          if (seenCandKeys.has(authKey)) continue
+          seenCandKeys.add(authKey)
           candidateDirs.push({ name: path.basename(authPath), path: authPath, category: t('hostPlugin.storage.mover.cat.custom') })
         } catch {
           // skip unauthorized path
@@ -111,7 +125,7 @@ export class StorageHostPluginHandler {
           const lstat = await fs.lstat(cand.path)
           const isJunction = lstat.isSymbolicLink()
           const realTarget = isJunction ? await fs.readlink(cand.path).catch(() => '') : ''
-          const { totalBytes, fileCount } = await calculateDirectorySize(cand.path, 2)
+          const { totalBytes, fileCount } = skipSize ? { totalBytes: 0, fileCount: 0 } : await calculateDirectorySize(cand.path, 2)
           items.push({
             id: crypto.createHash('md5').update(cand.path).digest('hex').slice(0, 10),
             name: cand.name,

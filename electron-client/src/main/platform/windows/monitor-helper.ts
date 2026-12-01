@@ -1,9 +1,10 @@
 import path from 'node:path'
+import { isWinHelperExecutable, resolveExistingWinHelperPath } from './win-helper-path.js'
 
 /**
  * Windows 显示器控制组件：与 macOS 原生组件 ZToolsMacDisplay 使用同一 JSON 协议（list / set / sleep）。
- * 由系统自带的 Windows PowerShell 5.1 运行，C# 源码随请求经标准输入传入，命令行只带一个很短的引导脚本，
- * 不受命令行长度限制，也不在磁盘上落地临时脚本。
+ * 优先走编译好的原生助手 ztools-win-helper.exe ddc（C++20 COM/WMI + dxva2.dll，无 PowerShell 启动开销）；
+ * 当原生助手尚未构建时无缝回退至系统自带 Windows PowerShell 5.1（C# 源码经标准输入传入，不落地临时脚本）。
  *
  * 规则与 macOS 一致：
  * - 逐台枚举显示器，标识取显示器设备接口路径的 SHA-256，不用序号拼假标识；
@@ -13,6 +14,15 @@ import path from 'node:path'
  */
 export function windowsPowerShellPath(env: NodeJS.ProcessEnv = process.env) {
   return path.win32.join(env.SystemRoot || env.windir || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+}
+
+/** Windows 显示器控制可执行文件：优先使用原生 ztools-win-helper.exe，缺失时自动回退至 Windows PowerShell */
+export function windowsMonitorHelperPath(
+  isPackaged = false,
+  resourcesPath = process.resourcesPath ?? '',
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  return resolveExistingWinHelperPath(isPackaged, resourcesPath) ?? windowsPowerShellPath(env)
 }
 
 const BOOTSTRAP = String.raw`
@@ -361,7 +371,18 @@ namespace ZToolsWinDisplay {
 }
 `
 
-export function windowsMonitorInvocation(request: Record<string, unknown>) {
+/** 构造原生 ztools-win-helper.exe ddc 调用参数 */
+export function windowsNativeMonitorInvocation(request: Record<string, unknown>) {
+  return {
+    args: ['ddc'],
+    input: JSON.stringify(request)
+  }
+}
+
+export function windowsMonitorInvocation(request: Record<string, unknown>, executable?: string) {
+  if (isWinHelperExecutable(executable)) {
+    return windowsNativeMonitorInvocation(request)
+  }
   return {
     args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(BOOTSTRAP, 'utf16le').toString('base64')],
     input: JSON.stringify({ request, source: SOURCE })

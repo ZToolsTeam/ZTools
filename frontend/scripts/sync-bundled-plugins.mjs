@@ -407,6 +407,66 @@ export function buildGeneratedModuleText({ ids, index, groups, storePlugins }) {
 }
 
 /**
+ * 按需增量编译内置插件（及计算器引擎）的 dist 产物：
+ * 仅在 plugins 源仓库中存在 scripts/build-declarative.mjs 且目标插件具备 src/ 与 tsconfig.json 时触发，
+ * 避免干净克隆仓库缺少 dist/ 时同步或 --check 失败；单元测试临时目录未提供源码与构建脚本时自动跳过。
+ */
+async function ensureBundledPluginsBuilt({
+  pluginsRoot,
+  frontendRoot,
+  ids,
+  syncCalculatorEngine,
+  log,
+  errorLog
+}) {
+  const buildScript = path.join(pluginsRoot, 'scripts', 'build-declarative.mjs')
+  if (!fs.existsSync(buildScript)) {
+    return { ok: true, skipped: true }
+  }
+  const candidateIds = syncCalculatorEngine && !ids.includes('calculator')
+    ? [...ids, 'calculator']
+    : [...ids]
+  const buildableIds = candidateIds.filter((id) => {
+    const dir = path.join(pluginsRoot, id)
+    return (
+      fs.existsSync(path.join(dir, 'plugin.json')) &&
+      fs.existsSync(path.join(dir, 'tsconfig.json')) &&
+      fs.existsSync(path.join(dir, 'src'))
+    )
+  })
+  if (buildableIds.length === 0) {
+    return { ok: true, skipped: true }
+  }
+  // 确保 @ztools/declarative-ui SDK 类型声明就绪，避免单独运行本脚本时插件 tsc 找不到类型定义
+  const sdkEnsureScript = path.resolve(frontendRoot, '../packages/declarative-ui/scripts/ensure-dist.mjs')
+  if (fs.existsSync(sdkEnsureScript)) {
+    const { ensureDist } = await import(pathToFileURL(sdkEnsureScript).href)
+    ensureDist({
+      root: path.resolve(frontendRoot, '../packages/declarative-ui'),
+      repo: path.resolve(frontendRoot, '..'),
+      log
+    })
+  }
+  const { buildDeclarativePlugins } = await import(pathToFileURL(buildScript).href)
+  const summary = await buildDeclarativePlugins({
+    ids: buildableIds,
+    pluginsRoot,
+    ensure: true,
+    quiet: true,
+    log,
+    errorLog
+  })
+  if (!summary.ok) {
+    errorLog(`内置插件自动编译失败（${summary.failed.join(', ')}）`)
+    return { ok: false, failed: summary.failed }
+  }
+  if (summary.built.length > 0) {
+    log(`已按需编译 ${summary.built.length} 个内置插件：${summary.built.join(', ')}`)
+  }
+  return { ok: true, built: summary.built, skipped: false }
+}
+
+/**
  * 执行内置插件同步 / 校验主流程（支持注入目录以便单元测试完全隔离运行）
  */
 export async function syncBundledPlugins({
@@ -417,6 +477,7 @@ export async function syncBundledPlugins({
   generatedPath = path.join(frontendRoot, 'src/config/bundledPlugins.generated.js'),
   indexOutPath = path.join(outRoot, 'index.json'),
   syncCalculatorEngine = true,
+  ensureBuilt = true,
   checkOnly = false,
   ensureMode = false,
   log = console.log,
@@ -471,6 +532,20 @@ export async function syncBundledPlugins({
     writeTextIfChanged(generatedPath, generatedText)
     log('未找到 ../plugins，已从本地 public/bundled-plugins 生成索引配置')
     return { ok: true, exitCode: 0, index }
+  }
+
+  if (ensureBuilt) {
+    const buildRes = await ensureBundledPluginsBuilt({
+      pluginsRoot,
+      frontendRoot,
+      ids,
+      syncCalculatorEngine,
+      log,
+      errorLog
+    })
+    if (!buildRes.ok) {
+      return { ok: false, exitCode: 1 }
+    }
   }
 
   const screenshotRules = await loadScreenshotRules(pluginsRoot, ids, frontendRoot)

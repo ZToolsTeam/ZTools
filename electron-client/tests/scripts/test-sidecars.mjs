@@ -5,12 +5,62 @@ import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import assert from 'node:assert/strict'
 import readline from 'node:readline'
-import { buildAllSidecars } from '../../scripts/build-sidecars.mjs'
+import { buildAllSidecars, findCmake } from '../../scripts/build-sidecars.mjs'
 import { assertPeMachine, PE_MACHINE_X64 } from '../../scripts/windows-pe-architecture.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDir = path.resolve(__dirname, '../..')
 const outBinDir = path.join(rootDir, 'out', 'native', 'win32-x64', 'bin')
+const mockOutBinDir = path.join(rootDir, 'out', 'native', 'win32-x64', 'bin-mock')
+const mockOutBuildDir = path.join(rootDir, 'out', 'native', 'win32-x64', 'build-sidecars-mock')
+
+// 独立构建开启 ZTOOLS_ENABLE_SIDECAR_MOCK=ON 的测试专用侧车二进制，绝不污染正式产物目录 out/native/win32-x64/bin
+function buildMockTestSidecars() {
+  const cmake = findCmake()
+  const nativeDir = path.join(rootDir, 'native')
+  fs.mkdirSync(mockOutBinDir, { recursive: true })
+  const targets = [
+    { name: 'ztools-uiaccess-standard', sourceDir: path.join(nativeDir, 'ztools-uiaccess') },
+    { name: 'ztools-indexer', sourceDir: path.join(nativeDir, 'ztools-indexer') },
+    { name: 'ztools-win-helper', sourceDir: path.join(nativeDir, 'ztools-win-helper') },
+    { name: 'ztools-input-lock', sourceDir: path.join(nativeDir, 'ztools-input-lock') }
+  ]
+  const built = {}
+  for (const target of targets) {
+    const buildDir = path.join(mockOutBuildDir, target.name)
+    fs.mkdirSync(buildDir, { recursive: true })
+    const cfg = spawnSync(cmake, [
+      '-S', target.sourceDir,
+      '-B', buildDir,
+      '-G', 'Visual Studio 17 2022',
+      '-A', 'x64',
+      '-DZTOOLS_ENABLE_SIDECAR_MOCK=ON',
+      `-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=${mockOutBinDir}`,
+      `-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=${mockOutBinDir}`
+    ], { encoding: 'utf8', windowsHide: true, shell: false, env: process.env })
+    if (cfg.status !== 0) {
+      throw new Error(`Mock sidecar configure failed (${target.name}): ${cfg.stderr || cfg.stdout}`)
+    }
+    const bld = spawnSync(cmake, [
+      '--build', buildDir,
+      '--config', 'Release',
+      '--target', target.name
+    ], { encoding: 'utf8', windowsHide: true, shell: false, env: process.env })
+    if (bld.status !== 0) {
+      throw new Error(`Mock sidecar build failed (${target.name}): ${bld.stderr || bld.stdout}`)
+    }
+    const exePath = path.join(mockOutBinDir, `${target.name}.exe`)
+    assert.ok(fs.existsSync(exePath), `Mock test binary missing: ${exePath}`)
+    assertPeMachine(exePath, PE_MACHINE_X64)
+    built[target.name] = exePath
+  }
+  return {
+    uiaccessStandard: built['ztools-uiaccess-standard'],
+    indexer: built['ztools-indexer'],
+    winHelper: built['ztools-win-helper'],
+    inputLock: built['ztools-input-lock']
+  }
+}
 
 // Minimal JSON-RPC helper for direct process testing
 function createRpcClient(exePath, args = [], defaultTimeoutMs = 30000) {
@@ -212,20 +262,60 @@ async function runTests() {
     assert.ok(fs.existsSync(buildRes.uiaccess.exePath), 'ztools-uiaccess.exe must exist')
     assert.ok(fs.existsSync(buildRes.uiaccessStandard.exePath), 'ztools-uiaccess-standard.exe must exist')
     assert.ok(fs.existsSync(buildRes.indexer.exePath), 'ztools-indexer.exe must exist')
+    assert.ok(fs.existsSync(buildRes.winHelper.exePath), 'ztools-win-helper.exe must exist')
+    assert.ok(fs.existsSync(buildRes.inputLock.exePath), 'ztools-input-lock.exe must exist')
 
     assertPeMachine(buildRes.uiaccess.exePath, PE_MACHINE_X64)
     assertPeMachine(buildRes.uiaccessStandard.exePath, PE_MACHINE_X64)
     assertPeMachine(buildRes.indexer.exePath, PE_MACHINE_X64)
+    assertPeMachine(buildRes.winHelper.exePath, PE_MACHINE_X64)
+    assertPeMachine(buildRes.inputLock.exePath, PE_MACHINE_X64)
 
     report.artifacts = {
       uiaccess: buildRes.uiaccess,
       uiaccessStandard: buildRes.uiaccessStandard,
-      indexer: buildRes.indexer
+      indexer: buildRes.indexer,
+      winHelper: buildRes.winHelper,
+      inputLock: buildRes.inputLock
     }
   })()
 
-  // 2. Test JSON-RPC Protocol Roundtrip on ztools-uiaccess-standard
-  const uiaccessExe = path.join(outBinDir, 'ztools-uiaccess-standard.exe')
+  // 1.1 Verify release binaries strictly disable mock flags & mock RPCs
+  await recordTest('Release Sidecars: Reject Mock CLI Flags & Mock RPCs', async () => {
+    const releaseUiaccess = path.join(outBinDir, 'ztools-uiaccess-standard.exe')
+    const releaseIndexer = path.join(outBinDir, 'ztools-indexer.exe')
+
+    const uiMockCli = spawnSync(releaseUiaccess, ['--mock'], { encoding: 'utf8', windowsHide: true, timeout: 5000 })
+    assert.equal(uiMockCli.status, 2, 'Release ztools-uiaccess-standard must fail-closed on --mock')
+    const idxMockCli = spawnSync(releaseIndexer, ['--mock-count=10'], { encoding: 'utf8', windowsHide: true, timeout: 5000 })
+    assert.equal(idxMockCli.status, 2, 'Release ztools-indexer must fail-closed on --mock-count')
+
+    const uiClient = createRpcClient(releaseUiaccess, [], 5000)
+    try {
+      assert.equal(await uiClient.call('ping'), 'pong')
+      await assert.rejects(() => uiClient.call('set_mock_state', {}), /disabled in release builds/i)
+      await assert.rejects(() => uiClient.call('clear_mock_state', {}), /disabled in release builds/i)
+    } finally {
+      await uiClient.close()
+    }
+
+    const idxClient = createRpcClient(releaseIndexer, [], 5000)
+    try {
+      assert.equal(await idxClient.call('ping'), 'pong')
+      await assert.rejects(() => idxClient.call('generate_mock_dataset', { count: 10 }), /disabled in release builds/i)
+    } finally {
+      await idxClient.close()
+    }
+  })()
+
+  // 1.2 Build isolated mock-enabled test binaries (never touching release bin/)
+  let mockSidecars
+  await recordTest('Build Isolated Mock-Enabled Test Sidecars', async () => {
+    mockSidecars = buildMockTestSidecars()
+  })()
+
+  // 2. Test JSON-RPC Protocol Roundtrip on mock-enabled ztools-uiaccess-standard
+  const uiaccessExe = mockSidecars.uiaccessStandard
   await recordTest('JSON-RPC Round-trip & Ping on UIAccess Worker', async () => {
     const client = createRpcClient(uiaccessExe, ['--mock'])
     try {
@@ -291,7 +381,7 @@ async function runTests() {
         mock_window: { x: 100, y: 100, width: 800, height: 600 }
       })
 
-      // 1. Left Half
+      // 1. Left Half (verify rect & previousRect)
       const leftRes = await client.call('manage_window', { action: 'left-half' })
       assert.equal(leftRes.success, true)
       assert.equal(leftRes.action, 'left-half')
@@ -299,6 +389,19 @@ async function runTests() {
       assert.equal(leftRes.rect.y, 0)
       assert.equal(leftRes.rect.width, 960)
       assert.equal(leftRes.rect.height, 1040)
+      assert.deepEqual(leftRes.previousRect, { x: 100, y: 100, width: 800, height: 600 })
+
+      // 1.1 Restore with explicit bounds & fault injection without bounds
+      const restoreRes = await client.call('manage_window', {
+        action: 'restore',
+        bounds: { x: 120, y: 80, width: 900, height: 640 }
+      })
+      assert.equal(restoreRes.success, true)
+      assert.equal(restoreRes.action, 'restore')
+      assert.deepEqual(restoreRes.rect, { x: 120, y: 80, width: 900, height: 640 })
+      const missingBoundsRes = await client.call('manage_window', { action: 'restore' })
+      assert.equal(missingBoundsRes.success, false)
+      assert.match(missingBoundsRes.error || '', /Missing restore bounds/)
 
       // 2. Right Half
       const rightRes = await client.call('manage_window', { action: 'right-half' })
@@ -464,14 +567,19 @@ async function runTests() {
       assert.ok(searchRes.count > 0, 'Should find main files')
       assert.ok(searchRes.files.some(f => f.name.includes('main')), 'Result should contain main.cpp')
 
-      // Verify concurrent ping & search_files do not block while heavy indexing runs
-      const heavyIndexPromise = client.call('generate_mock_dataset', { count: 300000 })
-      const pingStart = performance.now()
-      const concurrentPong = await client.call('ping')
-      const pingElapsed = performance.now() - pingStart
-      assert.equal(concurrentPong, 'pong', 'Concurrent ping during indexing must return pong')
-      assert.ok(pingElapsed < 500, `Concurrent ping should not be blocked by indexing (took ${pingElapsed.toFixed(2)}ms)`)
-      await heavyIndexPromise
+      // Verify concurrent ping & search_files do not block while heavy indexing runs (isolated mock build)
+      const mockConcurrentClient = createRpcClient(mockSidecars.indexer)
+      try {
+        const heavyIndexPromise = mockConcurrentClient.call('generate_mock_dataset', { count: 300000 })
+        const pingStart = performance.now()
+        const concurrentPong = await mockConcurrentClient.call('ping')
+        const pingElapsed = performance.now() - pingStart
+        assert.equal(concurrentPong, 'pong', 'Concurrent ping during indexing must return pong')
+        assert.ok(pingElapsed < 500, `Concurrent ping should not be blocked by indexing (took ${pingElapsed.toFixed(2)}ms)`)
+        await heavyIndexPromise
+      } finally {
+        await mockConcurrentClient.close()
+      }
 
       // 4.1 中文目录名、超 4 层目录 Stage 1+2 边界接续零重复/零遗漏校验
       const tempBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-indexer-test-'))
@@ -700,7 +808,7 @@ async function runTests() {
 
   // 5. Million-File (1,000,000 files) Stress Benchmark & Latency Verification (< 10ms)
   await recordTest('File Indexer: 1,000,000 Files Stress Benchmark (< 10ms guarantee)', async () => {
-    const client = createRpcClient(indexerExe)
+    const client = createRpcClient(mockSidecars.indexer)
     try {
       console.log('    Generating 1,000,000 file records in memory...')
       const genRes = await client.call('generate_mock_dataset', { count: 1000000 })
@@ -812,12 +920,12 @@ async function runTests() {
         fs.rmSync(recoveryFixture, { recursive: true, force: true })
       }
 
-      // Test mock dataset search via SidecarManager
-      const mockRes = await manager.generateMockDataset(10000)
-      assert.equal(mockRes.total_indexed, 10000)
-      const searchRes = await manager.searchFiles('wx', 10)
-      assert.ok(searchRes.count > 0)
-      console.log(`    Manager searchFiles('wx'): ${searchRes.count} results in ${searchRes.elapsed_ms}ms`)
+      // Release indexer loaded by SidecarManager must reject mock dataset generation
+      await assert.rejects(
+        () => manager.generateMockDataset(10),
+        /disabled in release builds/i,
+        'Release indexer managed by SidecarManager must disable generate_mock_dataset'
+      )
 
       // Test active window query (falls back gracefully if unsigned/background)
       const win = await manager.getActiveWindow()

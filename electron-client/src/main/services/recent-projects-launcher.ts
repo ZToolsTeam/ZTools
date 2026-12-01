@@ -4,6 +4,7 @@ import os from 'node:os'
 import { spawn } from 'node:child_process'
 import { createMacApplicationInspector } from '../platform/macos/local-application.js'
 import { runProjectCommand } from './recent-projects-command.js'
+import { compareJetBrainsDirNames } from './recent-projects-parser.js'
 import type { ProjectEditor, RecentProject } from '../../contracts/recent-projects.js'
 const apps: Record<ProjectEditor, { names: string[]; ids: string[]; cli?: string }> = {
   vscode: { names: ['Visual Studio Code'], ids: ['com.microsoft.VSCode'], cli: 'code' },
@@ -83,7 +84,7 @@ export async function findWindowsEditor(editor: ProjectEditor, deps: WindowsLaun
     for (const root of [...programRoots.map(r => win.join(r, 'JetBrains')), win.join(local, 'Programs')]) {
       let entries: string[] = []
       try { entries = await deps.readdir(root) } catch { continue }
-      for (const entry of entries.sort().reverse()) if (app.dirs.some(dir => entry.startsWith(dir))) candidates.push(win.join(root, entry, app.exe))
+      for (const entry of [...entries].sort(compareJetBrainsDirNames)) if (app.dirs.some(dir => entry.startsWith(dir))) candidates.push(win.join(root, entry, app.exe))
     }
   }
   for (const file of candidates) {

@@ -3,35 +3,172 @@ import fs from 'node:fs/promises'
 import { constants } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { dockerRecord } from '../../contracts/docker-manager.js'
+import { dockerErrorCodes, dockerRecord, type DockerHostErrorCode } from '../../contracts/docker-manager.js'
+import { errorCodes, ZToolsError, type ZToolsErrorCode } from '../../contracts/errors.js'
 export interface DockerOutput { stdout: string; stderr: string }
 export type DockerCommand = (file: string, args: readonly string[], signal: AbortSignal, env: NodeJS.ProcessEnv, timeoutMs?: number) => Promise<DockerOutput>
+
+const DAEMON_PERMISSION_DENIED_PATTERN =
+  /(?:got\s+)?permission denied while trying to connect|access is denied.*(?:pipe|docker)|permission denied.*(?:docker\.sock|docker_engine|dockerDesktopLinuxEngine)/i
+
+const DAEMON_OFFLINE_PATTERN =
+  /cannot connect to the docker daemon|failed to connect to the docker API|is the docker daemon running\??|open \/\/\.\/pipe\/(?:docker_engine|dockerDesktopLinuxEngine)|dial unix .*docker\.sock.*(?:no such file or directory|connection refused)|error during connect[\s\S]*(?:cannot find the file specified|no such file or directory|connection refused|pipe\/docker|docker\.sock|dockerDesktopLinuxEngine|docker_engine)/i
+
+function cliNotFoundI18nKey(platform: string): string {
+  if (platform === 'win32') return 'dockerManager.error.cliNotFoundWin'
+  if (platform === 'darwin') return 'dockerManager.error.cliNotFoundMac'
+  return 'dockerManager.error.cliNotFound'
+}
+
+function daemonOfflineI18nKey(platform: string): string {
+  if (platform === 'win32') return 'dockerManager.error.daemonOfflineWin'
+  if (platform === 'darwin') return 'dockerManager.error.daemonOfflineMac'
+  return 'dockerManager.error.daemonOffline'
+}
+
+function permissionDeniedI18nKey(platform: string): string {
+  return platform === 'win32'
+    ? 'dockerManager.error.permissionDeniedWin'
+    : 'dockerManager.error.permissionDenied'
+}
+
+export function createDockerError(
+  code: ZToolsErrorCode,
+  hostCode: DockerHostErrorCode,
+  fallbackMessage: string,
+  i18nKey: string,
+  i18nParams?: Readonly<Record<string, string | number>>,
+  publicExtra?: Readonly<Record<string, string | number | boolean>>
+): ZToolsError {
+  return new ZToolsError(code, fallbackMessage, {
+    hostCode,
+    i18nKey,
+    ...(i18nParams ? { i18nParams } : {}),
+    public: {
+      hostCode,
+      ...(publicExtra ?? {})
+    }
+  })
+}
+
 export const runDockerCommand: DockerCommand = (file, args, signal, env, timeoutMs = 15000) => new Promise((resolve, reject) => {
-  signal.throwIfAborted()
+  if (signal.aborted) {
+    reject(createDockerError(
+      errorCodes.cancelled,
+      dockerErrorCodes.cancelled,
+      'Docker request was cancelled; please refresh to verify the operation result',
+      'dockerManager.error.cancelled'
+    ))
+    return
+  }
   const child = spawn(file, [...args], { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env })
   const stdout: Buffer[] = [], stderr: Buffer[] = []
   let size = 0, failure: Error | undefined
-  const abort = () => { failure ??= new Error('Docker request was cancelled; please refresh to verify the operation result'); child.kill('SIGKILL') }
-  const timer = setTimeout(() => { failure ??= new Error('Docker request timed out; please refresh to verify the operation result'); child.kill('SIGKILL') }, timeoutMs)
+  let settled = false
+  const cleanup = () => {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', abort)
+  }
+  const fail = (err: Error) => {
+    if (settled) return
+    settled = true
+    cleanup()
+    reject(err)
+  }
+  const succeed = (result: DockerOutput) => {
+    if (settled) return
+    settled = true
+    cleanup()
+    resolve(result)
+  }
+  const abort = () => {
+    failure ??= createDockerError(
+      errorCodes.cancelled,
+      dockerErrorCodes.cancelled,
+      'Docker request was cancelled; please refresh to verify the operation result',
+      'dockerManager.error.cancelled'
+    )
+    child.kill('SIGKILL')
+  }
+  const timer = setTimeout(() => {
+    failure ??= createDockerError(
+      errorCodes.requestTimeout,
+      dockerErrorCodes.timeout,
+      'Docker request timed out; please refresh to verify the operation result',
+      'dockerManager.error.timeout'
+    )
+    child.kill('SIGKILL')
+  }, timeoutMs)
   signal.addEventListener('abort', abort, { once: true })
   if (signal.aborted) abort()
   const receive = (chunks: Buffer[], chunk: Buffer) => {
     size += chunk.length
-    if (size > 4 * 1024 * 1024) { failure ??= new Error('Docker output exceeded 4 MiB; please narrow the operation scope'); child.kill('SIGKILL'); return }
+    if (size > 4 * 1024 * 1024) {
+      failure ??= createDockerError(
+        errorCodes.responseTooLarge,
+        dockerErrorCodes.outputTooLarge,
+        'Docker output exceeded 4 MiB; please narrow the operation scope',
+        'dockerManager.error.outputTooLarge'
+      )
+      child.kill('SIGKILL')
+      return
+    }
     chunks.push(chunk)
   }
   child.stdout.on('data', chunk => receive(stdout, chunk)); child.stderr.on('data', chunk => receive(stderr, chunk))
-  child.on('error', error => { failure ??= error })
+  child.once('error', error => {
+    // CLI 启动失败（如 ENOENT）可能不触发 close，必须立即清理定时器并 reject
+    const errno = (error as NodeJS.ErrnoException).code
+    if (errno === 'ENOENT') {
+      failure ??= createDockerError(
+        errorCodes.nativeHostUnavailable,
+        dockerErrorCodes.cliNotFound,
+        'Docker CLI not found. Please install and start Docker Desktop and retry',
+        cliNotFoundI18nKey(process.platform)
+      )
+    } else if (errno === 'EACCES' || errno === 'EPERM') {
+      failure ??= createDockerError(
+        errorCodes.permissionDenied,
+        dockerErrorCodes.permissionDenied,
+        'Permission denied when executing Docker CLI. Please check your permissions and retry',
+        permissionDeniedI18nKey(process.platform)
+      )
+    } else {
+      failure ??= error
+    }
+    fail(failure)
+  })
   child.once('close', (code, exitSignal) => {
-    clearTimeout(timer); signal.removeEventListener('abort', abort)
     const result = { stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') }
-    if (failure) reject(failure)
+    if (failure) fail(failure)
     else if (code !== 0 || exitSignal) {
       const reason = result.stderr.trim()
-      reject(new Error(/cannot connect to the docker daemon|failed to connect to the docker API/i.test(reason) ?
-        'Unable to connect to local Docker daemon. Please start Docker Desktop, Colima, or OrbStack and click Refresh' : `Docker command failed: ${reason.slice(0, 1500) || exitSignal || code}`))
+      if (DAEMON_PERMISSION_DENIED_PATTERN.test(reason)) {
+        fail(createDockerError(
+          errorCodes.permissionDenied,
+          dockerErrorCodes.permissionDenied,
+          'Permission denied while connecting to local Docker daemon. Please check your Docker group or access permissions and click Refresh',
+          permissionDeniedI18nKey(process.platform)
+        ))
+      } else if (DAEMON_OFFLINE_PATTERN.test(reason)) {
+        fail(createDockerError(
+          errorCodes.nativeHostError,
+          dockerErrorCodes.daemonOffline,
+          'Unable to connect to local Docker daemon. Please start your local Docker engine and click Refresh',
+          daemonOfflineI18nKey(process.platform)
+        ))
+      } else {
+        const detail = reason.slice(0, 1500) || String(exitSignal || code)
+        fail(createDockerError(
+          errorCodes.nativeHostError,
+          dockerErrorCodes.commandFailed,
+          `Docker command failed: ${detail}`,
+          'dockerManager.error.commandFailed',
+          { detail }
+        ))
+      }
     }
-    else resolve(result)
+    else succeed(result)
   })
 })
 export async function findDockerExecutable(env = process.env, platform = process.platform, home = os.homedir()): Promise<string> {
@@ -46,7 +183,12 @@ export async function findDockerExecutable(env = process.env, platform = process
     try { await fs.access(file, constants.X_OK); if ((await fs.stat(file)).isFile()) return file }
     catch (error) { if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(String((error as NodeJS.ErrnoException).code))) throw error }
   }
-  throw new Error('Docker CLI not found. Please install and start Docker Desktop, or configure an existing Colima / OrbStack Docker environment and retry')
+  throw createDockerError(
+    errorCodes.nativeHostUnavailable,
+    dockerErrorCodes.cliNotFound,
+    'Docker CLI not found. Please install and start Docker Desktop and retry',
+    cliNotFoundI18nKey(platform)
+  )
 }
 export interface DockerConnection { executable: string; endpoint: string; context: string }
 export class DockerCli {
@@ -61,14 +203,37 @@ export class DockerCli {
     let endpoint = env.DOCKER_HOST, context = 'DOCKER_HOST'
     if (!endpoint || env.DOCKER_CONTEXT) {
       context = (await this.command(executable, ['context', 'show'], signal, env)).stdout.trim()
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}$/.test(context)) throw new Error('Current Docker context is invalid')
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,199}$/.test(context)) {
+        throw createDockerError(
+          errorCodes.nativeHostError,
+          dockerErrorCodes.invalidContext,
+          'Current Docker context is invalid',
+          'dockerManager.error.invalidContext'
+        )
+      }
       const raw: unknown = JSON.parse((await this.command(executable, ['context', 'inspect', context], signal, env)).stdout)
-      if (!Array.isArray(raw) || raw.length !== 1 || !dockerRecord(raw[0]) || !dockerRecord(raw[0].Endpoints) || !dockerRecord(raw[0].Endpoints.docker) || typeof raw[0].Endpoints.docker.Host !== 'string') throw new Error('Unable to read Docker context endpoint')
+      if (!Array.isArray(raw) || raw.length !== 1 || !dockerRecord(raw[0]) || !dockerRecord(raw[0].Endpoints) || !dockerRecord(raw[0].Endpoints.docker) || typeof raw[0].Endpoints.docker.Host !== 'string') {
+        throw createDockerError(
+          errorCodes.nativeHostError,
+          dockerErrorCodes.contextEndpointUnavailable,
+          'Unable to read Docker context endpoint',
+          'dockerManager.error.contextEndpointUnavailable'
+        )
+      }
       endpoint = raw[0].Endpoints.docker.Host
     }
     const localUnix = endpoint.startsWith('unix:///') && !/[\r\n\0]/.test(endpoint) && path.posix.isAbsolute(endpoint.slice(7))
     const localPipe = this.platform === 'win32' && /^npipe:\/\/\/\/\.\/pipe\/[a-zA-Z0-9_.-]+$/.test(endpoint)
-    if (!localUnix && !localPipe) throw new Error(`Current Docker context ${context} is not a local connection; please switch to a local context in Docker and refresh`)
+    if (!localUnix && !localPipe) {
+      throw createDockerError(
+        errorCodes.notSupported,
+        dockerErrorCodes.remoteContext,
+        `Current Docker context ${context} is not a local connection; please switch to a local context in Docker and refresh`,
+        'dockerManager.error.remoteContext',
+        { context },
+        { context }
+      )
+    }
     return { executable, endpoint, context }
   }
   run(connection: DockerConnection, args: readonly string[], signal: AbortSignal, timeoutMs?: number) {

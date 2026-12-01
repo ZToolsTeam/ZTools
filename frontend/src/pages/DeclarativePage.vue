@@ -142,7 +142,7 @@ import { getActivePinia } from 'pinia'
 import { useNavStore } from '@/stores/nav'
 import { useUIStore } from '@/stores/ui'
 import { getOfficialPlugin } from '@/utils/officialPlugins'
-import { isPluginVisible } from '@/utils/pluginVisibility'
+import { isPluginVisible, resolveTargetFeatureCode, resolveTargetPluginId } from '@/utils/pluginVisibility'
 import { isPluginSupportedOnCurrentPlatform, isMacOS, isWindows, shortcutLabel } from '@/utils/platform'
 import { useKeymap, KEYMAP_SCOPES, isModalOpen } from '@/utils/keymap'
 import { SHELL_SHORTCUTS, matchesShellShortcut } from '@/utils/shellShortcuts'
@@ -153,7 +153,7 @@ import { RcSquircle } from '@/components/base'
 import { resolveKeywordGlyph, resolvePluginGlyph } from '@/utils/brandIcons'
 import { ROUTES, routeUtils } from '@/router/routes'
 import { useHostWindowApi } from '@/composables/useHostWindowApi'
-import { getBundledPluginEntry, resolveBundledReplacement, resolveBundledReplacementFeature } from '@/utils/bundledPlugins'
+import { getBundledPluginEntry } from '@/utils/bundledPlugins'
 import { useDeclarativePluginSession } from '@/declarative/composables/useDeclarativePluginSession'
 import { isHandoffId, requestPopoutWindow, takePopoutHandoff } from '@/declarative/popoutHandoff'
 import { track } from '@edition'
@@ -267,17 +267,18 @@ const rawRequestedPluginId = computed(() => {
 })
 
 const targetPluginId = computed(() => {
-  // 已合并进内置插件的旧插件（如 notes → memo）直接显示保留的那个
-  return resolveBundledReplacement(rawRequestedPluginId.value)
+  // 已合并进内置插件的旧插件（如 notes → memo）直接显示保留的那个；测试模式本地已部署原下架插件时直开原插件
+  return resolveTargetPluginId(rawRequestedPluginId.value)
 })
 
 const targetFeatureCode = computed(() => {
   const explicit = typeof route?.query?.feature === 'string' ? route.query.feature.trim() : ''
-  return resolveBundledReplacementFeature(rawRequestedPluginId.value, explicit)
+  return resolveTargetFeatureCode(rawRequestedPluginId.value, explicit)
 })
 
 // 直接打开路由（旧快捷方式、历史记录）也要拦住当前系统上不能工作的插件
 const unsupportedOfficial = computed(() => {
+  if (loadErrorState.value?.type === 'unsupported') return true
   const official = getOfficialPlugin(targetPluginId.value) || getBundledPluginEntry(targetPluginId.value)
   return Boolean(official && !isPluginSupportedOnCurrentPlatform(official))
 })
@@ -453,6 +454,12 @@ watch(
 
     const cached = getCachedDeclarativePlugin(id, { featureCode })
     if (cached) {
+      if (!isPluginSupportedOnCurrentPlatform(cached.manifest || cached)) {
+        dynamicPlugin.value = null
+        loadingDynamic.value = false
+        loadErrorState.value = { type: 'unsupported', id }
+        return
+      }
       dynamicPlugin.value = cached
       loadingDynamic.value = false
       return
@@ -463,7 +470,12 @@ watch(
     try {
       const loaded = await loadInstalledDeclarativePlugin(id, { featureCode })
       if (token === currentLoadToken) {
-        dynamicPlugin.value = loaded
+        if (!isPluginSupportedOnCurrentPlatform(loaded.manifest || loaded)) {
+          dynamicPlugin.value = null
+          loadErrorState.value = { type: 'unsupported', id }
+        } else {
+          dynamicPlugin.value = loaded
+        }
       }
     } catch (err) {
       if (token === currentLoadToken) {

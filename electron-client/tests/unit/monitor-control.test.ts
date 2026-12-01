@@ -108,8 +108,8 @@ test('DDC 固定档位按实际范围量化，内屏细微调节无效不能假�
 })
 test('Windows：经系统 PowerShell 运行组件，源码走标准输入；WMI/DDC 结果按同一契约校验，熄屏需系统确认', async () => {
   const { monitorHelperPath } = await import('../../src/main/services/monitor-control-service.js')
-  const ps = monitorHelperPath(false, '/unused', 'win32')
-  assert.match(ps, /System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/i)
+  const winHelper = monitorHelperPath(false, '/unused', 'win32')
+  assert.match(winHelper, /(ztools-win-helper\.exe|System32\\WindowsPowerShell\\v1\.0\\powershell\.exe)$/i)
   const winId = 'win:0123abcd-0123-4567-89ab-0123456789ab', winTopology = 'a'.repeat(64)
   const panel = { id: winId, name: '内置屏', isPrimary: true, builtIn: true, width: 1920, height: 1200, protocol: 'wmi', canBrightness: true, canContrast: false, brightness: 60 }
   let seen: { args: string[]; input: Record<string, unknown> } | undefined

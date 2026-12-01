@@ -482,7 +482,7 @@ int wmain(const int argument_count, wchar_t* arguments[]) {
         ReadUint16(status.payload.data() + 6) ==
             (ztools::service::kServicePolicyFlagManifestTrusted |
              ztools::service::kServicePolicyFlagSystemOnlyDependencies) &&
-        ReadUint32(status.payload.data() + 8) == 1;
+        ReadUint32(status.payload.data() + 8) == 6;
     std::vector<std::uint8_t> unknown = MakeCommand(
         static_cast<ztools::service::ServiceCommandType>(0xffff));
     std::vector<std::uint8_t> flags = MakeCommand(
@@ -610,7 +610,96 @@ int wmain(const int argument_count, wchar_t* arguments[]) {
                     function_name,
                     "{}"),
                 client_session_id),
-            "COMMAND_INVALID");
+            "COMMAND_INVALID") &&
+        // 白名单提权写原语越界必须 Fail-Fast 拒绝
+        IsFailure(
+            dispatcher.Dispatch(
+                MakeCommand(
+                    ztools::service::ServiceCommandType::file_write,
+                    "other-plugin",
+                    "hosts-file",
+                    {},
+                    {},
+                    "{\"content\":\"127.0.0.1 localhost\"}"),
+                client_session_id),
+            "TARGET_NOT_ALLOWED") &&
+        IsFailure(
+            dispatcher.Dispatch(
+                MakeCommand(
+                    ztools::service::ServiceCommandType::file_write,
+                    "hosts-switcher",
+                    "hosts-file",
+                    {},
+                    {},
+                    "{\"content\":\"abc\",\"expectedPath\":\"C:\\\\Windows\\\\win.ini\"}"),
+                client_session_id),
+            "TARGET_NOT_ALLOWED") &&
+        IsFailure(
+            dispatcher.Dispatch(
+                MakeCommand(
+                    ztools::service::ServiceCommandType::registry_write,
+                    "context-menu",
+                    "context-menu-blocked",
+                    {},
+                    {},
+                    "{\"subKey\":\"SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run\",\"valueName\":\"{11111111-2222-3333-4444-555555555555}\"}"),
+                client_session_id),
+            "TARGET_NOT_ALLOWED") &&
+        IsFailure(
+            dispatcher.Dispatch(
+                MakeCommand(
+                    ztools::service::ServiceCommandType::registry_write,
+                    "context-menu",
+                    "context-menu-blocked",
+                    {},
+                    {},
+                    "{\"subKey\":\"SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Shell Extensions\\\\Blocked\",\"valueName\":\"not-a-clsid\"}"),
+                client_session_id),
+            "TARGET_NOT_ALLOWED") &&
+        IsFailure(
+            dispatcher.Dispatch(
+                MakeCommand(
+                    ztools::service::ServiceCommandType::registry_write,
+                    "context-menu",
+                    "context-menu-legacy-disable",
+                    {},
+                    {},
+                    "{\"hive\":\"HKLM\",\"subKey\":\"SAM\\\\Domains\",\"valueName\":\"LegacyDisable\"}"),
+                client_session_id),
+            "TARGET_NOT_ALLOWED") &&
+        IsFailure(
+            dispatcher.Dispatch(
+                MakeCommand(
+                    ztools::service::ServiceCommandType::registry_write,
+                    "startup-manager",
+                    "startup-approved",
+                    {},
+                    {},
+                    "{\"subKey\":\"SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Explorer\\\\StartupApproved\\\\Run\",\"valueName\":\"Demo\",\"binaryBase64\":\"AQID\"}"),
+                client_session_id),
+            "INVALID_REQUEST") &&
+        IsFailure(
+            dispatcher.Dispatch(
+                MakeCommand(
+                    ztools::service::ServiceCommandType::system_action,
+                    "network",
+                    "network-dns",
+                    {},
+                    {},
+                    "{\"interfaceName\":\"Ethernet & calc.exe\",\"mode\":\"static\",\"servers\":[\"8.8.8.8\"]}"),
+                client_session_id),
+            "INVALID_REQUEST") &&
+        IsFailure(
+            dispatcher.Dispatch(
+                MakeCommand(
+                    ztools::service::ServiceCommandType::system_action,
+                    "network",
+                    "network-dns",
+                    {},
+                    {},
+                    "{\"interfaceName\":\"Ethernet\",\"mode\":\"static\",\"servers\":[\"999.1.1.1\"]}"),
+                client_session_id),
+            "INVALID_REQUEST");
     std::cout << "{\"success\":" << (passed ? "true" : "false")
               << ",\"cases\":14,\"allowedTargets\":"
               << policy.allowed_target_count() << "}" << '\n';

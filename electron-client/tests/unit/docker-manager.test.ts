@@ -5,7 +5,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { DockerCli, runDockerCommand, findDockerExecutable, type DockerCommand } from '../../src/main/services/docker-cli.js'
 import { DockerManagerService, parseDockerContainers } from '../../src/main/services/docker-manager-service.js'
-import { validateDockerRequest, type DockerSnapshot } from '../../src/contracts/docker-manager.js'
+import { dockerErrorCodes, validateDockerRequest, type DockerSnapshot } from '../../src/contracts/docker-manager.js'
+import { errorCodes, ZToolsError } from '../../src/contracts/errors.js'
+import { toLocalizedPublicError } from '../../src/main/ipc/error-localizer.js'
 import { validateMethodParams } from '../../src/contracts/method-params.js'
 import { canCall, type CallerIdentity } from '../../src/contracts/capabilities.js'
 const caller: CallerIdentity = { type: 'plugin', pluginId: 'docker-manager', pluginInstanceId: 'test', webContentsId: 7314 }
@@ -158,4 +160,77 @@ test('命令发现仅选择存在的可执行文件，不接受 PATH 中的相�
     await fs.writeFile(executable, 'fixture'); await fs.chmod(executable, 0o700)
     assert.equal(await findDockerExecutable({ PATH: `.${path.delimiter}${dir}` }, process.platform, dir), executable)
   } finally { await fs.rm(dir, { recursive: true, force: true }) }
+})
+test('宿主 Docker 错误保留结构化 hostCode 并经 toLocalizedPublicError 输出中英双语提示', async () => {
+  // 1. 未安装 Docker CLI（findDockerExecutable 按 Windows / macOS 区分引导文案，及 ENOENT）
+  const emptyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'docker-empty-'))
+  try {
+    const missingWinErr = await findDockerExecutable({ PATH: '' }, 'win32', emptyDir).catch((e: unknown) => e)
+    assert.ok(missingWinErr instanceof ZToolsError)
+    assert.equal(missingWinErr.code, errorCodes.nativeHostUnavailable)
+    assert.equal(missingWinErr.details?.hostCode, dockerErrorCodes.cliNotFound)
+    const zhCliWin = toLocalizedPublicError(missingWinErr, 'zh-CN')
+    const enCliWin = toLocalizedPublicError(missingWinErr, 'en-US')
+    assert.equal(zhCliWin.details?.hostCode, dockerErrorCodes.cliNotFound)
+    assert.match(zhCliWin.message, /当前设备未安装 Docker.*WSL 2/)
+    assert.doesNotMatch(zhCliWin.message, /Colima|OrbStack/)
+    assert.match(enCliWin.message, /Docker is not installed on this device.*WSL 2/)
+    assert.doesNotMatch(enCliWin.message, /Colima|OrbStack/)
+
+    const missingMacErr = await findDockerExecutable({ PATH: '' }, 'darwin', emptyDir).catch((e: unknown) => e)
+    assert.ok(missingMacErr instanceof ZToolsError)
+    assert.match(toLocalizedPublicError(missingMacErr, 'zh-CN').message, /Colima.*OrbStack/)
+    assert.match(toLocalizedPublicError(missingMacErr, 'en-US').message, /Colima, OrbStack/)
+
+    const enoentErr = await runDockerCommand('/not-present-ztools-docker/docker', [], signal(), {}).catch((e: unknown) => e)
+    assert.ok(enoentErr instanceof ZToolsError)
+    assert.equal(enoentErr.details?.hostCode, dockerErrorCodes.cliNotFound)
+  } finally { await fs.rm(emptyDir, { recursive: true, force: true }) }
+
+  // 2. Windows 管道未就绪与 Daemon 未启动
+  const pipeErr = await runDockerCommand(
+    process.execPath,
+    ['-e', 'process.stderr.write("error during connect: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified.");process.exit(1)'],
+    signal(),
+    {}
+  ).catch((e: unknown) => e)
+  assert.ok(pipeErr instanceof ZToolsError)
+  assert.equal(pipeErr.details?.hostCode, dockerErrorCodes.daemonOffline)
+  assert.match(toLocalizedPublicError(pipeErr, 'zh-CN').message, /Docker 服务未启动/)
+  assert.match(toLocalizedPublicError(pipeErr, 'en-US').message, /Docker engine is not running/)
+
+  // 3. 权限不足
+  const permErr = await runDockerCommand(
+    process.execPath,
+    ['-e', 'process.stderr.write("Got permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock");process.exit(1)'],
+    signal(),
+    {}
+  ).catch((e: unknown) => e)
+  assert.ok(permErr instanceof ZToolsError)
+  assert.equal(permErr.code, errorCodes.permissionDenied)
+  assert.equal(permErr.details?.hostCode, dockerErrorCodes.permissionDenied)
+  assert.match(toLocalizedPublicError(permErr, 'zh-CN').message, /权限不足/)
+  assert.match(toLocalizedPublicError(permErr, 'en-US').message, /Permission denied/)
+
+  // 4. 远程上下文拒绝携带 context 元数据
+  const remoteCli = new DockerCli(runDockerCommand, async () => process.execPath, { DOCKER_HOST: 'tcp://remote.invalid' }, 'darwin')
+  const remoteErr = await remoteCli.connect(signal()).catch((e: unknown) => e)
+  assert.ok(remoteErr instanceof ZToolsError)
+  assert.equal(remoteErr.code, errorCodes.notSupported)
+  assert.equal(remoteErr.details?.hostCode, dockerErrorCodes.remoteContext)
+  assert.equal(toLocalizedPublicError(remoteErr, 'zh-CN').details?.context, 'DOCKER_HOST')
+  assert.match(toLocalizedPublicError(remoteErr, 'zh-CN').message, /DOCKER_HOST.*不是本机连接/)
+  assert.match(toLocalizedPublicError(remoteErr, 'en-US').message, /DOCKER_HOST.*not a local connection/)
+
+  // 5. DockerManagerService.handle 不抹平结构化 ZToolsError
+  const missingSvc = new DockerManagerService(new DockerCli(undefined, async () => {
+    const empty = await fs.mkdtemp(path.join(os.tmpdir(), 'docker-svc-empty-'))
+    try { return await findDockerExecutable({ PATH: '' }, 'linux', empty) }
+    finally { await fs.rm(empty, { recursive: true, force: true }) }
+  }))
+  const svcErr = await missingSvc.handle({ action: 'list' }, caller, signal()).catch((e: unknown) => e)
+  await missingSvc.stop()
+  assert.ok(svcErr instanceof ZToolsError)
+  assert.equal(svcErr.code, errorCodes.nativeHostUnavailable)
+  assert.equal(svcErr.details?.hostCode, dockerErrorCodes.cliNotFound)
 })

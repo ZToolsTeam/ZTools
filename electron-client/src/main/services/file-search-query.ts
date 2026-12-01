@@ -90,6 +90,27 @@ export function classifyFileContentType(name: string, isDir: boolean): number {
   return CONTENT_TYPE_MASK.other
 }
 
+/**
+ * 判断查询串是否为目录树扫描协议 `dir:<真实目录路径>`，并返回目标目录路径。
+ *
+ * 与高级搜索语法中的独立过滤词 `dir:`（仅查目录，如 `dir:` 或 `dir: 关键词`）严格区分：
+ * - `dir:` 单独出现或后跟空白字符（如 `dir: report`）→ 返回 null，交由检索引擎处理；
+ * - `dir:` 后紧跟真实路径形态（盘符 `C:\...`/`C:/...`/`C:`、UNC `\\...`、POSIX `/...`、家目录 `~`/`~/...`、相对 `./...`/`../...`）→ 返回目标目录，保留路径内空格与连字符等合法字符。
+ */
+export function extractDirectoryScanTarget(query: string): string | null {
+  const trimmed = String(query ?? '').trim()
+  if (trimmed.length <= 4) return null
+  if (trimmed.slice(0, 4).toLowerCase() !== 'dir:') return null
+  const rawTarget = trimmed.slice(4)
+  if (/^\s/.test(rawTarget)) return null
+  const target = rawTarget.trim()
+  if (!target) return null
+  if (/^(?:[A-Za-z]:(?:[\\/]|$)|\\\\|\/|~(?:[\\/]|$)|\.\.?[\\/])/.test(target)) {
+    return target
+  }
+  return null
+}
+
 export function hasAdvancedFileSearchSyntax(query: string): boolean {
   const q = query.trim()
   if (!q) return false

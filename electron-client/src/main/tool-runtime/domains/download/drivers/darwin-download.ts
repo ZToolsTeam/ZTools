@@ -25,6 +25,7 @@ export interface DarwinDownloadDriverOptions {
   readonly mediaExecRelPath?: string
   readonly fetchImpl?: typeof fetch
   readonly transferEngine?: NativeHttpTransferEngine
+  readonly transferStateDir?: string
 }
 
 export class DarwinDownloadDriver extends CommonDownloadDriverBase {
@@ -39,7 +40,8 @@ export class DarwinDownloadDriver extends CommonDownloadDriverBase {
       mediaToolId: options.mediaToolId ?? DEFAULT_DARWIN_MEDIA_TOOL_ID,
       mediaExecRelPath: options.mediaExecRelPath ?? DEFAULT_DARWIN_MEDIA_TRANSCODE_REL,
       ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-      ...(options.transferEngine ? { transferEngine: options.transferEngine } : {})
+      ...(options.transferEngine ? { transferEngine: options.transferEngine } : {}),
+      ...(options.transferStateDir ? { transferStateDir: options.transferStateDir } : {})
     })
   }
 }

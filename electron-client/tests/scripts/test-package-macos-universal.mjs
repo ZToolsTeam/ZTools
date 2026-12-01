@@ -9,9 +9,12 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   assertMacApplicationIcon,
+  CANVAS_UNIVERSAL_ADDON,
   createMacUniversalPackagerOptions,
+  createPrepareMacosCanvasUniversalHook,
   macApplicationIconPath,
   main,
+  prepareMacosCanvasUniversal,
   stageMacUniversal,
   verifyPackagedIcon,
   writeMacLocalizationResources
@@ -193,6 +196,15 @@ test('keeps only the combined Darwin classic-level prebuild and excludes build/t
   assert.equal(isIgnored(options, '/node_modules/classic-level/prebuilds/darwin-x64+arm64/classic-level.node'), false)
   assert.equal(isIgnored(options, '/node_modules/classic-level/prebuilds/win32-ia32/classic-level.node'), true)
   assert.equal(isIgnored(options, '/node_modules/classic-level/prebuilds/linux-x64/classic-level.node'), true)
+  // 防御性排除 pdfjs-dist 下嵌套旧版 @napi-rs 及非 Darwin 平台子包；保留 darwin-x64 / darwin-arm64 供 afterPrune 合成
+  assert.equal(isIgnored(options, '/node_modules/pdfjs-dist/node_modules/@napi-rs'), true)
+  assert.equal(isIgnored(options, '/node_modules/pdfjs-dist/node_modules/@napi-rs/canvas/index.js'), true)
+  assert.equal(isIgnored(options, '/node_modules/@napi-rs/canvas/index.js'), false)
+  assert.equal(isIgnored(options, '/node_modules/@napi-rs/canvas/skia.darwin-universal.node'), false)
+  assert.equal(isIgnored(options, '/node_modules/@napi-rs/canvas-darwin-x64/skia.darwin-x64.node'), false)
+  assert.equal(isIgnored(options, '/node_modules/@napi-rs/canvas-darwin-arm64/skia.darwin-arm64.node'), false)
+  assert.equal(isIgnored(options, '/node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node'), true)
+  assert.equal(isIgnored(options, '/node_modules/@napi-rs/canvas-linux-x64-gnu/skia.linux-x64-gnu.node'), true)
   assert.equal(isIgnored(options, '/tests/unit/example.test.ts'), true)
   // 打包后主进程要读 resources/app/app-icon.png，缺了它应用启动即失败；其余 resources 仍不进包
   assert.equal(isIgnored(options, '/resources'), false)
@@ -239,7 +251,10 @@ test('configures the locked Universal target and skips a second lipo of classic-
   ])
   assert.match(options.extendInfo.NSAppleEventsUsageDescription, /control other applications/)
   assert.doesNotMatch(options.extendInfo.NSAppleEventsUsageDescription, /[\u4e00-\u9fff]/)
-  assert.deepEqual(options.asar, { unpack: '**/{.**,**}/**/*.node', unpackDir: '{**/node_modules/exiftool-vendored.*,**/node_modules/onnxruntime-web}' })
+  assert.deepEqual(options.asar, {
+    unpack: '**/{.**,**}/**/*.node',
+    unpackDir: '{**/node_modules/exiftool-vendored.*,**/node_modules/onnxruntime-web,**/node_modules/@napi-rs/canvas*}'
+  })
   // 公式识别用 onnxruntime-web：只带 Node 入口与 wasm 运行时，其它构建变体与已内联的依赖不打包
   const ignored = file => options.ignore.some(pattern => pattern.test(file))
   for (const kept of ['/node_modules/onnxruntime-web/package.json', '/node_modules/onnxruntime-web/dist', '/node_modules/onnxruntime-web/dist/ort.node.min.js',
@@ -254,11 +269,18 @@ test('configures the locked Universal target and skips a second lipo of classic-
   assert.equal(options.prune, true)
   assert.equal(
     options.osxUniversal.x64ArchFiles,
-    'Contents/Resources/app.asar.unpacked/node_modules/classic-level/prebuilds/darwin-x64+arm64/classic-level.node'
+    '{Contents/Resources/app.asar.unpacked/node_modules/classic-level/prebuilds/darwin-x64+arm64/classic-level.node,Contents/Resources/app.asar.unpacked/node_modules/@napi-rs/canvas/skia.darwin-universal.node}'
   )
   assert.equal(
     path.matchesGlob(
-      options.osxUniversal.x64ArchFiles,
+      'Contents/Resources/app.asar.unpacked/node_modules/classic-level/prebuilds/darwin-x64+arm64/classic-level.node',
+      options.osxUniversal.x64ArchFiles
+    ),
+    true
+  )
+  assert.equal(
+    path.matchesGlob(
+      CANVAS_UNIVERSAL_ADDON,
       options.osxUniversal.x64ArchFiles
     ),
     true
@@ -270,18 +292,29 @@ test('configures the locked Universal target and skips a second lipo of classic-
     ),
     false
   )
+  assert.equal(
+    path.matchesGlob(
+      'Contents/Resources/app.asar.unpacked/node_modules/@napi-rs/canvas-darwin-x64/skia.darwin-x64.node',
+      options.osxUniversal.x64ArchFiles
+    ),
+    false
+  )
   assert.equal('osxSign' in options, false)
   assert.equal('osxNotarize' in options, false)
 })
 
-test('双端 ASAR 配置保留原生模块、ExifTool 与 onnxruntime 运行时实体文件', async (t) => {
+test('双端 ASAR 配置保留原生模块、ExifTool、onnxruntime 与 @napi-rs/canvas（含 icudtl.dat）实体文件', async (t) => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-asar-native-'))
   t.after(() => fs.rmSync(temporaryRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
   const sourceRoot = path.join(temporaryRoot, 'source')
   const nativeFile = 'node_modules/classic-level/prebuilds/darwin-x64+arm64/classic-level.node'
   const exiftoolFile = 'node_modules/exiftool-vendored.pl/bin/exiftool'
   const onnxRuntimeFile = 'node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm'
-  for (const relative of [nativeFile, exiftoolFile, onnxRuntimeFile, 'out/main/index.js']) {
+  const canvasWinNode = 'node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node'
+  const canvasWinIcu = 'node_modules/@napi-rs/canvas-win32-x64-msvc/icudtl.dat'
+  const canvasMacUniversal = 'node_modules/@napi-rs/canvas/skia.darwin-universal.node'
+  const unpackedTargets = [nativeFile, exiftoolFile, onnxRuntimeFile, canvasWinNode, canvasWinIcu, canvasMacUniversal]
+  for (const relative of [...unpackedTargets, 'out/main/index.js']) {
     const file = path.join(sourceRoot, relative)
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, `fixture: ${relative}`)
@@ -295,7 +328,7 @@ test('双端 ASAR 配置保留原生模块、ExifTool 与 onnxruntime 运行时�
     const archive = path.join(temporaryRoot, `${options.platform}.asar`)
     t.after(() => uncache(archive))
     await createPackageWithOptions(sourceRoot, archive, options.asar)
-    for (const relative of [nativeFile, exiftoolFile, onnxRuntimeFile]) {
+    for (const relative of unpackedTargets) {
       assert.equal(statFile(archive, path.normalize(relative)).unpacked, true, `${options.platform}: ${relative}`)
       assert.deepEqual(fs.readFileSync(path.join(`${archive}.unpacked`, relative)),
         fs.readFileSync(path.join(sourceRoot, relative)))
@@ -303,6 +336,65 @@ test('双端 ASAR 配置保留原生模块、ExifTool 与 onnxruntime 运行时�
     assert.notEqual(statFile(archive, path.normalize('out/main/index.js')).unpacked, true)
     assert.equal(fs.existsSync(path.join(`${archive}.unpacked`, 'out/main/index.js')), false)
   }
+})
+
+test('macOS afterPrune 钩子通过 lipo -create 合成 skia.darwin-universal.node，剔除单架构子包与嵌套旧版 Skia', (t) => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-mac-canvas-universal-'))
+  t.after(() => fs.rmSync(temporaryRoot, { recursive: true, force: true }))
+  const buildPath = path.join(temporaryRoot, 'app')
+  const napiScope = path.join(buildPath, 'node_modules', '@napi-rs')
+  const canvasDir = path.join(napiScope, 'canvas')
+  const x64Node = path.join(napiScope, 'canvas-darwin-x64', 'skia.darwin-x64.node')
+  const arm64Node = path.join(napiScope, 'canvas-darwin-arm64', 'skia.darwin-arm64.node')
+  const nestedOldCanvas = path.join(buildPath, 'node_modules', 'pdfjs-dist', 'node_modules', '@napi-rs', 'canvas', 'index.js')
+
+  for (const [file, content] of [
+    [path.join(canvasDir, 'js-binding.js'), 'module.exports = {}'],
+    [x64Node, 'x64-slice'],
+    [arm64Node, 'arm64-slice'],
+    [nestedOldCanvas, 'legacy-canvas']
+  ]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, content)
+  }
+
+  const lipoCalls = []
+  const hook = createPrepareMacosCanvasUniversalHook({
+    exec(tool, args, options) {
+      lipoCalls.push({ tool, args, options })
+      assert.equal(tool, 'lipo')
+      assert.equal(args[0], '-create')
+      assert.equal(args[3], '-output')
+      fs.writeFileSync(args[4], Buffer.concat([fs.readFileSync(args[1]), fs.readFileSync(args[2])]))
+      return ''
+    }
+  })
+
+  hook({ buildPath })
+
+  const universalPath = path.join(canvasDir, 'skia.darwin-universal.node')
+  assert.equal(lipoCalls.length, 1)
+  assert.equal(lipoCalls[0].options.shell, false)
+  assert.equal(fs.readFileSync(universalPath, 'utf8'), 'x64-slicearm64-slice')
+  assert.equal(fs.existsSync(path.join(napiScope, 'canvas-darwin-x64')), false)
+  assert.equal(fs.existsSync(path.join(napiScope, 'canvas-darwin-arm64')), false)
+  assert.equal(fs.existsSync(path.join(buildPath, 'node_modules', 'pdfjs-dist', 'node_modules', '@napi-rs')), false)
+
+  // 重复执行幂等，不会再次触发 lipo
+  hook({ buildPath })
+  assert.equal(lipoCalls.length, 1)
+
+  // 破坏性：缺失任一单架构切片时 Fail-Fast 抛错
+  const missingSliceRoot = path.join(temporaryRoot, 'missing-slice')
+  fs.mkdirSync(path.join(missingSliceRoot, 'node_modules', '@napi-rs', 'canvas'), { recursive: true })
+  fs.mkdirSync(path.join(missingSliceRoot, 'node_modules', '@napi-rs', 'canvas-darwin-x64'), { recursive: true })
+  fs.writeFileSync(path.join(missingSliceRoot, 'node_modules', '@napi-rs', 'canvas-darwin-x64', 'skia.darwin-x64.node'), 'x64-only')
+  assert.throws(() => hook({ buildPath: missingSliceRoot }), /缺少 @napi-rs\/canvas darwin-arm64 原生切片/)
+
+  // 边界：无 @napi-rs/canvas 的最小暂存目录正常跳过
+  const emptyBuild = path.join(temporaryRoot, 'empty')
+  fs.mkdirSync(emptyBuild, { recursive: true })
+  assert.doesNotThrow(() => prepareMacosCanvasUniversal({ buildPath: emptyBuild }))
 })
 
 test('rejects a pre-existing staging directory before building or invoking Packager', async () => {
@@ -357,6 +449,7 @@ test('writes the versioned read-only runtime target marker only after the final 
     'darwin-x64+arm64',
     'classic-level.node'
   )
+  const canvasAddonPath = path.join(appBundlePath, ...CANVAS_UNIVERSAL_ADDON.split('/'))
   let verificationCalled = false
 
   try {
@@ -372,6 +465,8 @@ test('writes the versioned read-only runtime target marker only after the final 
       packageApp: async () => {
         fs.mkdirSync(path.dirname(addonPath), { recursive: true })
         fs.writeFileSync(addonPath, 'fixture addon')
+        fs.mkdirSync(path.dirname(canvasAddonPath), { recursive: true })
+        fs.writeFileSync(canvasAddonPath, 'fixture canvas universal addon')
         packIcon(temporaryRoot, appBundlePath)
         return [expectedPackagePath]
       },
@@ -381,7 +476,7 @@ test('writes the versioned read-only runtime target marker only after the final 
         assert.equal(fs.readFileSync(path.join(resourcesPath, 'native', 'ZToolsMacClipboard'), 'utf8'), 'fixture native helper')
         assert.equal(fs.readFileSync(path.join(resourcesPath, 'native', 'ZToolsPathAccessBroker'), 'utf8'), 'fixture path access broker')
         verificationCalled = true
-        return { machoFiles: [NETWORK_HELPER_EXECUTABLE, 'Contents/MacOS/ZTools', 'Contents/Resources/native/ZToolsMacClipboard', 'Contents/Resources/native/ZToolsPathAccessBroker', 'Contents/Resources/native/ZToolsMacVision', 'Contents/Resources/native/ZToolsMacAudio', 'Contents/Resources/native/ZToolsMacInputLock', 'Contents/Resources/native/ZToolsMacDns', 'Contents/Resources/native/ZToolsMacHosts', 'Contents/Resources/native/ZToolsMacHotkeys', 'Contents/Resources/native/ZToolsMacStartup', 'Contents/Resources/native/ZToolsMacDisplay', 'Contents/Resources/native/ztools-indexer'] }
+        return { machoFiles: [NETWORK_HELPER_EXECUTABLE, CANVAS_UNIVERSAL_ADDON, 'Contents/MacOS/ZTools', 'Contents/Resources/native/ZToolsMacClipboard', 'Contents/Resources/native/ZToolsPathAccessBroker', 'Contents/Resources/native/ZToolsMacVision', 'Contents/Resources/native/ZToolsMacAudio', 'Contents/Resources/native/ZToolsMacInputLock', 'Contents/Resources/native/ZToolsMacDns', 'Contents/Resources/native/ZToolsMacHosts', 'Contents/Resources/native/ZToolsMacHotkeys', 'Contents/Resources/native/ZToolsMacStartup', 'Contents/Resources/native/ZToolsMacDisplay', 'Contents/Resources/native/ztools-indexer'] }
       },
       stdout: () => {}
     })
@@ -452,14 +547,42 @@ test('staging refuses either required native helper missing from the Mach-O audi
         buildPathAccessNative: fixturePathAccess, buildVisionNative: fixtureVision, buildAudioNative: fixtureAudio, buildInputLockNative: fixtureInputLock, buildDnsNative: fixtureDns, buildHostsNative: fixtureHosts, buildStartupNative: fixtureStartup, buildDisplayNative: fixtureDisplay, buildHotkeysNative: fixtureHotkeys, buildNetworkNative: fixtureNetwork, buildIndexerNative: fixtureIndexer, build: async () => {}, stdout: () => {},
         packageApp: async () => {
           const addon = path.join(resources, 'app.asar.unpacked', 'node_modules', 'classic-level', 'prebuilds', 'darwin-x64+arm64', 'classic-level.node')
-          fs.mkdirSync(path.dirname(addon), { recursive: true }); fs.writeFileSync(addon, 'fixture addon'); packIcon(root, app); return [packagePath]
-        }, verifyBundle: () => ({ machoFiles: [...(missing === 'ZToolsMacNetwork' ? [] : [NETWORK_HELPER_EXECUTABLE]), 'Contents/MacOS/ZTools', ...['ZToolsMacClipboard', 'ZToolsPathAccessBroker', 'ZToolsMacVision', 'ZToolsMacAudio', 'ZToolsMacInputLock', 'ZToolsMacDns', 'ZToolsMacHosts', 'ZToolsMacHotkeys', 'ZToolsMacStartup', 'ZToolsMacDisplay', 'ztools-indexer']
+          const canvasAddon = path.join(app, ...CANVAS_UNIVERSAL_ADDON.split('/'))
+          fs.mkdirSync(path.dirname(addon), { recursive: true }); fs.writeFileSync(addon, 'fixture addon')
+          fs.mkdirSync(path.dirname(canvasAddon), { recursive: true }); fs.writeFileSync(canvasAddon, 'fixture canvas addon')
+          packIcon(root, app); return [packagePath]
+        }, verifyBundle: () => ({ machoFiles: [...(missing === 'ZToolsMacNetwork' ? [] : [NETWORK_HELPER_EXECUTABLE]), CANVAS_UNIVERSAL_ADDON, 'Contents/MacOS/ZTools', ...['ZToolsMacClipboard', 'ZToolsPathAccessBroker', 'ZToolsMacVision', 'ZToolsMacAudio', 'ZToolsMacInputLock', 'ZToolsMacDns', 'ZToolsMacHosts', 'ZToolsMacHotkeys', 'ZToolsMacStartup', 'ZToolsMacDisplay', 'ztools-indexer']
           .filter(name => name !== missing).map(name => `Contents/Resources/native/${name}`)] })
       }), /REQUIRED_MAC_HELPER_MACHO_MISSING/)
       assert.equal(fs.existsSync(path.join(resources, 'ztools-runtime-target.json')), false)
     } finally {
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
     }
+  }
+})
+
+test('[破坏性] staging 缺少 skia.darwin-universal.node 或未通过 Mach-O 双切片审计时拒绝打包', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-macos-canvas-missing-'))
+  try {
+    seedIcon(root)
+    const packagePath = path.join(root, 'artifacts', sourcePackage.version, 'darwin-universal', 'ZTools-darwin-universal')
+    const app = path.join(packagePath, 'ZTools.app')
+    const resources = path.join(app, 'Contents', 'Resources')
+    await assert.rejects(stageMacUniversal({
+      appBundleId: 'org.example.ztools', shortVersion: '1.1.7', buildVersion: '1171',
+      platform: 'darwin', sourceRoot: root, sourcePackage, minimumOs: '13.0',
+      buildNative: fixtureNative, buildPathAccessNative: fixturePathAccess, buildVisionNative: fixtureVision, buildAudioNative: fixtureAudio, buildInputLockNative: fixtureInputLock, buildDnsNative: fixtureDns, buildHostsNative: fixtureHosts, buildStartupNative: fixtureStartup, buildDisplayNative: fixtureDisplay, buildHotkeysNative: fixtureHotkeys, buildNetworkNative: fixtureNetwork, buildIndexerNative: fixtureIndexer,
+      build: async () => {}, stdout: () => {},
+      packageApp: async () => {
+        const addon = path.join(resources, 'app.asar.unpacked', 'node_modules', 'classic-level', 'prebuilds', 'darwin-x64+arm64', 'classic-level.node')
+        fs.mkdirSync(path.dirname(addon), { recursive: true }); fs.writeFileSync(addon, 'fixture addon')
+        packIcon(root, app)
+        return [packagePath]
+      },
+      verifyBundle: () => ({ machoFiles: [] })
+    }), /缺少 @napi-rs\/canvas macOS Universal native addon/)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
   }
 })
 

@@ -997,7 +997,11 @@ function buildCommandCandidates(pluginsStore) {
     if (!p || typeof p !== 'object') continue
     const key = String(p.pluginId || p.id || '').trim()
     if (!key) continue
-    if (p.revoked === true || p.enabled === false || pluginsStore.isRevoked?.(key) || pluginsStore.isBundledHidden?.(key)) {
+    const revokedBlocked =
+      typeof pluginsStore.isRevokedAccessBlocked === 'function'
+        ? pluginsStore.isRevokedAccessBlocked(p)
+        : (p.revoked === true || Boolean(pluginsStore.isRevoked?.(key)))
+    if (revokedBlocked || p.enabled === false || pluginsStore.isBundledHidden?.(key)) {
       continue
     }
 
@@ -1146,7 +1150,11 @@ function shouldHidePinnedPlugin(pluginId, rawPlugin, pluginsStore) {
   const pid = String(pluginId || '').trim()
   if (!pid) return false
   if (pluginsStore.isBundledHidden?.(pid)) return true
-  if (rawPlugin?.revoked === true || pluginsStore.isRevoked?.(pid)) return true
+  const revokedBlocked =
+    typeof pluginsStore.isRevokedAccessBlocked === 'function'
+      ? pluginsStore.isRevokedAccessBlocked(rawPlugin || pid)
+      : (rawPlugin?.revoked === true || Boolean(pluginsStore.isRevoked?.(pid)))
+  if (revokedBlocked) return true
   if (rawPlugin && rawPlugin.enabled === false) return true
   if (rawPlugin && !isPluginSupportedOnCurrentPlatform(rawPlugin)) return true
   if (!rawPlugin && !isPluginSupportedOnCurrentPlatform(pid)) return true

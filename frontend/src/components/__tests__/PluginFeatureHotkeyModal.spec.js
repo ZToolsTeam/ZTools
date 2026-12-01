@@ -76,6 +76,8 @@ describe('PluginFeatureHotkeyModal 动态功能快捷键、焦点归还与冲突
 
     await wrapper.vm.show()
     await flushPromises()
+    // show() 初始化阶段会自动清理两条废弃截图触发器，清空历史计数后再验证改键失败不注销旧绑定
+    window.ztools.trigger.unregister.mockClear()
 
     const items = wrapper.findAll('.feature-hotkey-item')
     expect(items.length).toBe(3)
@@ -138,6 +140,8 @@ describe('PluginFeatureHotkeyModal 动态功能快捷键、焦点归还与冲突
 
     await wrapper.vm.show()
     await flushPromises()
+    // show() 初始化阶段会自动清理两条废弃截图触发器，清空历史计数后再验证改键失败不注销旧绑定
+    window.ztools.trigger.unregister.mockClear()
 
     const dialog = body().find('.rc-dialog')
     const closeButton = body().find('.rc-dialog-close')
@@ -158,6 +162,58 @@ describe('PluginFeatureHotkeyModal 动态功能快捷键、焦点归还与冲突
 
     expect(body().find('.hotkey-recorder.recording').exists()).toBe(false)
     expect(wrapper.findComponent({ name: 'RcDialog' }).props('open')).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('功能快捷键未生效时展示状态徽标，且修改异名旧触发器注册失败时绝不先注销旧绑定', async () => {
+    window.ztools.trigger.list.mockResolvedValue([
+      {
+        id: 'legacy-ocr-id',
+        pluginId: 'ocr',
+        type: 'hotkey',
+        enabled: true,
+        effectiveEnabled: false,
+        config: { key: 'Ctrl+Alt+O' },
+        action: {
+          mode: 'window',
+          target: 'ocr',
+          params: { source: 'ocr_capture_hotkey', autoCapture: true, autoRecognize: true }
+        }
+      }
+    ])
+    window.ztools.trigger.register.mockResolvedValue({ success: false, error: 'occupied' })
+
+    const wrapper = mount(PluginFeatureHotkeyModal, {
+      attachTo: document.body,
+      global: {
+        plugins: [pinia],
+        stubs: {
+          AModal: {
+            props: ['open'],
+            template: '<div v-if="open"><slot /></div>'
+          }
+        }
+      }
+    })
+
+    await wrapper.vm.show()
+    await flushPromises()
+    // show() 初始化阶段会自动清理两条废弃截图触发器，清空历史计数后再验证改键失败不注销旧绑定
+    window.ztools.trigger.unregister.mockClear()
+
+    const firstItem = wrapper.findAll('.feature-hotkey-item')[0]
+    const badge = firstItem.find('.feature-status-badge')
+    expect(badge.exists()).toBe(true)
+    expect(badge.classes()).toContain('is-inactive')
+
+    await firstItem.find('.hotkey-recorder').trigger('click')
+    await flushPromises()
+    await firstItem.find('.hotkey-hidden-input').trigger('keydown', { key: 'P', ctrlKey: true, altKey: true })
+    await flushPromises()
+
+    expect(window.ztools.trigger.register).toHaveBeenCalledOnce()
+    expect(window.ztools.trigger.unregister).not.toHaveBeenCalled()
 
     wrapper.unmount()
   })

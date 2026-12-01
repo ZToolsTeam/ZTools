@@ -7,11 +7,11 @@ export const TOOL_RUNTIME_CONTRACT_VERSION = 1 as const
 
 export type ToolTaskId = string
 
-export type ToolDomainId = 'media' | 'download'
+export type ToolDomainId = 'media' | 'download' | 'document' | 'archive' | 'image'
 
 export type ToolCapabilityStatus = 'ready' | 'needs_provisioning' | 'unsupported'
 
-export type ToolRuntimePermission = 'media.read' | 'media.process' | 'network'
+export type ToolRuntimePermission = 'media.read' | 'media.process' | 'network' | 'fs' | 'screen'
 
 export type ToolPlatformArchKey = 'win32-x64' | 'darwin-arm64' | 'darwin-x64'
 

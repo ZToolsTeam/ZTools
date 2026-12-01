@@ -30,10 +30,16 @@ class FakePopoutWindow extends EventEmitter {
 
   constructor(readonly id: number) {
     super()
-    const wc = new EventEmitter() as unknown as WebContents & { id: number; session: Session; isDestroyed(): boolean }
+    const wc = new EventEmitter() as unknown as WebContents & {
+      id: number
+      session: Session
+      isDestroyed(): boolean
+      getURL(): string
+    }
     wc.id = id
     wc.session = {} as Session
     wc.isDestroyed = () => this.#destroyed
+    wc.getURL = () => this.loadedUrls.at(-1) ?? ''
     this.webContents = wc
   }
 
@@ -398,6 +404,41 @@ test('Popout 窗口接入 Windows 系统菜单抑制且 toggleDevTools 在正式
         '非正式版不应触发 permissionDenied 拦截'
       )
     }
+  } finally {
+    service.stop()
+  }
+})
+
+test('WindowService.openHostPopout 复用同一插件同 URL 窗口时不重复 loadURL，切换 feature 时才导航更新', async () => {
+  const registry = new WindowRegistry()
+  const created: FakePopoutWindow[] = []
+  let nextId = 500
+  const service = new WindowService({} as FileSystemService, registry, undefined, () => {
+    const win = new FakePopoutWindow(++nextId)
+    created.push(win)
+    return win as unknown as BrowserWindow
+  })
+  try {
+    const first = await service.openHostPopout('ztools://web/index.html#/popout/archive-manager')
+    assert.equal(first.windowInstanceStatus, 'created')
+    assert.equal(created.length, 1)
+    assert.deepEqual(created[0]?.loadedUrls, ['ztools://web/index.html#/popout/archive-manager'])
+
+    // 同 URL 再次打开（如二次按启动快捷键）：激活聚焦但不重新 loadURL
+    created[0]!.setMinimized(true)
+    const second = await service.openHostPopout('ztools://web/index.html#/popout/archive-manager')
+    assert.equal(second.windowInstanceStatus, 'reused')
+    assert.equal(created[0]!.isMinimized(), false)
+    assert.equal(created[0]!.loadedUrls.length, 1)
+
+    // 同一插件切换到不同 feature 查询参数时：复用窗口并导航到新 hash
+    const third = await service.openHostPopout('ztools://web/index.html#/popout/archive-manager?feature=archive-create')
+    assert.equal(third.windowInstanceStatus, 'reused')
+    assert.equal(created.length, 1)
+    assert.deepEqual(created[0]?.loadedUrls, [
+      'ztools://web/index.html#/popout/archive-manager',
+      'ztools://web/index.html#/popout/archive-manager?feature=archive-create'
+    ])
   } finally {
     service.stop()
   }

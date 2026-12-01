@@ -71,6 +71,8 @@ struct WindowManagementResult {
   bool success = false;
   std::string action;
   WindowRect rect;
+  WindowRect previousRect;
+  bool hasPreviousRect = false;
   WindowRect monitor;
   std::string error;
 };
@@ -118,6 +120,7 @@ public:
     CoUninitialize();
   }
 
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
   void SetMockState(const sidecar::JsonValue& mock) {
     std::lock_guard<std::mutex> lock(mock_mutex_);
     mock_active_ = true;
@@ -129,8 +132,10 @@ public:
     mock_active_ = false;
     mock_data_ = sidecar::JsonValue();
   }
+#endif
 
   ActiveWindowInfo GetActiveWindow() {
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
     {
       std::lock_guard<std::mutex> lock(mock_mutex_);
       if (mock_active_) {
@@ -147,6 +152,7 @@ public:
         }
       }
     }
+#endif
 
     ActiveWindowInfo info;
     HWND hwnd = GetForegroundWindow();
@@ -189,6 +195,7 @@ public:
   }
 
   SelectedTextInfo GetSelectedText() {
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
     {
       std::lock_guard<std::mutex> lock(mock_mutex_);
       if (mock_active_) {
@@ -198,6 +205,7 @@ public:
         return info;
       }
     }
+#endif
 
     SelectedTextInfo info;
     info.source = "none";
@@ -280,6 +288,7 @@ public:
   }
 
   BrowserUrlInfo GetBrowserUrl() {
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
     {
       std::lock_guard<std::mutex> lock(mock_mutex_);
       if (mock_active_) {
@@ -290,6 +299,7 @@ public:
         return info;
       }
     }
+#endif
 
     BrowserUrlInfo info;
     info.found = false;
@@ -401,11 +411,17 @@ public:
     return info;
   }
 
-  // --- Window Management ---
-  WindowManagementResult ManageWindow(const std::string& action, uint64_t targetHwnd = 0, uint32_t targetPid = 0, uint32_t hostPid = 0) {
+  // --- 窗口管理（与宿主 WINDOW_ACTION_SPECS 21 动作 1:1 对齐）---
+  WindowManagementResult ManageWindow(
+    const std::string& action,
+    uint64_t targetHwnd = 0,
+    uint32_t targetPid = 0,
+    uint32_t hostPid = 0,
+    const std::optional<WindowRect>& restoreBounds = std::nullopt
+  ) {
     static const std::vector<std::string> validActions = {
       "left-half", "right-half", "top-half", "bottom-half",
-      "maximize", "center", "reasonable-size",
+      "maximize", "center", "restore", "reasonable-size",
       "top-left", "top-right", "bottom-left", "bottom-right",
       "first-third", "center-third", "last-third",
       "first-two-thirds", "last-two-thirds",
@@ -426,12 +442,12 @@ public:
       return res;
     }
 
-    // Check mock mode
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
+    // 仅在显式开启测试 mock 宏时启用模拟几何计算
     {
       std::lock_guard<std::mutex> lock(mock_mutex_);
       if (mock_active_) {
-        // Calculate mock geometry
-        WindowRect monRect{0, 0, 1920, 1040}; // 1080 - 40 taskbar
+        WindowRect monRect{0, 0, 1920, 1040};
         WindowRect curWin{100, 100, 800, 600};
         const auto* mockMon = mock_data_.find("mock_monitor");
         if (mockMon && mockMon->is_object()) {
@@ -449,11 +465,23 @@ public:
         }
 
         res.monitor = monRect;
-        res.rect = CalculateTargetRect(action, curWin, monRect);
+        res.previousRect = curWin;
+        res.hasPreviousRect = (curWin.width > 0 && curWin.height > 0);
+        if (action == "restore") {
+          if (!restoreBounds.has_value() || restoreBounds->width <= 0 || restoreBounds->height <= 0) {
+            res.success = false;
+            res.error = "Missing restore bounds";
+            return res;
+          }
+          res.rect = *restoreBounds;
+        } else {
+          res.rect = CalculateTargetRect(action, curWin, monRect);
+        }
         res.success = true;
         return res;
       }
     }
+#endif
 
     HWND foreground = GetForegroundWindow();
     HWND hwnd = targetHwnd ? reinterpret_cast<HWND>(targetHwnd) : foreground;
@@ -495,8 +523,17 @@ public:
       rcWin.right - rcWin.left,
       rcWin.bottom - rcWin.top
     };
+    // 记录移动前的真实窗口矩形，供宿主保存上一位置状态
+    res.previousRect = curWin;
+    res.hasPreviousRect = (curWin.width > 0 && curWin.height > 0);
 
-    if (action == "next-display" || action == "previous-display") {
+    if (action == "restore") {
+      if (!restoreBounds.has_value() || restoreBounds->width <= 0 || restoreBounds->height <= 0) {
+        res.error = "Missing restore bounds";
+        return res;
+      }
+      res.rect = *restoreBounds;
+    } else if (action == "next-display" || action == "previous-display") {
       std::vector<MONITORINFO> monitors = GetAllMonitors();
       if (monitors.size() > 1) {
         int currentIdx = 0;
@@ -572,12 +609,14 @@ public:
 
   // --- Paste to Active Window ---
   bool PasteToActive(uint64_t targetHwnd = 0) {
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
     {
       std::lock_guard<std::mutex> lock(mock_mutex_);
       if (mock_active_) {
         return true;
       }
     }
+#endif
 
     if (targetHwnd != 0) {
       HWND hwnd = reinterpret_cast<HWND>(targetHwnd);
@@ -876,9 +915,11 @@ private:
   }
 
   IUIAutomation* pAutomation_ = nullptr;
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
   std::mutex mock_mutex_;
   bool mock_active_ = false;
   sidecar::JsonValue mock_data_;
+#endif
 };
 
 } // namespace ztools::uiaccess

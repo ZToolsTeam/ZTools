@@ -2,13 +2,17 @@ import type { CallerIdentity } from '../../contracts/capabilities.js'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
 import { validateSpeedtestRequest } from '../../contracts/network-speedtest.js'
 import { MacSpeedtestProvider, type SpeedtestProvider } from './network-speedtest-provider.js'
+import { WinSpeedtestProvider } from './win-speedtest-provider.js'
 
 type Operation = { id: string; owner: string; windowId: number; controller: AbortController; done: Promise<unknown> }
 const callerKey = (caller: CallerIdentity) => JSON.stringify([caller.webContentsId, caller.pluginId, caller.pluginInstanceId, caller.attributedPlugin?.sessionId])
 export class NetworkSpeedtestService {
   private operation: Operation | undefined
   private stopped = false
-  constructor(private readonly provider: SpeedtestProvider = new MacSpeedtestProvider(), private readonly platform = process.platform) {}
+  private readonly provider: SpeedtestProvider
+  constructor(provider?: SpeedtestProvider, private readonly platform: NodeJS.Platform = process.platform) {
+    this.provider = provider ?? (platform === 'win32' ? new WinSpeedtestProvider() : new MacSpeedtestProvider())
+  }
   closeOwner(windowId: number) { if (this.operation?.windowId === windowId) this.operation.controller.abort(new Error('Speedtest window closed')) }
   async stop() {
     this.stopped = true
@@ -18,7 +22,7 @@ export class NetworkSpeedtestService {
   async handle(value: unknown, caller: CallerIdentity, signal: AbortSignal): Promise<unknown> {
     try {
       validateSpeedtestRequest(value); signal.throwIfAborted()
-      if (this.stopped || this.platform !== 'darwin') throw new Error(this.stopped ? 'Speedtest service has stopped' : 'This speedtest endpoint requires macOS')
+      if (this.stopped || (this.platform !== 'darwin' && this.platform !== 'win32')) throw new Error(this.stopped ? 'Speedtest service has stopped' : 'This speedtest endpoint requires macOS or Windows')
       const key = callerKey(caller)
       if (value.action === 'cancel') {
         const operation = this.operation

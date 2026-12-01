@@ -33,18 +33,36 @@ export async function runExifTool(args: string[], signal: AbortSignal): Promise<
   // Windows 启动器的命令行会经系统代码页转换；使用官方 UTF-8 参数流，换行等结构字符已在启动前拒绝。
   const parameters = useArgumentStream ? ['-@', '-'] : args
   return new Promise((resolve, reject) => {
-    let output = '', failure: unknown
-    // 回调可能在 abort 后早于 close；等进程真正退出后才允许调用方清理临时目录。
+    let stdinError: Error | undefined
+    // 由 execFile 回调在进程退出并收齐输出后统一收口，避免与 child.once('close') 发生竞态。
     const child = execFile(command.file, [...command.prefix, '-config', '', '-charset', 'filename=UTF8', ...parameters], {
       shell: false, windowsHide: true, timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024, env, signal
-    }, (error, stdout, stderr) => { output = stdout; failure ??= error || (stderr.trim() ? new Error(stderr.trim()) : undefined) })
-    child.stdin?.on('error', error => { failure ??= error })
-    child.stdin?.end(useArgumentStream ? args.join('\n') + '\n' : undefined, 'utf8')
-    child.once('close', () => {
-      if (signal.aborted) reject(signal.reason ?? new Error('Media processing cancelled'))
-      else if (failure) reject(failure)
-      else resolve(output)
+    }, (error, stdout, stderr) => {
+      if (signal.aborted) {
+        reject(signal.reason ?? new Error('Media processing cancelled'))
+        return
+      }
+      if (error) {
+        reject(error)
+        return
+      }
+      if (stderr.trim()) {
+        reject(new Error(stderr.trim()))
+        return
+      }
+      if (stdinError) {
+        reject(stdinError)
+        return
+      }
+      resolve(stdout)
     })
+    child.stdin?.on('error', (error: NodeJS.ErrnoException) => {
+      // 子进程提前退出时写入参数流可能触发 EPIPE/EOF，忽略之且绝不覆盖进程退出码错误
+      if (error.code !== 'EPIPE' && error.code !== 'EOF') {
+        stdinError ??= error
+      }
+    })
+    child.stdin?.end(useArgumentStream ? args.join('\n') + '\n' : undefined, 'utf8')
   })
 }
 

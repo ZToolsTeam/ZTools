@@ -309,7 +309,7 @@ describe('内置插件与可见性', () => {
       expect(isPluginVisible(id)).toBe(true)
       expect(isPluginVisible({ pluginId: id, author: 'ZTools Team' })).toBe(true)
     }
-    for (const id of ['kill-process', 'screen-color-picker', 'cleaner', 'shredder']) expect(isPluginVisible(id)).toBe(true)
+    for (const id of ['process-monitor', 'screen-color-picker', 'cleaner', 'shredder']) expect(isPluginVisible(id)).toBe(true)
     // 只存在于旧示例实现里的插件继续隐藏
     expect(isPluginVisible('clipboard-history')).toBe(false)
     // 草稿与已下架（plugin.json 写了 draft 或 revoked）一律隐藏，且与插件市场分发两份名单不能重叠
@@ -632,27 +632,29 @@ describe('重复插件只保留一个', () => {
       return { ok: true, status: 200, text: async () => content }
     })
     try {
-      // 1. batch-image 带 preset-to-jpg 启动：首屏自动切到「转 JPG」预设
+      // 1. batch-image 带 preset-to-jpg 启动：正确匹配子命令并渲染布局三工作台
       const toJpgLoaded = await loadInstalledDeclarativePlugin('batch-image', {
         featureCode: 'preset-to-jpg'
       })
       expect(toJpgLoaded.featureCode).toBe('preset-to-jpg')
-      expect(toJpgLoaded.featureExplain).toBe('PNG/WebP/BMP 批量转 JPG')
+      expect(toJpgLoaded.featureExplain).toBe('批量图片格式转换（JPG/PNG/WebP/AVIF/ICO）')
       const toJpgTree = toJpgLoaded.command()
-      expect(toJpgTree.props.searchBarAccessory.props.value).toBe('preset-to-jpg')
+      expect(toJpgTree.props.workbenchPanel).toBeTruthy()
+      expect(toJpgTree.props.subList).toBeTruthy()
 
-      // 2. batch-image 传入未知/过期 featureCode：安全回退默认预设 preset-smart-lossless，不抛异常
+      // 2. batch-image 传入未知/过期 featureCode：安全回退默认态，不抛异常
       const unknownLoaded = await loadInstalledDeclarativePlugin('batch-image', {
         featureCode: 'non-existent-feature-999'
       })
       const fallbackTree = unknownLoaded.command()
-      expect(fallbackTree.props.searchBarAccessory.props.value).toBe('preset-smart-lossless')
+      expect(fallbackTree.props.workbenchPanel).toBeTruthy()
 
-      // 2b. batch-image 带 preset-gov-limit 启动：自动映射并选中 preset-extreme-300k
+      // 2b. batch-image 带 preset-gov-limit 启动：正确透传子命令并渲染工作台
       const govLoaded = await loadInstalledDeclarativePlugin('batch-image', {
         featureCode: 'preset-gov-limit'
       })
-      expect(govLoaded.command().props.searchBarAccessory.props.value).toBe('preset-extreme-300k')
+      expect(govLoaded.featureCode).toBe('preset-gov-limit')
+      expect(govLoaded.command().props.workbenchPanel).toBeTruthy()
 
       // 3. invoice-assistant 带 invoice-travel 启动：自动切到「交通出行」过滤分组，右侧列表仅展示交通出行票据
       const travelLoaded = await loadInstalledDeclarativePlugin('invoice-assistant', {

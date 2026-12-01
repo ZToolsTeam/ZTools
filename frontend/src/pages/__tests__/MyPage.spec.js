@@ -630,8 +630,8 @@ describe('MyPage Component', () => {
       expect(router.currentRoute.value.query.manageBundled).toBe('calculator')
     })
 
-    it('插件市场分发的官方插件（kill-process）装在插件目录里，可以从“我的”页面卸载', async () => {
-      const storeOfficial = { pluginId: 'kill-process', name: '结束进程' }
+    it('插件市场分发的官方插件（process-monitor）装在插件目录里，可以从“我的”页面卸载', async () => {
+      const storeOfficial = { pluginId: 'process-monitor', name: '进程监控' }
       await mountPage({ installedPlugins: [...basePlugins, storeOfficial] })
       Modal.confirm.mockClear()
       pluginsStore.uninstallPlugin = vi.fn().mockResolvedValue({ success: true })
@@ -640,10 +640,10 @@ describe('MyPage Component', () => {
       await flushPromises()
       expect(wrapper.find('.context-menu .menu-item.danger').text()).toContain('卸载')
 
-      wrapper.vm.handleUninstallPlugin('kill-process')
+      wrapper.vm.handleUninstallPlugin('process-monitor')
       await flushPromises()
       expect(Modal.confirm).toHaveBeenCalled()
-      expect(pluginsStore.uninstallPlugin).toHaveBeenCalledWith('kill-process')
+      expect(pluginsStore.uninstallPlugin).toHaveBeenCalledWith('process-monitor')
       expect(toastSpies.toastSuccess).toHaveBeenCalledWith('插件已卸载')
     })
 

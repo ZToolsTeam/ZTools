@@ -1390,6 +1390,8 @@ export class ScriptCommandsService {
 
     const stdoutChunks: Buffer[] = []
     const stderrChunks: Buffer[] = []
+    const maxBufferBytes = 8 * 1024 * 1024
+    let totalOutputBytes = 0
 
     const cwd = metadata.currentDirectoryPath && fs.existsSync(metadata.currentDirectoryPath)
       ? metadata.currentDirectoryPath
@@ -1397,11 +1399,25 @@ export class ScriptCommandsService {
 
     const executionPromise = new Promise<{ exitCode: number | null; error?: Error }>((resolve) => {
       let child: ChildProcess
+      let settled = false
+      let limitError: Error | undefined
+
+      const settle = (result: { exitCode: number | null; error?: Error }): void => {
+        if (settled) return
+        settled = true
+        if (watchdogTimer) {
+          clearTimeout(watchdogTimer)
+          watchdogTimer = null
+        }
+        this.#activeProcesses.delete(child)
+        resolve(result)
+      }
 
       try {
         child = spawn(invocation.executable, invocation.args, {
           cwd,
           shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
           ...(invocation.useCmdEscaping && process.platform === 'win32'
             ? { windowsVerbatimArguments: true }
@@ -1414,15 +1430,44 @@ export class ScriptCommandsService {
 
       this.#activeProcesses.add(child)
 
+      // 若宿主环境仍暴露 stdin，忽略管道提前关闭引发的 EPIPE/EOF
+      child.stdin?.on('error', (err: NodeJS.ErrnoException) => {
+        if (err.code !== 'EPIPE' && err.code !== 'EOF') {
+          limitError ??= err
+        }
+      })
+
+      const appendChunk = (target: Buffer[], chunk: Buffer | string): void => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        totalOutputBytes += buf.byteLength
+        if (totalOutputBytes > maxBufferBytes) {
+          if (!limitError) {
+            limitError = new Error(`Script output exceeded maxBuffer (${maxBufferBytes} bytes)`)
+            if (child.pid) {
+              terminateProcessTree(child.pid)
+            } else {
+              try {
+                child.kill()
+              } catch (killErr: unknown) {
+                void killErr
+              }
+            }
+          }
+          settle({ exitCode: -1, error: limitError })
+          return
+        }
+        target.push(buf)
+      }
+
       if (child.stdout) {
         child.stdout.on('data', (chunk: Buffer) => {
-          stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+          appendChunk(stdoutChunks, chunk)
         })
       }
 
       if (child.stderr) {
         child.stderr.on('data', (chunk: Buffer) => {
-          stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+          appendChunk(stderrChunks, chunk)
         })
       }
 
@@ -1435,15 +1480,11 @@ export class ScriptCommandsService {
       }, timeoutMs)
 
       child.on('error', (err) => {
-        if (watchdogTimer) clearTimeout(watchdogTimer)
-        this.#activeProcesses.delete(child)
-        resolve({ exitCode: -1, error: err })
+        settle({ exitCode: -1, error: limitError ?? err })
       })
 
       child.on('close', (code) => {
-        if (watchdogTimer) clearTimeout(watchdogTimer)
-        this.#activeProcesses.delete(child)
-        resolve({ exitCode: code })
+        settle(limitError ? { exitCode: -1, error: limitError } : { exitCode: code })
       })
     })
 
@@ -1578,14 +1619,18 @@ export class ScriptCommandsService {
     packageName?: string | undefined
     description?: string | undefined
   }): Promise<{ success: boolean; scriptPath: string; command?: ScriptCommand | undefined }> {
-    const cleanTitle = String(params.title ?? '').trim()
+    // 剥离所有换行符与 Unicode 行分隔符，防止注释头逃逸并注入代码
+    const sanitizeHeaderField = (value: unknown): string =>
+      String(value ?? '').replace(/[\r\n\u2028\u2029]+/g, ' ').trim()
+
+    const cleanTitle = sanitizeHeaderField(params.title)
     if (!cleanTitle) {
       throw new Error(t('scriptCommands.error.emptyTitle'))
     }
 
     const mode: ScriptMode = params.mode && VALID_MODES.has(params.mode) ? params.mode : 'compact'
-    const packageName = String(params.packageName ?? '').trim() || 'Custom Scripts'
-    const description = String(params.description ?? '').trim() || cleanTitle
+    const packageName = sanitizeHeaderField(params.packageName) || 'Custom Scripts'
+    const description = sanitizeHeaderField(params.description) || cleanTitle
     const rawTemplate = String(params.template ?? (process.platform === 'win32' ? 'powershell' : 'bash')).trim().toLowerCase()
 
     await fsPromises.mkdir(this.#scriptsDir, { recursive: true })
@@ -1595,10 +1640,16 @@ export class ScriptCommandsService {
       .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-')
       .replace(/^-+|-+$/g, '') || `script-${Date.now()}`
 
+    // 按目标脚本语言的字面量规则安全转义反斜杠、引号与展开符号
+    const escapeShellDoubleQuoted = (value: string): string => value.replace(/([\\"$`])/g, '\\$1')
+    const escapeAppleScriptDoubleQuoted = (value: string): string => value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    const escapePowerShellDoubleQuoted = (value: string): string =>
+      value.replace(/`/g, '``').replace(/"/g, '`"').replace(/\$/g, '`$')
+
     let ext = '.sh'
     let shebang = '#!/bin/bash'
     let commentPrefix = '#'
-    let sampleBody = `echo "Hello from ${cleanTitle.replace(/"/g, '\\"')}"`
+    let sampleBody = `echo "Hello from ${escapeShellDoubleQuoted(cleanTitle)}"`
 
     switch (rawTemplate) {
       case 'zsh':
@@ -1609,13 +1660,13 @@ export class ScriptCommandsService {
       case 'osascript':
         ext = '.applescript'
         shebang = '#!/usr/bin/osascript'
-        sampleBody = `return "Hello from ${cleanTitle.replace(/"/g, '\\"')}"`
+        sampleBody = `return "Hello from ${escapeAppleScriptDoubleQuoted(cleanTitle)}"`
         break
       case 'python':
       case 'py':
         ext = '.py'
         shebang = '#!/usr/bin/env python3'
-        sampleBody = `print("Hello from ${cleanTitle.replace(/"/g, '\\"')}")`
+        sampleBody = `print(${JSON.stringify(`Hello from ${cleanTitle}`)})`
         break
       case 'node':
       case 'js':
@@ -1623,13 +1674,13 @@ export class ScriptCommandsService {
         ext = '.mjs'
         shebang = '#!/usr/bin/env node'
         commentPrefix = '//'
-        sampleBody = `console.log("Hello from ${cleanTitle.replace(/"/g, '\\"')}")`
+        sampleBody = `console.log(${JSON.stringify(`Hello from ${cleanTitle}`)})`
         break
       case 'powershell':
       case 'ps1':
         ext = '.ps1'
         shebang = ''
-        sampleBody = `Write-Output "Hello from ${cleanTitle.replace(/"/g, '`"')}"`
+        sampleBody = `Write-Output "Hello from ${escapePowerShellDoubleQuoted(cleanTitle)}"`
         break
       default:
         ext = '.sh'
@@ -1656,7 +1707,9 @@ export class ScriptCommandsService {
 
     await fsPromises.writeFile(scriptPath, lines.join('\n'), { encoding: 'utf8', mode: 0o755 })
     if (process.platform !== 'win32') {
-      await fsPromises.chmod(scriptPath, 0o755).catch(() => {})
+      await fsPromises.chmod(scriptPath, 0o755).catch((chmodErr) => {
+        console.warn('[ScriptCommandsService] Failed to chmod created script:', chmodErr)
+      })
     }
 
     // 信任用户自身新建的脚本并重新扫描

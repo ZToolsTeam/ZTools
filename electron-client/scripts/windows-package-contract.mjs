@@ -15,7 +15,25 @@ export const WINDOWS_TARGET = Object.freeze({
 
 export const WINDOWS_ELECTRON_VERSION = '43.4.1'
 export const WINDOWS_CLASSIC_LEVEL_VERSION = '3.0.0'
+export const WINDOWS_NAPI_RS_CANVAS_VERSION = '1.2.1'
+export const WINDOWS_PDFJS_DIST_VERSION = '4.10.38'
 export const WINDOWS_ONNXRUNTIME_WEB_VERSION = ONNXRUNTIME_WEB_VERSION
+/** @napi-rs/canvas 需将 .node 原生绑定与同目录 icudtl.dat 一并解包到 app.asar.unpacked */
+export const NAPI_RS_CANVAS_UNPACK_DIR = '**/node_modules/@napi-rs/canvas*'
+export const WINDOWS_CLASSIC_LEVEL_ASAR_ENTRY = '/node_modules/classic-level/prebuilds/win32-x64/classic-level.node'
+export const WINDOWS_CANVAS_ASAR_ENTRY = '/node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node'
+/** Windows 产物允许存在的精确 x64 原生 .node 白名单（相对于 resources 目录） */
+export const WINDOWS_EXPECTED_UNPACKED_NATIVE_BINDINGS = Object.freeze([
+  '/app.asar.unpacked/node_modules/classic-level/prebuilds/win32-x64/classic-level.node',
+  '/app.asar.unpacked/node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node'
+])
+/** @napi-rs/canvas Windows x64 原生绑定同目录必需的 ICU 数据文件 */
+export const WINDOWS_CANVAS_ICU_RELATIVE_PATH =
+  'resources/app.asar.unpacked/node_modules/@napi-rs/canvas-win32-x64-msvc/icudtl.dat'
+/** 防御性拦截 pdfjs-dist 下嵌套旧版 @napi-rs 依赖的匹配模式 */
+export const FORBIDDEN_NESTED_PDFJS_NAPI_RS_PATTERN = /^\/node_modules\/pdfjs-dist\/node_modules\/@napi-rs(?:\/|$)/i
+/** 防御性拦截非 win32-x64-msvc 平台的 @napi-rs/canvas-* 子包 */
+export const FORBIDDEN_WINDOWS_CANVAS_PLATFORM_PATTERN = /^\/node_modules\/@napi-rs\/canvas-(?!win32-x64-msvc(?:\/|$))/i
 /** 识别模型复制到应用目录 resources/ocr（文件名与 fetch-ocr-models.mjs 一致） */
 export const OCR_MODEL_RESOURCE_DIRECTORY = 'resources/ocr'
 const PATH_ACCESS_BROKER_NAME = 'ZToolsPathAccessBroker.exe'
@@ -24,7 +42,9 @@ const PATH_ACCESS_BROKER_RESOURCE_PATH = 'resources/native/ZToolsPathAccessBroke
 export const WINDOWS_NATIVE_SIDECARS = Object.freeze([
   'ztools-indexer.exe',
   'ztools-uiaccess.exe',
-  'ztools-uiaccess-standard.exe'
+  'ztools-uiaccess-standard.exe',
+  'ztools-win-helper.exe',
+  'ztools-input-lock.exe'
 ])
 export const NATIVE_TRUST_RESOURCE_FILES = Object.freeze([
   'native-trust-public-keys.json',
@@ -218,11 +238,18 @@ const ignoredWindowsPackagingPaths = [
   /\.(?:exp|ilk|lib|map|obj|pdb)$/i,
   /^\/\.git(?:\/|$)/,
   /^\/node_modules\/\.package-lock\.json$/,
+  // file:.. 依赖把父仓库接进 node_modules/ztools。运行时没有 require('ztools')，
+  // 整仓拷贝会带上测试目录里的断开联接，并让安装包包含内部仓库。
+  /^\/node_modules\/ztools\/./,
   /^\/node_modules\/(?:.*\/)?tests?(?:\/|$)/,
   /^\/node_modules\/(?:.*\/)?(?:AUTHORS|CHANGELOG|README|SECURITY|UPGRADING)\.md$/i,
   /^\/node_modules\/classic-level\/deps(?:\/|$)/,
   /^\/node_modules\/.*\.(?:c|cc|cpp|h|hpp|gyp|d\.ts)$/,
   /^\/node_modules\/classic-level\/prebuilds\/(?!win32-x64(?:\/|$))/,
+  // 防御性排除 pdfjs-dist 下嵌套旧版 @napi-rs，避免混入旧版 Skia
+  /^\/node_modules\/pdfjs-dist\/node_modules\/@napi-rs(?:\/|$)/,
+  // 排除非 win32-x64-msvc 平台的 @napi-rs/canvas-* 平台子包误入 Windows 产物
+  /^\/node_modules\/@napi-rs\/canvas-(?!win32-x64-msvc(?:\/|$))/,
   ...ONNXRUNTIME_WEB_IGNORED_PATHS
 ]
 
@@ -247,8 +274,8 @@ export function createWindowsPackagerOptions({ clientRoot, outputRoot, applicati
     arch: WINDOWS_TARGET.arch,
     electronVersion: WINDOWS_ELECTRON_VERSION,
     icon: applicationIcon,
-    // onnxruntime-web 的工作线程要从真实文件加载 wasm 运行时，整个目录解到 asar 外
-    asar: { unpack: '**/{.**,**}/**/*.node', unpackDir: `{**/node_modules/exiftool-vendored.*,${ONNXRUNTIME_WEB_UNPACK_DIR}}` },
+    // onnxruntime-web 的工作线程要从真实文件加载 wasm 运行时，@napi-rs/canvas 需将 .node 与同目录 icudtl.dat 一并解到 asar 外
+    asar: { unpack: '**/{.**,**}/**/*.node', unpackDir: `{**/node_modules/exiftool-vendored.*,${ONNXRUNTIME_WEB_UNPACK_DIR},${NAPI_RS_CANVAS_UNPACK_DIR}}` },
     afterPrune: [pruneOnnxRuntimeDependencies],
     overwrite: false,
     prune: true,
@@ -299,11 +326,13 @@ export function createWindowsApplicationManifest({
       { name: 'classic-level', version: WINDOWS_CLASSIC_LEVEL_VERSION, arch: 'x64' },
       { name: 'ZToolsNativeHost32', protocolVersion: 1, arch: 'ia32' },
       { name: 'ZToolsService', protocolVersion: 1, arch: 'ia32' },
-      pathAccessBrokerDependency
+      pathAccessBrokerDependency,
+      { name: '@napi-rs/canvas', version: WINDOWS_NAPI_RS_CANVAS_VERSION, arch: 'x64' }
     ],
     runtimeDependencies: [
       { name: 'yauzl', version: '3.4.0' },
-      { name: 'onnxruntime-web', version: WINDOWS_ONNXRUNTIME_WEB_VERSION }
+      { name: 'onnxruntime-web', version: WINDOWS_ONNXRUNTIME_WEB_VERSION },
+      { name: 'pdfjs-dist', version: WINDOWS_PDFJS_DIST_VERSION }
     ]
   }
 }
@@ -439,4 +468,100 @@ export function verifyWindowsNativeSidecars({ applicationRoot, sidecarFilesByNam
     verified.push(resolved)
   }
   return verified
+}
+
+/**
+ * 校验 Windows 产物中 ASAR 与 app.asar.unpacked 的原生 .node 白名单、PE x64 架构、
+ * 同目录 icudtl.dat 非空存在性，并硬断言无 pdfjs-dist/node_modules/@napi-rs 嵌套残留。
+ */
+export function verifyWindowsNativeNodeBindings({
+  applicationRoot,
+  nativeFiles,
+  asarEntries,
+  fsApi = fs
+}) {
+  if (!Array.isArray(nativeFiles)) {
+    throw new Error('nativeFiles 必须为数组')
+  }
+  if (!Array.isArray(asarEntries)) {
+    throw new Error('asarEntries 必须为数组')
+  }
+
+  // 硬断言 ASAR 中绝不包含 pdfjs-dist 嵌套的旧版 @napi-rs 或非 win32-x64-msvc 平台子包
+  const forbiddenAsarNested = asarEntries.find((entry) => FORBIDDEN_NESTED_PDFJS_NAPI_RS_PATTERN.test(entry))
+  if (forbiddenAsarNested) {
+    throw new Error(`ASAR 包含禁止的嵌套依赖 pdfjs-dist/node_modules/@napi-rs: ${forbiddenAsarNested}`)
+  }
+  const forbiddenAsarPlatform = asarEntries.find((entry) => FORBIDDEN_WINDOWS_CANVAS_PLATFORM_PATTERN.test(entry))
+  if (forbiddenAsarPlatform) {
+    throw new Error(`ASAR 包含非 win32-x64-msvc 平台的 @napi-rs/canvas 子包: ${forbiddenAsarPlatform}`)
+  }
+
+  // 校验 ASAR 条目中两枚预期 x64 原生绑定均精确存在 1 份
+  if (asarEntries.filter((entry) => entry === WINDOWS_CLASSIC_LEVEL_ASAR_ENTRY).length !== 1) {
+    throw new Error('ASAR 中 classic-level x64 native binding 数量无效')
+  }
+  if (asarEntries.filter((entry) => entry === WINDOWS_CANVAS_ASAR_ENTRY).length !== 1) {
+    throw new Error('ASAR 中 @napi-rs/canvas win32-x64-msvc native binding 数量无效')
+  }
+
+  // 硬断言解包目录与扫描到的 .node 路径均不含 pdfjs-dist/node_modules/@napi-rs
+  const nestedUnpackedDir = path.resolve(
+    applicationRoot,
+    'resources',
+    'app.asar.unpacked',
+    'node_modules',
+    'pdfjs-dist',
+    'node_modules',
+    '@napi-rs'
+  )
+  if (fsApi.existsSync(nestedUnpackedDir)) {
+    throw new Error(`产物解包目录包含禁止的嵌套依赖 pdfjs-dist/node_modules/@napi-rs: ${nestedUnpackedDir}`)
+  }
+  const normalizedNativeFiles = nativeFiles.map((file) => ({
+    raw: file,
+    normalized: file.replaceAll('\\', '/')
+  }))
+  const forbiddenNativeFile = normalizedNativeFiles.find(({ normalized }) =>
+    /(?:^|\/)pdfjs-dist\/node_modules\/@napi-rs(?:\/|$)/i.test(normalized)
+  )
+  if (forbiddenNativeFile) {
+    throw new Error(`产物包含禁止的嵌套原生绑定 pdfjs-dist/node_modules/@napi-rs: ${forbiddenNativeFile.raw}`)
+  }
+
+  // 精确白名单校验 2 枚预期 x64 原生 .node（数量、路径、受控普通文件与 PE x64 架构）
+  if (normalizedNativeFiles.length !== WINDOWS_EXPECTED_UNPACKED_NATIVE_BINDINGS.length) {
+    throw new Error(
+      `ASAR 解包目录中的 .node 数量无效（预期 ${WINDOWS_EXPECTED_UNPACKED_NATIVE_BINDINGS.length}，实际 ${normalizedNativeFiles.length}）: ` +
+      normalizedNativeFiles.map(({ raw }) => raw).join(', ')
+    )
+  }
+
+  const verifiedNativeFiles = []
+  for (const expectedSuffix of WINDOWS_EXPECTED_UNPACKED_NATIVE_BINDINGS) {
+    const expectedAbsolute = path.resolve(applicationRoot, 'resources', ...expectedSuffix.slice(1).split('/'))
+    const matched = normalizedNativeFiles.filter(
+      ({ raw, normalized }) => normalized.endsWith(expectedSuffix) && samePath(raw, expectedAbsolute)
+    )
+    if (matched.length !== 1) {
+      throw new Error(`ASAR 解包目录缺少或重复预期原生绑定: ${expectedSuffix}`)
+    }
+    const resolved = assertControlledPath(fsApi, expectedAbsolute, 'file', `原生绑定 ${path.basename(expectedAbsolute)}`)
+    assertPeMachine(resolved, PE_MACHINE_X64, path.basename(expectedAbsolute))
+    verifiedNativeFiles.push(resolved)
+  }
+
+  // 校验同目录 icudtl.dat 必须存在、为受控普通文件且非空
+  const icuPath = path.resolve(applicationRoot, ...WINDOWS_CANVAS_ICU_RELATIVE_PATH.split('/'))
+  const resolvedIcuPath = assertControlledPath(fsApi, icuPath, 'file', '@napi-rs/canvas icudtl.dat')
+  const icuStats = fsApi.statSync(resolvedIcuPath)
+  if (icuStats.size <= 0) {
+    throw new Error(`@napi-rs/canvas icudtl.dat 不能为空文件: ${resolvedIcuPath}`)
+  }
+
+  return {
+    nativeFiles: verifiedNativeFiles,
+    icuDataPath: resolvedIcuPath,
+    icuDataSize: icuStats.size
+  }
 }

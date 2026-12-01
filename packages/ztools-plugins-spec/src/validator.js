@@ -52,8 +52,17 @@ export const PERMISSIONS = [
 export const TOOL_CAPABILITY_IDS = Object.freeze([
   'media.probe',
   'media.transcode',
+  'media.capture',
   'download.stream',
-  'download.transfer'
+  'download.transfer',
+  'archive.list',
+  'archive.extract',
+  'archive.create',
+  'document.pdf.inspect',
+  'document.pdf.transform',
+  'document.pdf.render',
+  'image.inspect',
+  'image.process'
 ])
 
 export const TOOL_CAPABILITY_ID_SET = new Set(TOOL_CAPABILITY_IDS)
@@ -443,13 +452,13 @@ export function validatePluginManifest(manifest, options = {}) {
     }
   }
 
-  // 8. entry 校验
+  // 8. entry 校验（已下架墓碑条目仅保留 plugin.json，豁免磁盘文件存在性检查，仍校验路径格式）
   if (manifest.entry !== undefined) {
     if (typeof manifest.entry !== 'string') {
       errors.push('entry must be a string')
     } else if (!SAFE_ENTRY_REGEX.test(manifest.entry)) {
       errors.push(`Invalid entry path: "${manifest.entry}" (must be a safe relative path ending in .html, .js, or .mjs; path traversal is disallowed)`)
-    } else if (options.baseDir) {
+    } else if (options.baseDir && manifest.revoked !== true) {
       const resolvedEntry = path.resolve(options.baseDir, manifest.entry)
       if (!fs.existsSync(resolvedEntry)) {
         errors.push(`entry file does not exist: ${manifest.entry}`)
@@ -457,13 +466,13 @@ export function validatePluginManifest(manifest, options = {}) {
     }
   }
 
-  // 9. icon 校验
+  // 9. icon 校验（已下架墓碑条目同上，豁免磁盘文件存在性检查，仍校验路径格式）
   if (manifest.icon !== undefined) {
     if (typeof manifest.icon !== 'string') {
       errors.push('icon must be a string')
     } else if (!SAFE_ICON_REGEX.test(manifest.icon)) {
       errors.push(`Invalid icon path: "${manifest.icon}" (must be a relative path ending in .png, .svg, .jpg, .jpeg, .webp, or .ico)`)
-    } else if (options.baseDir) {
+    } else if (options.baseDir && manifest.revoked !== true) {
       const resolvedIcon = path.resolve(options.baseDir, manifest.icon)
       if (!fs.existsSync(resolvedIcon)) {
         errors.push(`icon file does not exist: ${manifest.icon}`)

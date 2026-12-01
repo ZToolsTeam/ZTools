@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import test from 'node:test'
-import { inspectMacosFile, main, verifyMacosUniversalBundle } from '../../scripts/verify-macos-universal.mjs'
+import { inspectMacosFile, MACOS_CANVAS_UNIVERSAL_ADDON, main, verifyMacosUniversalBundle } from '../../scripts/verify-macos-universal.mjs'
 
 function stats(kind) {
   return {
@@ -110,7 +110,7 @@ function createVirtualFs() {
   return { fsApi, addDirectory, addFile, addSymlink }
 }
 
-function makeApp({ framework = false } = {}) {
+function makeApp({ framework = false, canvasUniversal = true } = {}) {
   const virtual = createVirtualFs()
   const root = path.resolve(process.cwd(), '__UniversalAuditFixture__.app')
   const contents = path.join(root, 'Contents')
@@ -120,6 +120,13 @@ function makeApp({ framework = false } = {}) {
   virtual.addDirectory(contents)
   virtual.addDirectory(macos)
   virtual.addFile(executable)
+
+  let canvasAddon
+  if (canvasUniversal) {
+    canvasAddon = path.join(root, ...MACOS_CANVAS_UNIVERSAL_ADDON.split('/'))
+    virtual.addDirectory(path.dirname(canvasAddon))
+    virtual.addFile(canvasAddon)
+  }
 
   let frameworkBinary
   if (framework) {
@@ -137,7 +144,7 @@ function makeApp({ framework = false } = {}) {
     virtual.addSymlink(path.join(frameworkRoot, 'Electron Framework'), path.join('Versions', 'Current', 'Electron Framework'))
   }
 
-  return { ...virtual, root, executable, frameworkBinary }
+  return { ...virtual, root, executable, frameworkBinary, canvasAddon }
 }
 
 function fatInspector(inspected = []) {
@@ -156,10 +163,11 @@ test('accepts a universal app and deduplicates an internal versioned framework s
     inspectFile: fatInspector(inspected),
   })
 
-  assert.equal(result.machoFiles.length, 2)
-  assert.equal(result.scannedRegularFiles, 2)
-  assert.equal(inspected.length, 2)
+  assert.equal(result.machoFiles.length, 3)
+  assert.equal(result.scannedRegularFiles, 3)
+  assert.equal(inspected.length, 3)
   assert.ok(inspected.includes(app.frameworkBinary))
+  assert.ok(inspected.includes(app.canvasAddon))
   assert.ok(result.machoFiles.every((file) => !path.isAbsolute(file)))
   assert.equal(result.nativeHostMode, 'disabled')
   assert.equal(result.nativeHostAvailable, false)
@@ -177,7 +185,7 @@ test('inspects dylib, node, and extensionless files without relying on filename 
   app.addFile(dylib)
   app.addFile(nodeAddon)
   app.addFile(opaque)
-  const machoPaths = new Set([app.executable, dylib, nodeAddon, opaque])
+  const machoPaths = new Set([app.executable, app.canvasAddon, dylib, nodeAddon, opaque])
   const result = verifyMacosUniversalBundle({
     bundlePath: app.root,
     fsApi: app.fsApi,
@@ -188,10 +196,11 @@ test('inspects dylib, node, and extensionless files without relying on filename 
     },
   })
 
-  assert.equal(result.machoFiles.length, 4)
+  assert.equal(result.machoFiles.length, 5)
   assert.ok(result.machoFiles.includes(path.join('Contents', 'Frameworks', 'libsample.dylib')))
   assert.ok(result.machoFiles.includes(path.join('Contents', 'Resources', 'addon.node')))
   assert.ok(result.machoFiles.includes(path.join('Contents', 'Resources', 'binary-payload')))
+  assert.ok(result.machoFiles.includes(path.join(...MACOS_CANVAS_UNIVERSAL_ADDON.split('/'))))
 })
 
 test('rejects a thin Mach-O and names its bundle-relative path', () => {
@@ -297,8 +306,8 @@ test('checks App minimum OS and both slices of every required Mach-O', () => {
     inspectDeployment: (file, architecture) => { inspected.push([file, architecture]); return architecture === 'arm64' ? '12.0' : '10.15' }
   })
   assert.equal(result.minimumOs, '12.0')
-  assert.equal(inspected.length, 4)
-  for (const file of [app.executable, app.frameworkBinary]) {
+  assert.equal(inspected.length, 6)
+  for (const file of [app.executable, app.frameworkBinary, app.canvasAddon]) {
     assert.ok(inspected.some(([f, arch]) => f === file && arch === 'arm64'))
     assert.ok(inspected.some(([f, arch]) => f === file && arch === 'x86_64'))
   }
@@ -376,4 +385,92 @@ test('rejects partial or declared-enabled Mac NativeHost groups as incomplete', 
     fsApi: declared.fsApi,
     inspectFile: fatInspector()
   }), /MAC_NATIVE_GROUP_INCOMPLETE_UNAVAILABLE/)
+})
+
+test('[破坏性] 校验 skia.darwin-universal.node 存在性与双切片，并拦截 pdfjs-dist 嵌套 @napi-rs 及单架构子包残留', () => {
+  // 1. 缺少 skia.darwin-universal.node 拒绝
+  const missingCanvas = makeApp({ canvasUniversal: false })
+  assert.throws(() => verifyMacosUniversalBundle({
+    bundlePath: missingCanvas.root,
+    fsApi: missingCanvas.fsApi,
+    inspectFile: fatInspector()
+  }), /缺少 @napi-rs\/canvas macOS Universal native addon/)
+
+  // 2. skia.darwin-universal.node 非 Mach-O 伪造文件拒绝
+  const fakeCanvas = makeApp()
+  assert.throws(() => verifyMacosUniversalBundle({
+    bundlePath: fakeCanvas.root,
+    fsApi: fakeCanvas.fsApi,
+    inspectFile(filePath) {
+      return filePath === fakeCanvas.executable
+        ? { kind: 'macho', architectures: ['arm64', 'x86_64'] }
+        : { kind: 'other' }
+    }
+  }), /未通过 Mach-O 双切片验证/)
+
+  // 3. bundle 目录包含 pdfjs-dist/node_modules/@napi-rs 嵌套残留拒绝
+  const nestedBundle = makeApp()
+  const nestedPath = path.join(
+    nestedBundle.root,
+    'Contents',
+    'Resources',
+    'app.asar.unpacked',
+    'node_modules',
+    'pdfjs-dist',
+    'node_modules',
+    '@napi-rs',
+    'canvas',
+    'index.js'
+  )
+  nestedBundle.addDirectory(path.dirname(nestedPath))
+  nestedBundle.addFile(nestedPath, 'legacy')
+  assert.throws(() => verifyMacosUniversalBundle({
+    bundlePath: nestedBundle.root,
+    fsApi: nestedBundle.fsApi,
+    inspectFile(filePath) {
+      return filePath === nestedBundle.executable || filePath === nestedBundle.canvasAddon
+        ? { kind: 'macho', architectures: ['arm64', 'x86_64'] }
+        : { kind: 'other' }
+    }
+  }), /pdfjs-dist\/node_modules\/@napi-rs/)
+
+  // 4. app.asar 内部包含 pdfjs-dist/node_modules/@napi-rs 嵌套残留拒绝
+  const nestedAsarBundle = makeApp()
+  const asarPath = path.join(nestedAsarBundle.root, 'Contents', 'Resources', 'app.asar')
+  nestedAsarBundle.addDirectory(path.dirname(asarPath))
+  nestedAsarBundle.addFile(asarPath, 'asar-fixture')
+  assert.throws(() => verifyMacosUniversalBundle({
+    bundlePath: nestedAsarBundle.root,
+    fsApi: nestedAsarBundle.fsApi,
+    inspectFile(filePath) {
+      return filePath === nestedAsarBundle.executable || filePath === nestedAsarBundle.canvasAddon
+        ? { kind: 'macho', architectures: ['arm64', 'x86_64'] }
+        : { kind: 'other' }
+    },
+    listAsarEntries: () => ['/package.json', '/node_modules/pdfjs-dist/node_modules/@napi-rs/canvas/index.js']
+  }), /app\.asar 包含禁止的嵌套依赖 pdfjs-dist\/node_modules\/@napi-rs/)
+
+  // 5. bundle 目录残留单架构 @napi-rs/canvas-darwin-x64 子包拒绝
+  const singleArchBundle = makeApp()
+  const singleArchFile = path.join(
+    singleArchBundle.root,
+    'Contents',
+    'Resources',
+    'app.asar.unpacked',
+    'node_modules',
+    '@napi-rs',
+    'canvas-darwin-x64',
+    'package.json'
+  )
+  singleArchBundle.addDirectory(path.dirname(singleArchFile))
+  singleArchBundle.addFile(singleArchFile, '{}')
+  assert.throws(() => verifyMacosUniversalBundle({
+    bundlePath: singleArchBundle.root,
+    fsApi: singleArchBundle.fsApi,
+    inspectFile(filePath) {
+      return filePath === singleArchBundle.executable || filePath === singleArchBundle.canvasAddon
+        ? { kind: 'macho', architectures: ['arm64', 'x86_64'] }
+        : { kind: 'other' }
+    }
+  }), /单架构 @napi-rs\/canvas 子包残留/)
 })

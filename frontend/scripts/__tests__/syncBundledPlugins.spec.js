@@ -325,4 +325,56 @@ describe('sync-bundled-plugins.mjs', () => {
     const crlfSize = generatedConfig(ws.frontend).plugins[0].size
     expect(crlfSize).toBe(lfSize)
   })
+
+  it('plugins 缺失 dist/ 时：--ensure 与 --check 均自动按需编译；源码改动未同步时 --check 精准拦截', (context) => {
+    const repoRoot = path.resolve(path.dirname(SCRIPT), '../..')
+    const realBuildScript = path.join(repoRoot, 'plugins/scripts/build-declarative.mjs')
+    if (!fs.existsSync(realBuildScript)) {
+      context.skip('当前仓库不含 plugins/scripts/build-declarative.mjs，跳过源码自动编译验证')
+    }
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-sync-autobuild-')))
+    tmpDirs.push(base)
+    const frontend = path.join(base, 'frontend')
+    const plugins = path.join(base, 'plugins')
+    // 借用当前仓库的 node_modules 工具链：将 build-declarative.mjs 链接进临时 plugins/scripts，并把 searchRoots 指向当前仓库
+    write(frontend, 'scripts/sync-bundled-plugins.mjs', fs.readFileSync(SCRIPT))
+    write(frontend, 'src/config/bundledPlugins.json', JSON.stringify({ ids: ['demo'] }, null, 2) + '\n')
+    const buildWrapper =
+      `import { buildDeclarativePlugins as realBuild } from ${JSON.stringify(new URL(`file:///${realBuildScript.replace(/\\/g, '/')}`).href)}\n` +
+      `export function buildDeclarativePlugins(opts) {\n` +
+      `  return realBuild({ ...opts, searchRoots: [${JSON.stringify(repoRoot)}] })\n` +
+      `}\n`
+    write(plugins, 'scripts/build-declarative.mjs', buildWrapper)
+    write(plugins, 'demo/plugin.json', JSON.stringify({ id: 'demo', name: 'Demo', version: '1.0.0', author: 'ZTools Team', entry: 'dist/index.js' }) + '\n')
+    write(plugins, 'demo/icon.svg', '<svg/>\n')
+    write(plugins, 'demo/tsconfig.json', JSON.stringify({
+      compilerOptions: { target: 'ES2022', module: 'ES2022', moduleResolution: 'bundler', strict: true, skipLibCheck: true, outDir: './dist', rootDir: './src' },
+      include: ['src/**/*']
+    }, null, 2))
+    write(plugins, 'demo/src/index.ts', 'export const tag = "v1"\nexport default () => tag\n')
+    write(plugins, 'calculator/dist/calculator-engine.js', `${ENGINE_IMPORT}\nexport const evaluate = () => 0\n`)
+
+    // 初始没有 dist/，--ensure 自动编译并同步
+    expect(fs.existsSync(path.join(plugins, 'demo/dist/index.js'))).toBe(false)
+    const ensureRes = sync(frontend, '--ensure')
+    expect(ensureRes.status, ensureRes.stderr).toBe(0)
+    expect(fs.existsSync(path.join(plugins, 'demo/dist/index.js'))).toBe(true)
+    expect(fs.readFileSync(path.join(frontend, 'public/bundled-plugins/demo/dist/index.js'), 'utf8')).toContain('v1')
+
+    // 模拟全新克隆删除 plugins/demo/dist 后直接 --check：自动重编并通过校验，不改写 frontend 产物
+    fs.rmSync(path.join(plugins, 'demo/dist'), { recursive: true, force: true })
+    const checkAfterClean = sync(frontend, '--check')
+    expect(checkAfterClean.status, checkAfterClean.stderr).toBe(0)
+    expect(fs.existsSync(path.join(plugins, 'demo/dist/index.js'))).toBe(true)
+
+    // 故障拦截：改了 plugins/demo/src/index.ts 但未同步到 frontend，--check 必须自动重编并报不一致
+    const srcFile = path.join(plugins, 'demo/src/index.ts')
+    write(plugins, 'demo/src/index.ts', 'export const tag = "v2"\nexport default () => tag\n')
+    const future = new Date(Date.now() + 2000)
+    fs.utimesSync(srcFile, future, future)
+    const checkDrift = sync(frontend, '--check')
+    expect(checkDrift.status).toBe(1)
+    expect(checkDrift.stderr).toContain('不一致：demo/dist/index.js')
+    expect(fs.readFileSync(path.join(frontend, 'public/bundled-plugins/demo/dist/index.js'), 'utf8')).toContain('v1')
+  })
 })

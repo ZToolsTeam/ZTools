@@ -19,7 +19,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   extractP256RawPublicKeyHex,
   inspectPeFile,
@@ -598,7 +598,8 @@ function writeFileIfDifferent(filePath, content) {
 
 /**
  * 将仓库 plugins/ 中的有效插件增量同步至 .ztools-dev/DataV2/Plugins/。
- * - 默认包含草稿插件，自动跳过无 plugin.json 目录（scripts/shared）与 revoked 下架占位插件；
+ * - 默认包含草稿插件与具备编译入口的下架插件（保留 plugin.json 中的 revoked 标记供测试模式展示下架标识）；
+ *   自动跳过无 plugin.json 目录（scripts/shared）与无入口的纯占位目录；
  * - Windows 本地存在 DLLPlugins/<id>/native-release.json、已编译产物与可用私钥时，
  *   按正式发布包同构合入 lib/ 二进制与沙盒版 plugin.json，并签发真实 ECDSA P-256 native-trust.json/.sig；
  * - 开源仓无 DLLPlugins/ 或未配置私钥时优雅跳过原生合包，不影响纯声明式插件运行。
@@ -611,6 +612,7 @@ export function syncDevPlugins({
   dllOutputsDir,
   devTrustRoot,
   includeDrafts = true,
+  includeRevoked = true,
   syncNativePlugins = true,
   pluginFilter = null,
   platform = process.platform,
@@ -637,6 +639,7 @@ export function syncDevPlugins({
       unchangedPlugins: 0,
       updatedPlugins: 0,
       draftCount: 0,
+      revokedCount: 0,
       nativePlugins: [],
       updatedNativePlugins: [],
       cachedNativePlugins: [],
@@ -702,6 +705,7 @@ export function syncDevPlugins({
   let updatedPlugins = 0
   let unchangedPlugins = 0
   let draftCount = 0
+  let revokedCount = 0
   const nativePlugins = []
   const updatedNativePlugins = []
   const cachedNativePlugins = []
@@ -728,7 +732,7 @@ export function syncDevPlugins({
 
     const pluginId = typeof manifest?.id === 'string' && manifest.id.trim() ? manifest.id.trim() : entry.name
     if (!SAFE_SEGMENT_RE.test(pluginId)) continue
-    if (manifest.revoked === true) {
+    if (!includeRevoked && manifest.revoked === true) {
       skippedRevoked.push(pluginId)
       continue
     }
@@ -750,6 +754,7 @@ export function syncDevPlugins({
 
     totalPlugins += 1
     if (manifest.draft === true) draftCount += 1
+    if (manifest.revoked === true) revokedCount += 1
 
     const pluginDstDir = path.join(dstRoot, pluginId)
     const files = collectRuntimePluginFiles(pluginSrcDir)
@@ -911,7 +916,7 @@ export function syncDevPlugins({
       ? `，原生 DLL 签发 ${nativePlugins.length} 款（更新 ${updatedNativePlugins.length}，缓存 ${cachedNativePlugins.length}）`
       : ''
   log(
-    `🔌 [dev-sync] 插件同步完成: 共 ${totalPlugins} 款（含草稿 ${draftCount} 款，更新 ${updatedPlugins} 款，跳过无变更 ${unchangedPlugins} 款，复制 ${copiedFiles} 个文件${nativeSummary}）`
+    `🔌 [dev-sync] 插件同步完成: 共 ${totalPlugins} 款（含草稿 ${draftCount} 款，含下架 ${revokedCount} 款，更新 ${updatedPlugins} 款，跳过无变更 ${unchangedPlugins} 款，复制 ${copiedFiles} 个文件${nativeSummary}）`
   )
 
   return {
@@ -921,6 +926,7 @@ export function syncDevPlugins({
     updatedPlugins,
     unchangedPlugins,
     draftCount,
+    revokedCount,
     nativePlugins,
     updatedNativePlugins,
     cachedNativePlugins,
@@ -1384,13 +1390,99 @@ export function resetDevSandbox({ rootDir = DEFAULT_ROOT_DIR, log = console.log 
   return { removed: true, sandboxRoot: paths.sandboxRoot }
 }
 
+/**
+ * 在同步插件到开发沙盒前，按需增量编译 plugins/ 中符合筛选条件且具备源码配置的声明式插件
+ */
+export async function ensureDevPluginsBuilt({
+  rootDir = DEFAULT_ROOT_DIR,
+  includeDrafts = true,
+  includeRevoked = true,
+  forceBuild = false,
+  pluginFilter = null,
+  log = console.log,
+  warn = console.warn
+} = {}) {
+  const pluginsRoot = path.join(path.resolve(rootDir), 'plugins')
+  const buildScript = path.join(pluginsRoot, 'scripts', 'build-declarative.mjs')
+  if (!fs.existsSync(pluginsRoot) || !fs.existsSync(buildScript)) {
+    return { skipped: true, built: [] }
+  }
+
+  const filterSet = Array.isArray(pluginFilter) && pluginFilter.length > 0
+    ? new Set(pluginFilter.map((id) => String(id).trim().toLowerCase()).filter(Boolean))
+    : null
+
+  const buildableIds = []
+  for (const entry of fs.readdirSync(pluginsRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.isSymbolicLink() || entry.name.startsWith('.')) continue
+    const pluginDir = path.join(pluginsRoot, entry.name)
+    const manifestPath = path.join(pluginDir, 'plugin.json')
+    if (
+      !fs.existsSync(manifestPath) ||
+      !fs.existsSync(path.join(pluginDir, 'tsconfig.json')) ||
+      !fs.existsSync(path.join(pluginDir, 'src'))
+    ) {
+      continue
+    }
+    let manifest
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+    } catch {
+      continue
+    }
+    if (!includeRevoked && manifest.revoked === true) continue
+    if (!includeDrafts && manifest.draft === true) continue
+    const pluginId = typeof manifest?.id === 'string' && manifest.id.trim() ? manifest.id.trim() : entry.name
+    if (filterSet && !filterSet.has(pluginId.toLowerCase()) && !filterSet.has(entry.name.toLowerCase())) {
+      continue
+    }
+    buildableIds.push(entry.name)
+  }
+
+  if (buildableIds.length === 0) {
+    return { skipped: true, built: [] }
+  }
+
+  // 确保 @ztools/declarative-ui SDK 类型声明已就绪
+  const sdkEnsureScript = path.join(path.resolve(rootDir), 'packages', 'declarative-ui', 'scripts', 'ensure-dist.mjs')
+  if (fs.existsSync(sdkEnsureScript)) {
+    const { ensureDist } = await import(pathToFileURL(sdkEnsureScript).href)
+    ensureDist({
+      root: path.join(path.resolve(rootDir), 'packages', 'declarative-ui'),
+      repo: path.resolve(rootDir),
+      log
+    })
+  }
+
+  const { buildDeclarativePlugins } = await import(pathToFileURL(buildScript).href)
+  const summary = await buildDeclarativePlugins({
+    ids: buildableIds.sort(),
+    pluginsRoot,
+    ensure: !forceBuild,
+    includeRevoked,
+    quiet: true,
+    log,
+    errorLog: warn
+  })
+  if (!summary.ok) {
+    throw new Error(`开发沙盒同步前自动编译声明式插件失败：${summary.failed.join(', ')}`)
+  }
+  if (summary.built.length > 0) {
+    log(`🔨 [dev-sync] 已${forceBuild ? '全量' : '增量'}编译 ${summary.built.length} 个声明式插件（跳过 ${summary.skipped.length} 个最新插件）`)
+  }
+  return { skipped: false, built: summary.built, skippedCount: summary.skipped.length }
+}
+
 /** 一键同步插件（含可选本地原生 DLL 签发）与 CommonLibs 工具池到 .ztools-dev/DataV2/ */
 export async function syncDevSandbox({
   rootDir = DEFAULT_ROOT_DIR,
   includeDrafts = true,
+  includeRevoked = true,
   syncPlugins = true,
   syncNativePlugins = true,
   syncCommonLibs = true,
+  ensureBuild = true,
+  forceBuild = false,
   pluginFilter = null,
   platform = process.platform,
   arch = process.arch,
@@ -1400,10 +1492,23 @@ export async function syncDevSandbox({
   const paths = resolveDevSandboxPaths(rootDir)
   fs.mkdirSync(paths.dataRoot, { recursive: true })
 
+  if (syncPlugins && ensureBuild) {
+    await ensureDevPluginsBuilt({
+      rootDir: paths.rootDir,
+      includeDrafts,
+      includeRevoked,
+      forceBuild,
+      pluginFilter,
+      log,
+      warn
+    })
+  }
+
   const pluginsResult = syncPlugins
     ? syncDevPlugins({
         rootDir: paths.rootDir,
         includeDrafts,
+        includeRevoked,
         syncNativePlugins,
         pluginFilter,
         platform,
@@ -1432,6 +1537,8 @@ if (isMainModule) {
   const args = process.argv.slice(2)
   const isReset = args.includes('--reset')
   const includeDrafts = !args.includes('--dev-exclude-drafts')
+  const includeRevoked = !args.includes('--dev-exclude-revoked')
+  const forceBuild = args.includes('--force-build')
   const syncPlugins = !args.includes('--no-dev-plugins')
   const syncNativePlugins = !args.includes('--no-dev-native-plugins')
   const syncCommonLibs = !args.includes('--no-dev-commonlibs')
@@ -1444,7 +1551,15 @@ if (isMainModule) {
     if (isReset) {
       resetDevSandbox()
     } else {
-      await syncDevSandbox({ includeDrafts, syncPlugins, syncNativePlugins, syncCommonLibs, pluginFilter })
+      await syncDevSandbox({
+        includeDrafts,
+        includeRevoked,
+        forceBuild,
+        syncPlugins,
+        syncNativePlugins,
+        syncCommonLibs,
+        pluginFilter
+      })
     }
   } catch (err) {
     console.error(`❌ [dev-sync] ${err.message}`)

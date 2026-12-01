@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import crypto from 'node:crypto'
 import type { SystemSearchFilesScope } from '../../contracts/method-params.js'
 import {
+  extractDirectoryScanTarget,
   extractSpotlightPrimaryTerm,
   filterSortAndPaginateFileRecords,
   hasAdvancedFileSearchSyntax,
@@ -1080,15 +1081,55 @@ export class SidecarManager {
     action: string,
     bounds?: MacosWindowBounds,
     target?: { hwnd: number; pid: number }
-  ): Promise<{ success: boolean; action: string; rect?: MacosWindowBounds; error?: string; errorCode?: string }> {
+  ): Promise<{
+    success: boolean
+    action: string
+    rect?: MacosWindowBounds
+    previousRect?: MacosWindowBounds
+    monitor?: MacosWindowBounds
+    error?: string
+    errorCode?: string
+  }> {
     if (this.uiaccessProcess.state === 'running') {
       try {
-        return await this.uiaccessProcess.sendRequest('manage_window', {
+        const rpcRes = await this.uiaccessProcess.sendRequest<{
+          success?: boolean
+          action?: string
+          rect?: unknown
+          previousRect?: unknown
+          monitor?: unknown
+          error?: string
+          errorCode?: string
+        }>('manage_window', {
           action,
           host_pid: process.pid,
           ...(target ? { target_hwnd: target.hwnd, target_pid: target.pid } : {}),
           ...(bounds ? { bounds } : {})
         })
+        const parseBounds = (raw: unknown): MacosWindowBounds | undefined => {
+          if (!raw || typeof raw !== 'object') return undefined
+          const rec = raw as Record<string, unknown>
+          const x = Number(rec.x)
+          const y = Number(rec.y)
+          const width = Number(rec.width)
+          const height = Number(rec.height)
+          if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
+            return undefined
+          }
+          return { x, y, width, height }
+        }
+        const rect = parseBounds(rpcRes?.rect)
+        const previousRect = parseBounds(rpcRes?.previousRect)
+        const monitor = parseBounds(rpcRes?.monitor)
+        return {
+          success: rpcRes?.success === true,
+          action: typeof rpcRes?.action === 'string' ? rpcRes.action : action,
+          ...(rect ? { rect } : {}),
+          ...(previousRect ? { previousRect } : {}),
+          ...(monitor ? { monitor } : {}),
+          ...(typeof rpcRes?.error === 'string' && rpcRes.error ? { error: rpcRes.error } : {}),
+          ...(typeof rpcRes?.errorCode === 'string' && rpcRes.errorCode ? { errorCode: rpcRes.errorCode } : {})
+        }
       } catch (err: unknown) {
         console.warn('[SidecarManager] manage_window RPC failed:', err)
         return { success: false, action, error: err instanceof Error ? err.message : String(err) }
@@ -1275,11 +1316,15 @@ export class SidecarManager {
     if (scope === 'applications') {
       return await listLaunchableApplications()
     }
-    if (trimmed.toLowerCase().startsWith('dir:') && !hasAdvancedFileSearchSyntax(trimmed.slice(4))) {
-      const targetDir = trimmed.slice(4).trim()
-      if (targetDir) {
-        return await scanDirectoryForSearch(targetDir, safeLimit, this.fallbackFiles)
-      }
+    const dirScanTarget = extractDirectoryScanTarget(trimmed)
+    if (dirScanTarget) {
+      return await scanDirectoryForSearch(
+        dirScanTarget,
+        safeLimit,
+        this.fallbackFiles,
+        undefined,
+        sortBy === 'mtime-desc' ? { sortBy: 'mtime-desc' } : {}
+      )
     }
 
     // 1. 若外部单测注入了 fallbackFiles，优先用同一套查询引擎语义匹配 fallbackFiles

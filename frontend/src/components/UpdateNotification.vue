@@ -8,6 +8,7 @@
     :closable="!force && !updating"
     :keyboard="!force && !updating"
     :mask-closable="false"
+    wrap-class-name="update-dialog-wrap"
     destroy-on-close
     @cancel="dismiss"
   >
@@ -16,24 +17,28 @@
     </template>
 
     <div class="update-body">
-      <div v-if="activeChangelog" class="update-changelog" v-html="formattedChangelog"></div>
-      <p v-else class="update-empty">{{ t('modals.update.emptyChangelog') }}</p>
-
-      <p v-if="!updating && updateType === 'app'" class="update-install-hint">
-        {{ t('modals.update.restartHint') }}
-      </p>
-
-      <div v-if="updating" class="update-progress" aria-live="polite">
-        <div class="update-progress-row">
-          <span>{{ progress < 100 ? t('modals.update.downloading') : t('modals.update.verifying') }}</span>
-          <strong>{{ progress }}%</strong>
-        </div>
-        <div class="update-progress-track" role="progressbar" :aria-label="t('modals.update.progressAria')" :aria-valuenow="progress" aria-valuemin="0" aria-valuemax="100">
-          <div class="update-progress-value" :style="{ width: `${progress}%` }"></div>
-        </div>
+      <div class="update-notes-scroll">
+        <div v-if="activeChangelog" class="update-changelog" v-html="formattedChangelog"></div>
+        <p v-else class="update-empty">{{ t('modals.update.emptyChangelog') }}</p>
       </div>
 
-      <p v-if="updateError" class="update-error" role="alert">{{ updateError }}</p>
+      <div v-if="showStatusArea" class="update-status">
+        <p v-if="!updating && updateType === 'app'" class="update-install-hint">
+          {{ t('modals.update.restartHint') }}
+        </p>
+
+        <div v-if="updating" class="update-progress" aria-live="polite">
+          <div class="update-progress-row">
+            <span>{{ progress < 100 ? t('modals.update.downloading') : t('modals.update.verifying') }}</span>
+            <strong>{{ progress }}%</strong>
+          </div>
+          <div class="update-progress-track" role="progressbar" :aria-label="t('modals.update.progressAria')" :aria-valuenow="progress" aria-valuemin="0" aria-valuemax="100">
+            <div class="update-progress-value" :style="{ width: `${progress}%` }"></div>
+          </div>
+        </div>
+
+        <p v-if="updateError" class="update-error" role="alert">{{ updateError }}</p>
+      </div>
     </div>
 
     <template #footer>
@@ -96,6 +101,11 @@ const activeChangelog = computed(() =>
 
 // 复用宿主的安全 Markdown 渲染器，兼容旧接口使用字面量 \n 的说明。
 const formattedChangelog = computed(() => renderMarkdown(String(activeChangelog.value).replace(/\\n/g, '\n')))
+
+// 更新进度、错误与重启提示固定在滚动区外，避免浏览长更新说明时被滚出视口。
+const showStatusArea = computed(() =>
+  updating.value || Boolean(updateError.value) || updateType.value === 'app'
+)
 
 const updateStore = useUpdateStore()
 const { downloadAndInstall, silentWebUpdate, cancelUpdate } = useAppUpdate()
@@ -342,17 +352,42 @@ defineExpose({ show, dismiss })
   color: var(--rc-accent);
 }
 
-/* 正文独立滚动，标题与操作栏始终可见。 */
+/* 让对话框正文区成为 Flex 容器，使 .update-body 精确承接剩余视口高度，避免 header/footer 折行引发双重滚动条。 */
+:global(.update-dialog-wrap .rc-dialog-body) {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 仅更新说明区域独立滚动，标题、更新进度/状态与操作栏始终可见。 */
 .update-body {
-  max-height: min(360px, calc(100dvh - 220px));
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-  padding-inline-end: 16px;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  max-height: 380px;
+  min-height: 0;
   font-size: var(--rc-fs-body);
   line-height: 1.7;
   color: var(--rc-text-secondary);
   overflow-wrap: anywhere;
+}
+
+.update-notes-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding-inline-end: 16px;
+}
+
+.update-status {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--rc-border-subtle);
 }
 
 .update-changelog :deep(> * + *) {
@@ -379,9 +414,7 @@ defineExpose({ show, dismiss })
 }
 
 .update-install-hint {
-  margin: 20px 0 0;
-  padding-top: 14px;
-  border-top: 1px solid var(--rc-border-subtle);
+  margin: 0;
   color: var(--rc-text-muted);
   font-size: var(--rc-fs-body);
   line-height: 1.7;
@@ -391,7 +424,6 @@ defineExpose({ show, dismiss })
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-top: 20px;
 }
 
 .update-progress-row {
@@ -419,12 +451,13 @@ defineExpose({ show, dismiss })
 }
 
 .update-error {
-  margin: 14px 0 0;
+  margin: 0;
   color: var(--rc-error);
 }
 
 .update-actions {
   width: 100%;
+  min-height: 36px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;

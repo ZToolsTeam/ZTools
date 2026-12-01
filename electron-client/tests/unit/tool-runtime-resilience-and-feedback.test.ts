@@ -456,7 +456,8 @@ test('macOS 双向兜底：原生 mdls / afconvert 失败时自动回退签名�
             durationMs: 10
           }
         }
-        await fs.writeFile(outputPath, Buffer.from('RIFF-fake-wav-data'))
+        const targetOutput = opts.argv[opts.argv.length - 1] ?? outputPath
+        await fs.writeFile(targetOutput, Buffer.from('RIFF-fake-wav-data'))
         return {
           exitCode: 0,
           exitSignal: null,

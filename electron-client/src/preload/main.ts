@@ -38,8 +38,8 @@ type PreloadMethod =
   | 'plugin_create_shortcut'
   | 'plugin_refresh_icon'
   | 'plugin_open'
-  | 'plugin_window_close'
   | 'plugin_install'
+  | 'plugin_install_status'
   | 'plugin_update'
   | 'plugin_uninstall'
   | 'plugin_data_list'
@@ -210,6 +210,16 @@ type PreloadMethod =
   | 'filesearch_sha256'
   | 'window_manage_action'
   | 'window_manage_list_actions'
+  | 'developer_create_extension'
+  | 'developer_import_extension'
+  | 'developer_list_extensions'
+  | 'developer_toggle_extension'
+  | 'developer_remove_extension'
+  | 'developer_diagnostics'
+  | 'mcp_install_server'
+  | 'mcp_manage_servers'
+  | 'mcp_toggle_server'
+  | 'mcp_remove_server'
   | 'db_put'
   | 'db_compare_and_set'
   | 'db_get'
@@ -237,7 +247,12 @@ type PreloadMethod =
   | 'window_drag'
   | 'window_hide'
   | 'window_show'
+  | 'pluginwin_hide'
+  | 'pluginwin_show'
+  | 'pluginwin_minimize'
+  | 'pluginwin_restore'
   | 'window_set_height'
+  | 'window_out_plugin'
   | 'window_redirect'
   | 'window_show_open_dialog'
   | 'window_show_save_dialog'
@@ -323,6 +338,14 @@ type PreloadMethod =
   | 'contacts_list'
   | 'contacts_create'
   | 'contacts_delete'
+  | 'games_list'
+  | 'games_launch'
+  | 'typing_get_challenges'
+  | 'typing_evaluate'
+  | 'game_2048_create'
+  | 'game_2048_move'
+  | 'debug_sample_memory'
+  | 'debug_create_clipboard_history'
   | 'filesearch_quick_look'
   | 'system_execute_action'
   | 'shortcuts_list'
@@ -337,6 +360,8 @@ type PreloadMethod =
   | 'recent_projects'
   | 'startup_manager'
   | 'browser_bookmarks_scan'
+  | 'browser_history_query'
+  | 'browser_history_cancel'
   | 'downloads_manager'
   | 'image_ocr'
   | 'formula_ocr'
@@ -349,6 +374,8 @@ type PreloadMethod =
   | 'network_speedtest'
   | 'hotkey_probe'
   | 'dns_benchmark'
+  | 'network_adapter'
+  | 'context_menu'
   | 'browser_bookmarks_cancel'
   | 'media_metadata'
   | 'media_metadata_cancel'
@@ -379,6 +406,10 @@ type PreloadMethod =
   | 'tool_commonlibs_clean'
   | 'tool_media_probe'
   | 'tool_media_transcode_run'
+  | 'tool_media_capture_sources'
+  | 'tool_media_capture_start'
+  | 'tool_media_capture_stop'
+  | 'tool_media_capture_status'
   | 'tool_download_stream_probe'
   | 'tool_download_stream_run'
   | 'tool_download_transfer_add'
@@ -386,6 +417,14 @@ type PreloadMethod =
   | 'tool_download_transfer_resume'
   | 'tool_download_transfer_cancel'
   | 'tool_download_transfer_status'
+  | 'tool_archive_list'
+  | 'tool_archive_extract'
+  | 'tool_archive_create'
+  | 'tool_document_pdf_inspect'
+  | 'tool_document_pdf_transform'
+  | 'tool_document_pdf_render'
+  | 'tool_image_inspect'
+  | 'tool_image_process'
 
 function nextMessageId(): string {
   sequence = (sequence + 1) % Number.MAX_SAFE_INTEGER
@@ -663,6 +702,16 @@ const bridge = Object.freeze({
       filesearch_sha256: (request: unknown) => invokeMethod('filesearch_sha256', request),
       window_manage_action: (request: unknown) => invokeMethod('window_manage_action', request),
       window_manage_list_actions: (request: unknown) => invokeMethod('window_manage_list_actions', request),
+      developer_create_extension: (request: unknown) => invokeMethod('developer_create_extension', request),
+      developer_import_extension: (request: unknown) => invokeMethod('developer_import_extension', request),
+      developer_list_extensions: (request: unknown) => invokeMethod('developer_list_extensions', request),
+      developer_toggle_extension: (request: unknown) => invokeMethod('developer_toggle_extension', request),
+      developer_remove_extension: (request: unknown) => invokeMethod('developer_remove_extension', request),
+      developer_diagnostics: (request: unknown) => invokeMethod('developer_diagnostics', request),
+      mcp_install_server: (request: unknown) => invokeMethod('mcp_install_server', request),
+      mcp_manage_servers: (request: unknown) => invokeMethod('mcp_manage_servers', request),
+      mcp_toggle_server: (request: unknown) => invokeMethod('mcp_toggle_server', request),
+      mcp_remove_server: (request: unknown) => invokeMethod('mcp_remove_server', request),
       db_put: (request: unknown) => invokeMethod('db_put', request),
       db_compare_and_set: (request: unknown) => invokeMethod('db_compare_and_set', request),
       db_get: (request: unknown) => invokeMethod('db_get', request),
@@ -690,6 +739,7 @@ const bridge = Object.freeze({
       plugin_refresh_icon: (request: unknown) => invokeMethod('plugin_refresh_icon', request),
       plugin_open: (request: unknown) => invokeMethod('plugin_open', request),
       plugin_install: (request: unknown) => invokeMethod('plugin_install', request),
+      plugin_install_status: (request: unknown) => invokeMethod('plugin_install_status', request),
       plugin_update: (request: unknown) => invokeMethod('plugin_update', request),
       plugin_uninstall: (request: unknown) => invokeMethod('plugin_uninstall', request),
       plugin_data_list: (request: unknown) => invokeMethod('plugin_data_list', request),
@@ -769,7 +819,12 @@ const bridge = Object.freeze({
       window_drag: (request: unknown) => invokeMethod('window_drag', request),
       window_hide: (request: unknown) => invokeMethod('window_hide', request),
       window_show: (request: unknown) => invokeMethod('window_show', request),
+      pluginwin_hide: (request: unknown) => invokeMethod('pluginwin_hide', request),
+      pluginwin_show: (request: unknown) => invokeMethod('pluginwin_show', request),
+      pluginwin_minimize: (request: unknown) => invokeMethod('pluginwin_minimize', request),
+      pluginwin_restore: (request: unknown) => invokeMethod('pluginwin_restore', request),
       window_set_height: (request: unknown) => invokeMethod('window_set_height', request),
+      window_out_plugin: (request: unknown) => invokeMethod('window_out_plugin', request),
       window_redirect: (request: unknown) => invokeMethod('window_redirect', request),
       window_show_open_dialog: (request: unknown) => invokeMethod('window_show_open_dialog', request),
       window_show_save_dialog: (request: unknown) => invokeMethod('window_show_save_dialog', request),
@@ -855,6 +910,14 @@ const bridge = Object.freeze({
       contacts_list: (request: unknown) => invokeMethod('contacts_list', request),
       contacts_create: (request: unknown) => invokeMethod('contacts_create', request),
       contacts_delete: (request: unknown) => invokeMethod('contacts_delete', request),
+      games_list: (request: unknown) => invokeMethod('games_list', request),
+      games_launch: (request: unknown) => invokeMethod('games_launch', request),
+      typing_get_challenges: (request: unknown) => invokeMethod('typing_get_challenges', request),
+      typing_evaluate: (request: unknown) => invokeMethod('typing_evaluate', request),
+      game_2048_create: (request: unknown) => invokeMethod('game_2048_create', request),
+      game_2048_move: (request: unknown) => invokeMethod('game_2048_move', request),
+      debug_sample_memory: (request: unknown) => invokeMethod('debug_sample_memory', request),
+      debug_create_clipboard_history: (request: unknown) => invokeMethod('debug_create_clipboard_history', request),
       filesearch_quick_look: (request: unknown) => invokeMethod('filesearch_quick_look', request),
       system_execute_action: (request: unknown) => invokeMethod('system_execute_action', request),
       shortcuts_list: (request: unknown) => invokeMethod('shortcuts_list', request),
@@ -869,6 +932,8 @@ const bridge = Object.freeze({
       recent_projects: (request: unknown) => invokeMethod('recent_projects', request),
       startup_manager: (request: unknown) => invokeMethod('startup_manager', request),
       browser_bookmarks_scan: (request: unknown) => invokeMethod('browser_bookmarks_scan', request),
+      browser_history_query: (request: unknown) => invokeMethod('browser_history_query', request),
+      browser_history_cancel: (request: unknown) => invokeMethod('browser_history_cancel', request),
       downloads_manager: (request: unknown) => invokeMethod('downloads_manager', request),
       image_ocr: (request: unknown) => invokeMethod('image_ocr', request),
       formula_ocr: (request: unknown) => invokeMethod('formula_ocr', request),
@@ -881,6 +946,8 @@ const bridge = Object.freeze({
       network_speedtest: (request: unknown) => invokeMethod('network_speedtest', request),
       hotkey_probe: (request: unknown) => invokeMethod('hotkey_probe', request),
       dns_benchmark: (request: unknown) => invokeMethod('dns_benchmark', request),
+      network_adapter: (request: unknown) => invokeMethod('network_adapter', request),
+      context_menu: (request: unknown) => invokeMethod('context_menu', request),
       browser_bookmarks_cancel: (request: unknown) => invokeMethod('browser_bookmarks_cancel', request),
       media_metadata: (request: unknown) => invokeMethod('media_metadata', request),
       media_metadata_cancel: (request: unknown) => invokeMethod('media_metadata_cancel', request),
@@ -911,13 +978,25 @@ const bridge = Object.freeze({
       tool_commonlibs_clean: (request: unknown) => invokeMethod('tool_commonlibs_clean', request),
       tool_media_probe: (request: unknown) => invokeMethod('tool_media_probe', request),
       tool_media_transcode_run: (request: unknown) => invokeMethod('tool_media_transcode_run', request),
+      tool_media_capture_sources: (request: unknown) => invokeMethod('tool_media_capture_sources', request),
+      tool_media_capture_start: (request: unknown) => invokeMethod('tool_media_capture_start', request),
+      tool_media_capture_stop: (request: unknown) => invokeMethod('tool_media_capture_stop', request),
+      tool_media_capture_status: (request: unknown) => invokeMethod('tool_media_capture_status', request),
       tool_download_stream_probe: (request: unknown) => invokeMethod('tool_download_stream_probe', request),
       tool_download_stream_run: (request: unknown) => invokeMethod('tool_download_stream_run', request),
       tool_download_transfer_add: (request: unknown) => invokeMethod('tool_download_transfer_add', request),
       tool_download_transfer_pause: (request: unknown) => invokeMethod('tool_download_transfer_pause', request),
       tool_download_transfer_resume: (request: unknown) => invokeMethod('tool_download_transfer_resume', request),
       tool_download_transfer_cancel: (request: unknown) => invokeMethod('tool_download_transfer_cancel', request),
-      tool_download_transfer_status: (request: unknown) => invokeMethod('tool_download_transfer_status', request)
+      tool_download_transfer_status: (request: unknown) => invokeMethod('tool_download_transfer_status', request),
+      tool_archive_list: (request: unknown) => invokeMethod('tool_archive_list', request),
+      tool_archive_extract: (request: unknown) => invokeMethod('tool_archive_extract', request),
+      tool_archive_create: (request: unknown) => invokeMethod('tool_archive_create', request),
+      tool_document_pdf_inspect: (request: unknown) => invokeMethod('tool_document_pdf_inspect', request),
+      tool_document_pdf_transform: (request: unknown) => invokeMethod('tool_document_pdf_transform', request),
+      tool_document_pdf_render: (request: unknown) => invokeMethod('tool_document_pdf_render', request),
+      tool_image_inspect: (request: unknown) => invokeMethod('tool_image_inspect', request),
+      tool_image_process: (request: unknown) => invokeMethod('tool_image_process', request)
     }, referenceTransport?.methods ?? {})),
     ...(Object.keys(cancellations).length ? { cancellations } : {}),
     setMessageCallback: (callback: unknown) => {

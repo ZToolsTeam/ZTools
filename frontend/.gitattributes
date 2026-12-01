@@ -1,0 +1,10 @@
+# 统一用 LF 换行：不论在哪个系统、core.autocrlf 怎么配，检出的文本文件都是 LF，
+# 保证在 Windows 与 macOS/Linux 上构建、打包出的产物逐字节一致
+* text=auto eol=lf
+
+# Windows 批处理与 Visual Studio 工程文件在工作区保持 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sln text eol=crlf
+*.vcxproj text eol=crlf
+*.vcxproj.filters text eol=crlf

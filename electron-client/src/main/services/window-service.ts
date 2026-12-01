@@ -386,9 +386,27 @@ export class WindowService {
     if (caller.type !== 'main') {
       throw new ZToolsError(errorCodes.permissionDenied, 'Only the main host UI is allowed to open popout windows')
     }
+    return this.#openPopout(params, caller, false)
+  }
+
+  /**
+   * 供主进程内部（如全局快捷键、外部 launch_intent）直接打开或激活声明式插件独立弹出窗口。
+   * 复用与 window_open 完全一致的单例 popoutKey、位置记忆、主题、安全偏好与上限控制。
+   */
+  openHostPopout(
+    url: string
+  ): Promise<{ success: true; windowInstanceStatus: 'created' | 'reused'; popoutKey: string }> {
+    return this.#openPopout({ url }, undefined, true)
+  }
+
+  async #openPopout(
+    params: WindowOpenParams,
+    caller?: CallerIdentity,
+    skipSameUrlReload = false
+  ): Promise<{ success: true; windowInstanceStatus: 'created' | 'reused'; popoutKey: string }> {
     const targetUrl = requireLocalUrl(params.url)
     const popoutKey = extractPopoutKey(targetUrl)
-    const handoff = params.handoff ? this.#checkHandoff(params.handoff, targetUrl, caller) : undefined
+    const handoff = params.handoff && caller ? this.#checkHandoff(params.handoff, targetUrl, caller) : undefined
     const generation = (this.#popoutGenerations.get(popoutKey) ?? 0) + 1
     this.#popoutGenerations.set(popoutKey, generation)
     const superseded = (): boolean => this.#popoutGenerations.get(popoutKey) !== generation
@@ -404,7 +422,11 @@ export class WindowService {
       if (existing.isMinimized()) existing.restore()
       existing.show()
       existing.focus()
-      const staged = handoff ? await this.#stageHandoff(existing.webContents.id, handoff, caller) : undefined
+      const currentUrl = typeof existing.webContents?.getURL === 'function' ? existing.webContents.getURL() : ''
+      if (skipSameUrlReload && !handoff && currentUrl === targetUrl) {
+        return { success: true, windowInstanceStatus: 'reused', popoutKey }
+      }
+      const staged = handoff && caller ? await this.#stageHandoff(existing.webContents.id, handoff, caller) : undefined
       try {
         // 复用窗口时 URL 只有 hash 不同（同文档导航，页面不重载）：页面按 URL 里新的 handoff 编号重新取状态
         await existing.loadURL(targetUrl)
@@ -499,7 +521,7 @@ export class WindowService {
     let staged: { rollback(): void } | undefined
     try {
       // 先登记交接状态与授权、再加载：页面一加载就可能来取
-      staged = handoff ? await this.#stageHandoff(popout.webContents.id, handoff, caller) : undefined
+      staged = handoff && caller ? await this.#stageHandoff(popout.webContents.id, handoff, caller) : undefined
       await popout.loadURL(targetUrl)
       if (popout.isDestroyed()) throw new ZToolsError(errorCodes.cancelled, 'Plugin window closed')
       if (!popout.isDestroyed()) {

@@ -22,6 +22,7 @@ import {
   hostPluginError,
   PowerShellError
 } from './shared-utils.js'
+import { buildRestartManagerQueryPsScript } from '../win-restart-manager-script.js'
 
 /** 系统与注册表处理器的系统依赖：生产用真实实现，测试经构造参数注入替身（插件调用参数无法切换） */
 export interface SystemRegistryHostDeps extends HostSystemCommands {
@@ -2029,87 +2030,9 @@ export class SystemRegistryHostPluginHandler {
         const escapedFilesArray = candidates.files
           .map((f) => `'${escapePsSingleQuoted(f)}'`)
           .join(',')
-        const psScript = `
-          $ErrorActionPreference = 'Stop'
-          Add-Type -TypeDefinition @"
-          using System;
-          using System.Runtime.InteropServices;
-          using System.Collections.Generic;
-          using System.Diagnostics;
-
-          public static class ZToolsRmDetector {
-            [StructLayout(LayoutKind.Sequential)]
-            public struct RM_UNIQUE_PROCESS {
-              public int dwProcessId;
-              public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime;
-            }
-            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-            public struct RM_PROCESS_INFO {
-              public RM_UNIQUE_PROCESS Process;
-              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
-              public string strAppName;
-              [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
-              public string strServiceShortName;
-              public int ApplicationType;
-              public uint AppStatus;
-              public uint TSSessionId;
-              [MarshalAs(UnmanagedType.Bool)]
-              public bool bRestartable;
-            }
-            [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
-            public static extern int RmStartSession(out uint pSessionHandle, int dwSessionFlags, string strSessionKey);
-            [DllImport("rstrtmgr.dll")]
-            public static extern int RmEndSession(uint pSessionHandle);
-            [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
-            public static extern int RmRegisterResources(uint pSessionHandle, uint nFiles, string[] rgsFilenames, uint nApplications, [In] RM_UNIQUE_PROCESS[] rgApplications, uint nServices, string[] rgsServiceNames);
-            [DllImport("rstrtmgr.dll")]
-            public static extern int RmGetList(uint dwSessionHandle, out uint pnProcInfoNeeded, ref uint pnProcInfo, [In, Out] RM_PROCESS_INFO[] rgAffectedApps, ref uint lpdwRebootReasons);
-
-            public static RM_PROCESS_INFO[] QueryLocked(string[] files) {
-              if (files == null || files.Length == 0) return new RM_PROCESS_INFO[0];
-              uint handle;
-              string key = Guid.NewGuid().ToString();
-              int started = RmStartSession(out handle, 0, key);
-              if (started != 0) throw new InvalidOperationException("RmStartSession failed: " + started);
-              try {
-                int registered = RmRegisterResources(handle, (uint)files.Length, files, 0, null, 0, null);
-                if (registered != 0) throw new InvalidOperationException("RmRegisterResources failed: " + registered);
-                uint needed = 0, count = 0, reasons = 0;
-                int res = RmGetList(handle, out needed, ref count, null, ref reasons);
-                if (res == 0) return new RM_PROCESS_INFO[0];
-                if (res != 234) throw new InvalidOperationException("RmGetList failed: " + res);
-                count = needed;
-                RM_PROCESS_INFO[] infos = new RM_PROCESS_INFO[count];
-                int listed = RmGetList(handle, out needed, ref count, infos, ref reasons);
-                if (listed != 0) throw new InvalidOperationException("RmGetList failed: " + listed);
-                return infos;
-              } finally {
-                RmEndSession(handle);
-              }
-            }
-          }
-"@
-          $results = @()
-          $files = @(${escapedFilesArray})
-          if ($files.Count -gt 0) {
-            $rmList = [ZToolsRmDetector]::QueryLocked($files)
-            foreach ($info in $rmList) {
-              $procId = [int]$info.Process.dwProcessId
-              if ($procId -gt 0 -and $procId -ne $PID) {
-                $pObj = Get-Process -Id $procId -ErrorAction SilentlyContinue
-                $procName = if ($pObj -and $pObj.ProcessName) { "$($pObj.ProcessName).exe" } elseif ($info.strAppName) { $info.strAppName } else { "PID-$procId" }
-                $exePath = if ($pObj -and $pObj.Path) { $pObj.Path } else { $procName }
-                $results += [PSCustomObject]@{
-                  pid = $procId
-                  name = $procName
-                  executablePath = $exePath
-                  serviceType = [string]$info.ApplicationType
-                }
-              }
-            }
-          }
-          @{ processes = @($results) } | ConvertTo-Json -Compress -Depth 4
-        `
+        const psScript = buildRestartManagerQueryPsScript({
+          filesExpression: `[string[]]@(${escapedFilesArray})`
+        })
         // 检测失败、超时或输出无法解析都必须如实报告，不能当成“未被占用”
         let detection: { processes?: unknown }
         try {

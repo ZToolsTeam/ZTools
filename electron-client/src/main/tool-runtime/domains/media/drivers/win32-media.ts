@@ -1,17 +1,12 @@
-import fs from 'node:fs/promises'
 import {
   TOOL_RUNTIME_ERROR_CODES,
   type ToolCapabilityStatus
 } from '../../../../../contracts/tool-runtime/common.js'
 import type {
-  MediaAudioCodec,
-  MediaContainerFormat,
   MediaPrimitiveId,
   MediaProbeItem,
   MediaStreamInfo,
-  MediaTranscodeResponse,
-  MediaVideoCodec,
-  MediaWatermarkPosition
+  MediaTranscodeResponse
 } from '../../../../../contracts/tool-runtime/domains/media.js'
 import {
   ensureCommonLibExecutable,
@@ -27,6 +22,15 @@ import type {
   ResolvedMediaProbeFile,
   ResolvedMediaTranscodeJob
 } from '../driver.js'
+import { runCommonLibMediaTranscode } from './media-driver-shared.js'
+
+export {
+  buildAtempoFilters,
+  buildAtomicMediaTempOutputPath,
+  buildSafeMediaTranscodeArgv,
+  commitAtomicMediaOutput,
+  prepareAtomicMediaOutputTarget
+} from './media-driver-shared.js'
 
 /**
  * Windows 媒体能力域 Driver：
@@ -45,36 +49,6 @@ export interface Win32MediaDriverOptions {
   readonly toolId?: string
   readonly probeExecRelPath?: string
   readonly transcodeExecRelPath?: string
-}
-
-const VIDEO_CODEC_MAP: Readonly<Record<MediaVideoCodec, string>> = {
-  h264: 'libx264',
-  hevc: 'libx265',
-  vp9: 'libvpx-vp9',
-  av1: 'libaom-av1',
-  copy: 'copy'
-}
-
-const AUDIO_CODEC_MAP: Readonly<Record<MediaAudioCodec, string>> = {
-  aac: 'aac',
-  mp3: 'libmp3lame',
-  opus: 'libopus',
-  flac: 'flac',
-  pcm: 'pcm_s16le',
-  copy: 'copy'
-}
-
-const CONTAINER_FORMAT_MAP: Readonly<Record<MediaContainerFormat, string>> = {
-  mp4: 'mp4',
-  mkv: 'matroska',
-  mov: 'mov',
-  webm: 'webm',
-  mp3: 'mp3',
-  aac: 'adts',
-  flac: 'flac',
-  wav: 'wav',
-  ogg: 'ogg',
-  gif: 'gif'
 }
 
 function parseFrameRateFraction(raw: unknown): number | undefined {
@@ -99,110 +73,6 @@ function parseOptionalPositiveNumber(raw: unknown): number | undefined {
   return Number.isFinite(num) && num >= 0 ? num : undefined
 }
 
-function buildWatermarkOverlayExpression(position: MediaWatermarkPosition, marginPx: number): string {
-  switch (position) {
-    case 'top-left':
-      return `${marginPx}:${marginPx}`
-    case 'top-right':
-      return `main_w-overlay_w-${marginPx}:${marginPx}`
-    case 'bottom-left':
-      return `${marginPx}:main_h-overlay_h-${marginPx}`
-    case 'bottom-right':
-      return `main_w-overlay_w-${marginPx}:main_h-overlay_h-${marginPx}`
-    case 'center':
-      return '(main_w-overlay_w)/2:(main_h-overlay_h)/2'
-  }
-}
-
-/** 基于第一层校验后的结构化作业安全构造受控转码 argv（零自由字符串透传） */
-export function buildSafeMediaTranscodeArgv(job: ResolvedMediaTranscodeJob): readonly string[] {
-  const args: string[] = [
-    '-hide_banner',
-    '-nostdin',
-    '-loglevel',
-    'error',
-    '-progress',
-    'pipe:1',
-    job.overwrite ? '-y' : '-n',
-    '-protocol_whitelist',
-    'file'
-  ]
-
-  if (job.trim?.startSec !== undefined) {
-    args.push('-ss', String(job.trim.startSec))
-  }
-  args.push('-i', job.inputPath)
-
-  if (job.watermark) {
-    args.push('-protocol_whitelist', 'file', '-i', job.watermark.imagePath)
-  }
-
-  if (job.trim?.durationSec !== undefined) {
-    args.push('-t', String(job.trim.durationSec))
-  } else if (job.trim?.endSec !== undefined) {
-    const start = job.trim.startSec ?? 0
-    args.push('-t', String(Math.max(0.001, job.trim.endSec - start)))
-  }
-
-  if (job.extractAudioOnly) {
-    args.push('-vn')
-  } else {
-    if (job.watermark) {
-      const filters: string[] = []
-      let baseLabel = '[0:v]'
-      if (job.scale) {
-        const w = job.scale.width ?? -2
-        const h = job.scale.height ?? -2
-        filters.push(`${baseLabel}scale=${w}:${h}[v_scaled]`)
-        baseLabel = '[v_scaled]'
-      }
-      const opacity = job.watermark.opacity ?? 1
-      const marginPx = job.watermark.marginPx ?? 16
-      const overlayPos = buildWatermarkOverlayExpression(job.watermark.position, marginPx)
-      filters.push(`[1:v]format=rgba,colorchannelmixer=aa=${opacity}[wm]`)
-      filters.push(`${baseLabel}[wm]overlay=${overlayPos}[v_out]`)
-      args.push('-filter_complex', filters.join(';'), '-map', '[v_out]')
-      if (!job.stripAudio) {
-        args.push('-map', '0:a?')
-      }
-    } else if (job.scale) {
-      const w = job.scale.width ?? -2
-      const h = job.scale.height ?? -2
-      args.push('-vf', `scale=${w}:${h}`)
-    }
-
-    if (job.videoCodec !== undefined) {
-      args.push('-c:v', VIDEO_CODEC_MAP[job.videoCodec])
-    }
-    if (job.videoBitrateKbps !== undefined) {
-      args.push('-b:v', `${job.videoBitrateKbps}k`)
-    }
-    if (job.frameRate !== undefined) {
-      args.push('-r', String(job.frameRate))
-    }
-  }
-
-  if (job.stripAudio) {
-    args.push('-an')
-  } else {
-    if (job.audioCodec !== undefined) {
-      args.push('-c:a', AUDIO_CODEC_MAP[job.audioCodec])
-    }
-    if (job.audioBitrateKbps !== undefined) {
-      args.push('-b:a', `${job.audioBitrateKbps}k`)
-    }
-    if (job.audioSampleRateHz !== undefined) {
-      args.push('-ar', String(job.audioSampleRateHz))
-    }
-    if (job.audioChannels !== undefined) {
-      args.push('-ac', String(job.audioChannels))
-    }
-  }
-
-  args.push('-f', CONTAINER_FORMAT_MAP[job.container], '--', job.outputPath)
-  return args
-}
-
 export class Win32MediaDriver implements MediaDomainDriver {
   readonly platformName = 'windows' as const
   readonly #commonLibs: CommonLibsManager
@@ -221,6 +91,13 @@ export class Win32MediaDriver implements MediaDomainDriver {
 
   getStaticToolIds(_primitiveId: MediaPrimitiveId): readonly string[] {
     return [this.#toolId]
+  }
+
+  getOptionalExtensions(primitiveId: MediaPrimitiveId): readonly string[] {
+    if (primitiveId === 'media.transcode') {
+      return ['geometry', 'speed', 'audio-filters']
+    }
+    return []
   }
 
   async getCapabilityStatus(primitiveId: MediaPrimitiveId): Promise<ToolCapabilityStatus> {
@@ -326,133 +203,19 @@ export class Win32MediaDriver implements MediaDomainDriver {
   ): Promise<MediaTranscodeResponse> {
     const startMs = Date.now()
     await this.ensureCapability('media.transcode', context.signal, context.onProgress)
-    context.onToolUsed?.(this.#toolId)
-    const releaseActive = this.#commonLibs.acquireActiveProcess(this.#toolId)
-
-    try {
-      return await runWithCommonLibBinaryRecovery(
-        this.#commonLibs,
-        {
-          toolId: this.#toolId,
-          relativeExecPath: this.#transcodeExecRelPath,
-          primitiveId: 'media.transcode',
-          signal: context.signal,
-          ...(context.onProgress ? { onProgress: context.onProgress } : {})
-        },
-        async (resolved) => {
-          context.onProgress?.({ phase: 'running', percent: 0 })
-          const argv = buildSafeMediaTranscodeArgv(job)
-          const totalDurationSec = job.trim?.durationSec
-          let stdoutBuffer = ''
-
-          const runResult = await this.#processRunner.run({
-            exePath: resolved.executablePath,
-            argv,
-            signal: context.signal,
-            timeoutMs: 300_000,
-            tag: `media.transcode:${job.taskId}`,
-            onStdoutChunk: (chunk) => {
-              stdoutBuffer += chunk
-              const lines = stdoutBuffer.split(/\r?\n/)
-              stdoutBuffer = lines.pop() ?? ''
-              for (const line of lines) {
-                if (line.startsWith('out_time_us=')) {
-                  const us = Number(line.slice('out_time_us='.length))
-                  if (Number.isFinite(us) && us >= 0) {
-                    const elapsedSec = us / 1_000_000
-                    const percent =
-                      totalDurationSec && totalDurationSec > 0
-                        ? Math.min(99, Math.round((elapsedSec / totalDurationSec) * 100))
-                        : undefined
-                    context.onProgress?.({
-                      phase: 'running',
-                      ...(percent !== undefined ? { percent } : {})
-                    })
-                  }
-                }
-              }
-            }
-          })
-
-          if (runResult.cancelled) {
-            context.onProgress?.({ phase: 'cancelled' })
-            throw createToolRuntimeError(
-              TOOL_RUNTIME_ERROR_CODES.taskCancelled,
-              'Media transcode task was cancelled',
-              { primitiveId: 'media.transcode' }
-            )
-          }
-          if (runResult.timedOut) {
-            const timeoutErr = createToolRuntimeError(
-              TOOL_RUNTIME_ERROR_CODES.executionTimeout,
-              'Media transcode timed out',
-              {
-                primitiveId: 'media.transcode',
-                stage: 'executing',
-                timedOut: true,
-                ...(runResult.stderr ? { detail: runResult.stderr } : {})
-              }
-            )
-            context.onProgress?.({
-              phase: 'failed',
-              errorCode: TOOL_RUNTIME_ERROR_CODES.executionTimeout,
-              retryable: true,
-              userAction: 'retry',
-              message: timeoutErr.message
-            })
-            throw timeoutErr
-          }
-          if (runResult.exitCode !== 0) {
-            const execErr = createToolRuntimeError(
-              TOOL_RUNTIME_ERROR_CODES.executionFailed,
-              `Media transcode failed (exitCode=${String(runResult.exitCode)}): ${runResult.stderr.slice(0, 512)}`,
-              {
-                primitiveId: 'media.transcode',
-                stage: 'executing',
-                exitCode: runResult.exitCode,
-                ...(runResult.stderr ? { detail: runResult.stderr } : {})
-              }
-            )
-            context.onProgress?.({
-              phase: 'failed',
-              errorCode: TOOL_RUNTIME_ERROR_CODES.executionFailed,
-              retryable: true,
-              userAction: 'retry',
-              message: execErr.message
-            })
-            throw execErr
-          }
-
-          context.onProgress?.({ phase: 'finalizing', percent: 99 })
-          const outStat = await fs.stat(job.outputPath).catch(() => null)
-          if (!outStat || !outStat.isFile()) {
-            const missingOutErr = createToolRuntimeError(
-              TOOL_RUNTIME_ERROR_CODES.executionFailed,
-              'Media transcode finished without producing an output file',
-              { primitiveId: 'media.transcode', stage: 'finalizing' }
-            )
-            context.onProgress?.({
-              phase: 'failed',
-              errorCode: TOOL_RUNTIME_ERROR_CODES.executionFailed,
-              retryable: true,
-              userAction: 'retry',
-              message: missingOutErr.message
-            })
-            throw missingOutErr
-          }
-
-          context.onProgress?.({ phase: 'completed', percent: 100 })
-          return {
-            taskId: job.taskId,
-            outputBytes: outStat.size,
-            durationMs: Math.max(0, Date.now() - startMs),
-            container: job.container
-          }
-        }
-      )
-    } finally {
-      releaseActive()
-    }
+    return runCommonLibMediaTranscode({
+      commonLibs: this.#commonLibs,
+      processRunner: this.#processRunner,
+      toolId: this.#toolId,
+      transcodeExecRelPath: this.#transcodeExecRelPath,
+      job,
+      context,
+      startMs,
+      tagPrefix: 'media.transcode',
+      errorLabel: 'Media transcode',
+      cancelledMessage: 'Media transcode task was cancelled',
+      parseProgressStdout: true
+    })
   }
 
   #parseProbeJson(rawOutput: string, file: ResolvedMediaProbeFile): MediaProbeItem {

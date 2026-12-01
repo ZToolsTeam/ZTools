@@ -455,7 +455,7 @@ const openApp = async (id) => {
   const pluginId = getPluginId(id)
   if (!pluginId) return
 
-  if (pluginsStore.isRevoked(pluginId)) {
+  if (pluginsStore.isRevokedAccessBlocked(pluginId)) {
     const reason = pluginsStore.getRevokedReason(pluginId) || t('market.revokedDefaultReason')
     toastError(t('market.cannotLaunch', { reason }))
     return
@@ -610,30 +610,29 @@ const activePluginActions = computed(() => {
   if (!pid) return []
 
   const isRevoked = Boolean(p.revoked || pluginsStore.isRevoked(pid))
+  const isAccessBlocked = pluginsStore.isRevokedAccessBlocked(p)
   const isInstalled = installedSet.value.has(pid)
   const isFav = pluginsStore.isFavorite(pid)
   const actions = []
 
-  if (!isRevoked) {
-    if (isInstalled) {
-      actions.push({
-        type: 'Action',
-        props: {
-          title: t('market.actionOpenPlugin'),
-          icon: 'arrow-right-circle',
-          onAction: () => openApp(pid)
-        }
-      })
-    } else {
-      actions.push({
-        type: 'Action',
-        props: {
-          title: isBundledPlugin(pid) ? t('common.restore') : t('market.actionInstallPlugin'),
-          icon: 'download',
-          onAction: () => handleDownload(pid)
-        }
-      })
-    }
+  if (isInstalled && !isAccessBlocked) {
+    actions.push({
+      type: 'Action',
+      props: {
+        title: t('market.actionOpenPlugin'),
+        icon: 'arrow-right-circle',
+        onAction: () => openApp(pid)
+      }
+    })
+  } else if (!isInstalled && !isRevoked) {
+    actions.push({
+      type: 'Action',
+      props: {
+        title: isBundledPlugin(pid) ? t('common.restore') : t('market.actionInstallPlugin'),
+        icon: 'download',
+        onAction: () => handleDownload(pid)
+      }
+    })
   }
 
   actions.push({

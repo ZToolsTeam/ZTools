@@ -17,7 +17,7 @@ import { extractFile, uncache } from '@electron/asar'
 import { packager } from '@electron/packager'
 import fs from 'node:fs'
 import path from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { verifyMacosUniversalBundle } from './verify-macos-universal.mjs'
 import { ONNXRUNTIME_WEB_IGNORED_PATHS, ONNXRUNTIME_WEB_UNPACK_DIR, pruneOnnxRuntimeDependencies } from './onnxruntime-package-contract.mjs'
@@ -43,6 +43,10 @@ const RUNTIME_TARGET_MANIFEST_FILE = 'ztools-runtime-target.json'
 const RUNTIME_TARGET_MANIFEST_VERSION = 1
 const CLASSIC_LEVEL_UNIVERSAL_ADDON =
   'Contents/Resources/app.asar.unpacked/node_modules/classic-level/prebuilds/darwin-x64+arm64/classic-level.node'
+export const CANVAS_UNIVERSAL_ADDON =
+  'Contents/Resources/app.asar.unpacked/node_modules/@napi-rs/canvas/skia.darwin-universal.node'
+const NAPI_RS_CANVAS_UNPACK_DIR = '**/node_modules/@napi-rs/canvas*'
+const UNIVERSAL_X64_ARCH_FILES_GLOB = `{${CLASSIC_LEVEL_UNIVERSAL_ADDON},${CANVAS_UNIVERSAL_ADDON}}`
 
 const ignoredMacPackagingPaths = [
   // 顶层只放行运行需要的 package.json、node_modules、out、resources，其余一律排除：
@@ -71,6 +75,10 @@ const ignoredMacPackagingPaths = [
   /^\/node_modules\/classic-level\/deps(?:\/|$)/,
   /^\/node_modules\/.*\.(?:c|cc|cpp|h|hpp|gyp|d\.ts)$/,
   /^\/node_modules\/classic-level\/prebuilds\/(?!darwin-x64\+arm64(?:\/|$))/,
+  // 防御性排除 pdfjs-dist 下嵌套旧版 @napi-rs，避免混入旧版 Skia
+  /^\/node_modules\/pdfjs-dist\/node_modules\/@napi-rs(?:\/|$)/,
+  // 仅放行 darwin-x64 / darwin-arm64 子包用于 afterPrune 阶段 lipo 合成，排除其他平台子包
+  /^\/node_modules\/@napi-rs\/canvas-(?!darwin-(?:x64|arm64)(?:\/|$))/,
   // 文字识别用系统 Vision；公式识别用 onnxruntime-web，只带运行需要的文件（与 Windows 相同）
   ...ONNXRUNTIME_WEB_IGNORED_PATHS
 ]
@@ -161,6 +169,85 @@ function resolveOutputRoot({ sourceRoot, sourcePackage, buildQualifier }) {
   return path.join(sourceRoot, 'artifacts', artifactVersion, 'darwin-universal')
 }
 
+/**
+ * 在 macOS Universal 打包的 afterPrune 阶段，将 @napi-rs/canvas 的 darwin-x64 与 darwin-arm64
+ * 单架构原生切片通过 lipo -create 合并为 node_modules/@napi-rs/canvas/skia.darwin-universal.node
+ * （匹配 @napi-rs/canvas/js-binding.js:151 最高优先级路径），并剔除单架构子包目录与嵌套旧版 Skia。
+ */
+export function createPrepareMacosCanvasUniversalHook({ fsApi = fs, exec = execFileSync } = {}) {
+  return function prepareMacosCanvasUniversal({ buildPath }) {
+    const nodeModules = path.join(buildPath, 'node_modules')
+    if (!fsApi.existsSync(nodeModules)) return
+
+    // 防御性清理 pdfjs-dist 嵌套的旧版 @napi-rs 依赖
+    const nestedPdfjsNapiRs = path.join(nodeModules, 'pdfjs-dist', 'node_modules', '@napi-rs')
+    if (fsApi.existsSync(nestedPdfjsNapiRs)) {
+      fsApi.rmSync(nestedPdfjsNapiRs, { recursive: true, force: true })
+    }
+
+    const napiScopeDir = path.join(nodeModules, '@napi-rs')
+    const canvasDir = path.join(napiScopeDir, 'canvas')
+    if (!fsApi.existsSync(canvasDir)) return
+
+    const canvasStats = fsApi.lstatSync(canvasDir)
+    if (!canvasStats.isDirectory() || canvasStats.isSymbolicLink()) {
+      const error = new Error(`@napi-rs/canvas 不是受控普通目录: ${canvasDir}`)
+      error.code = 'ENOTDIR'
+      throw error
+    }
+
+    const universalTarget = path.join(canvasDir, 'skia.darwin-universal.node')
+    const x64Node = path.join(napiScopeDir, 'canvas-darwin-x64', 'skia.darwin-x64.node')
+    const arm64Node = path.join(napiScopeDir, 'canvas-darwin-arm64', 'skia.darwin-arm64.node')
+
+    if (!fsApi.existsSync(universalTarget)) {
+      for (const [label, slicePath] of [
+        ['darwin-x64', x64Node],
+        ['darwin-arm64', arm64Node]
+      ]) {
+        let sliceStats
+        try {
+          sliceStats = fsApi.lstatSync(slicePath)
+        } catch (error) {
+          throw new Error(`缺少 @napi-rs/canvas ${label} 原生切片，无法合成 Universal 二进制: ${slicePath} (${errorMessage(error)})`)
+        }
+        if (!sliceStats.isFile() || sliceStats.isSymbolicLink()) {
+          throw new Error(`@napi-rs/canvas ${label} 原生切片必须是普通文件: ${slicePath}`)
+        }
+      }
+
+      try {
+        exec('lipo', ['-create', x64Node, arm64Node, '-output', universalTarget], {
+          encoding: 'utf8',
+          shell: false,
+          windowsHide: true
+        })
+      } catch (error) {
+        throw new Error(`lipo 合成 @napi-rs/canvas Universal 二进制失败: ${errorMessage(error)}`)
+      }
+    }
+
+    let universalStats
+    try {
+      universalStats = fsApi.lstatSync(universalTarget)
+    } catch (error) {
+      throw new Error(`@napi-rs/canvas Universal 二进制未生成: ${universalTarget} (${errorMessage(error)})`)
+    }
+    if (!universalStats.isFile() || universalStats.isSymbolicLink()) {
+      throw new Error(`@napi-rs/canvas Universal 二进制必须是普通文件: ${universalTarget}`)
+    }
+
+    // 剔除所有单架构 @napi-rs/canvas-* 子包目录，防止单切片 .node 触发 verify-macos-universal.mjs 阻断
+    for (const entry of fsApi.readdirSync(napiScopeDir, { withFileTypes: true })) {
+      if (entry.name.startsWith('canvas-')) {
+        fsApi.rmSync(path.join(napiScopeDir, entry.name), { recursive: true, force: true })
+      }
+    }
+  }
+}
+
+export const prepareMacosCanvasUniversal = createPrepareMacosCanvasUniversalHook()
+
 export function createMacUniversalPackagerOptions({ sourceRoot, outputRoot, appBundleId, minimumOs, shortVersion, buildVersion, appPackageVersion }) {
   const validatedBundleId = validateAppBundleId(appBundleId)
   validateMacBundleVersions(shortVersion, buildVersion)
@@ -184,9 +271,9 @@ export function createMacUniversalPackagerOptions({ sourceRoot, outputRoot, appB
       NSAppleEventsUsageDescription: EN_APPLE_EVENTS_USAGE_DESCRIPTION,
       ...(minimumOs ? { LSMinimumSystemVersion: minimumOs } : {})
     },
-    // onnxruntime-web 的工作线程要从真实文件加载 wasm 运行时，整个目录解到 asar 外
-    asar: { unpack: '**/{.**,**}/**/*.node', unpackDir: `{**/node_modules/exiftool-vendored.*,${ONNXRUNTIME_WEB_UNPACK_DIR}}` },
-    afterPrune: [pruneOnnxRuntimeDependencies],
+    // onnxruntime-web 的工作线程要从真实文件加载 wasm 运行时，@napi-rs/canvas 原生绑定目录同步解到 asar 外
+    asar: { unpack: '**/{.**,**}/**/*.node', unpackDir: `{**/node_modules/exiftool-vendored.*,${ONNXRUNTIME_WEB_UNPACK_DIR},${NAPI_RS_CANVAS_UNPACK_DIR}}` },
+    afterPrune: [pruneOnnxRuntimeDependencies, prepareMacosCanvasUniversal],
     // 打包器会把包内 package.json 的 version 改成 appVersion（三段式 Info.plist 版本），
     // 丢掉第 4 位后 app.getVersion() 与签名预检都会对不上；打 asar 前改回四段式完整版本
     ...(appPackageVersion ? { beforeAsar: [restorePackagedAppVersion(appPackageVersion)] } : {}),
@@ -194,7 +281,7 @@ export function createMacUniversalPackagerOptions({ sourceRoot, outputRoot, appB
     prune: true,
     ignore: [...ignoredMacPackagingPaths],
     osxUniversal: {
-      x64ArchFiles: CLASSIC_LEVEL_UNIVERSAL_ADDON
+      x64ArchFiles: UNIVERSAL_X64_ARCH_FILES_GLOB
     }
   }
 }
@@ -300,15 +387,15 @@ export function verifyPackagedIcon(fsApi, appBundlePath, iconPath) {
   }
 }
 
-function verifyPackagedAddon(fsApi, addonPath) {
+function verifyPackagedAddon(fsApi, addonPath, label = 'classic-level') {
   let stats
   try {
     stats = fsApi.lstatSync(addonPath)
   } catch (error) {
-    throw new Error(`缺少 classic-level macOS Universal native addon: ${addonPath} (${errorMessage(error)})`)
+    throw new Error(`缺少 ${label} macOS Universal native addon: ${addonPath} (${errorMessage(error)})`)
   }
   if (!stats.isFile() || stats.isSymbolicLink()) {
-    throw new Error(`classic-level macOS native addon 必须是普通文件: ${addonPath}`)
+    throw new Error(`${label} macOS native addon 必须是普通文件: ${addonPath}`)
   }
 }
 
@@ -483,7 +570,9 @@ export async function stageMacUniversal({
 
   const appBundlePath = path.join(expectedPackagePath, `${APPLICATION_NAME}.app`)
   const addonPath = path.join(appBundlePath, ...CLASSIC_LEVEL_UNIVERSAL_ADDON.split('/'))
-  verifyPackagedAddon(fsApi, addonPath)
+  verifyPackagedAddon(fsApi, addonPath, 'classic-level')
+  const canvasAddonPath = path.join(appBundlePath, ...CANVAS_UNIVERSAL_ADDON.split('/'))
+  verifyPackagedAddon(fsApi, canvasAddonPath, '@napi-rs/canvas')
   verifyPackagedIcon(fsApi, appBundlePath, macApplicationIconPath(sourceRoot))
   const helperStats = fsApi.lstatSync(native.executable)
   if (!helperStats.isFile() || helperStats.isSymbolicLink()) throw new Error('INVALID_MAC_CLIPBOARD_HELPER')
@@ -519,6 +608,8 @@ export async function stageMacUniversal({
   fsApi.chmodSync(dnsHelperPath, 0o755)
   const hostsStats = fsApi.lstatSync(hostsNative.executable)
   if (!hostsStats.isFile() || hostsStats.isSymbolicLink()) throw new Error('INVALID_MAC_HOSTS_HELPER')
+  const hotkeysStats = fsApi.lstatSync(hotkeysNative.executable)
+  if (!hotkeysStats.isFile() || hotkeysStats.isSymbolicLink()) throw new Error('INVALID_MAC_HOTKEYS_HELPER')
   const hotkeysHelperPath = path.join(nativeDestination, 'ZToolsMacHotkeys')
   fsApi.copyFileSync(hotkeysNative.executable, hotkeysHelperPath, fs.constants.COPYFILE_EXCL)
   fsApi.chmodSync(hotkeysHelperPath, 0o755)
@@ -545,9 +636,13 @@ export async function stageMacUniversal({
   createNetworkBundle({ executable: networkNative.executable, bundlePath: path.join(appBundlePath, NETWORK_HELPER_BUNDLE),
     bundleId: networkBundleId(validatedBundleId), minimumOs, fsApi })
   const verification = verifyBundle({ bundlePath: appBundlePath, minimumOs })
-  if (!verification?.machoFiles?.includes(NETWORK_HELPER_EXECUTABLE)) throw new Error('REQUIRED_MAC_HELPER_MACHO_MISSING')
+  const normalizedMachoFiles = Array.isArray(verification?.machoFiles)
+    ? verification.machoFiles.map((file) => file.replaceAll('\\', '/'))
+    : []
+  if (!normalizedMachoFiles.includes(NETWORK_HELPER_EXECUTABLE)) throw new Error('REQUIRED_MAC_HELPER_MACHO_MISSING')
+  if (!normalizedMachoFiles.includes(CANVAS_UNIVERSAL_ADDON)) throw new Error('REQUIRED_MAC_CANVAS_MACHO_MISSING')
   for (const helper of ['ZToolsMacClipboard', 'ZToolsPathAccessBroker', 'ZToolsMacVision', 'ZToolsMacAudio', 'ZToolsMacInputLock', 'ZToolsMacDns', 'ZToolsMacHosts', 'ZToolsMacHotkeys', 'ZToolsMacStartup', 'ZToolsMacDisplay', 'ztools-indexer']) {
-    if (!Array.isArray(verification?.machoFiles) || !verification.machoFiles.includes(`Contents/Resources/native/${helper}`)) {
+    if (!normalizedMachoFiles.includes(`Contents/Resources/native/${helper}`)) {
       throw new Error('REQUIRED_MAC_HELPER_MACHO_MISSING')
     }
   }

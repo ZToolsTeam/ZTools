@@ -42,13 +42,14 @@ import {
   OFFICIAL_BADGE_CODE,
   getBundledPluginEntries,
   getBundledPluginEntry,
-  isBundledPlugin,
-  resolveBundledReplacement,
-  resolveBundledReplacementFeature
+  isBundledPlugin
 } from '@/utils/bundledPlugins'
 import {
   isPluginVisible,
+  resolveTargetFeatureCode,
+  resolveTargetPluginId,
   setDevAllowedDraftPluginIds,
+  setDevAllowedRevokedPluginIds,
   setDevLocalPluginIds
 } from '@/utils/pluginVisibility'
 import { getLocalizedPluginField, mergePluginI18n } from '@/utils/pluginI18n'
@@ -58,6 +59,45 @@ import { t } from '@/i18n'
 
 function isPlainRecord(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** 解析点分数字版本号（如 "1.0.8" / "v1.2.0"），非法格式返回 null */
+function parseNumericVersionParts(raw) {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return null
+  const text = String(raw).trim().replace(/^v/i, '')
+  if (!/^\d+(?:\.\d+)*$/.test(text)) return null
+  return text.split('.').map((seg) => Number.parseInt(seg, 10))
+}
+
+/** 比较两个点分数字版本号：left > right 返回 1，相等返回 0，left < right 返回 -1，任一非法返回 null */
+function compareNumericVersions(left, right) {
+  const a = parseNumericVersionParts(left)
+  const b = parseNumericVersionParts(right)
+  if (!a || !b) return null
+  const len = Math.max(a.length, b.length)
+  for (let i = 0; i < len; i += 1) {
+    const av = a[i] ?? 0
+    const bv = b[i] ?? 0
+    if (av !== bv) return av > bv ? 1 : -1
+  }
+  return 0
+}
+
+/**
+ * 判断本机已安装副本是否应豁免「目录条目不支持当前系统」的平台拦截：
+ * - 仅当本机副本自身显式声明了 targets/platforms 且支持当前系统时才可能豁免；
+ * - 满足以下任一条件即豁免：
+ *   1. 非打包开发测试模式（本地测试目录部署的双端新版本优先于线上旧目录）；
+ *   2. 本机已装版本号严格高于目录版本号（目录里是旧版而非新版，不能反杀本机新版）。
+ */
+function isInstalledSupportedOverCatalog(installed, catalogVersion, devModeActive) {
+  if (!isPlainRecord(installed)) return false
+  const installedPlatforms = getPluginPlatforms(installed)
+  if (!installedPlatforms || installedPlatforms.length === 0) return false
+  if (!isPluginSupportedOnCurrentPlatform(installed)) return false
+  if (devModeActive || installed.devLocalInstalled === true) return true
+  const versionDiff = compareNumericVersions(installed.version, catalogVersion)
+  return versionDiff !== null && versionDiff > 0
 }
 
 function hasPluginCategory(plugin) {
@@ -317,6 +357,7 @@ export const usePluginsStore = defineStore('plugins', {
     installFailedSet: new Set(), // 安装失败的插件ID（用于显示"重试"）
     installErrorMap: {}, // { [pluginId]: string } 安装失败具体错误信息
     revokedMap: {}, // { [pluginId]: { revoked: true, reason: string } } 官方下架状态映射
+    devAllowRevoked: false, // 仅非打包开发测试模式为 true：允许访问已下架插件（系统不支持仍拦截，下架标识仍保留）
     _downloadTimers: {}, // 下载超时定时器（内部使用）
     favoritePluginsList: [], // 收藏插件的完整信息列表
     favoritePluginsLoaded: false, // 收藏详情是否已加载过一次（成功或回填都算）；之前收藏数只能看 favorites
@@ -361,10 +402,30 @@ export const usePluginsStore = defineStore('plugins', {
       return state.favorites.has(normalizePluginId(pluginId))
     },
 
-    // 插件是否被官方下架
+    // 插件是否被官方下架（或目录新版本不支持当前系统），用于展示「已下架 / 不支持当前系统」标识
     isRevoked: (state) => (pluginId) => {
       const pid = normalizePluginId(pluginId)
       return Boolean(state.revokedMap[pid]?.revoked)
+    },
+
+    // 是否因下架或平台不支持而被禁止访问/启动：
+    // - 平台不支持（kind === 'platform'、platformUnsupported 或对象本身不支持当前系统）在所有模式下一律禁止访问；
+    // - 官方下架（kind !== 'platform' 且当前系统支持）：生产模式禁止访问，非打包测试模式放行访问（同时保留下架标识展示）
+    isRevokedAccessBlocked: (state) => (pluginOrId) => {
+      const isObj = Boolean(pluginOrId && typeof pluginOrId === 'object')
+      if (isObj && !isPluginSupportedOnCurrentPlatform(pluginOrId)) {
+        return true
+      }
+      const pid = normalizePluginId(isObj ? (pluginOrId.pluginId || pluginOrId.id) : pluginOrId)
+      const entry = pid ? state.revokedMap[pid] : null
+      if (entry?.revoked) {
+        if (entry.kind === 'platform' || entry.platformUnsupported === true) return true
+        return !state.devAllowRevoked
+      }
+      if (isObj && pluginOrId.revoked === true) {
+        return !state.devAllowRevoked
+      }
+      return false
     },
 
     // 获取下架原因（响应式按当前 locale 动态计算，避免热切换冻结静态中文）
@@ -1165,17 +1226,24 @@ export const usePluginsStore = defineStore('plugins', {
             }
             changed = true
           }
-          // 若已在本地安装，立即置为禁用并标记下架原因，阻止启动
+          // 若已在本地安装，立即标记下架原因；非测试模式下置为禁用并阻止启动
           if (this.installedSet.has(pid)) {
             const found = (this.installedPlugins || []).find(
               (p) => normalizePluginId(p.pluginId || p.id) === pid
             )
             if (found) {
               const targetReason = rawReason || reason
-              if (!found.revoked || found.revoked_reason !== targetReason || found.enabled !== false) {
+              const shouldDisable = !this.devAllowRevoked
+              if (
+                !found.revoked ||
+                found.revoked_reason !== targetReason ||
+                (shouldDisable && found.enabled !== false)
+              ) {
                 found.revoked = true
                 found.revoked_reason = targetReason
-                found.enabled = false
+                if (shouldDisable) {
+                  found.enabled = false
+                }
                 installedMutated = true
               }
               if (itemI18n) {
@@ -1210,29 +1278,72 @@ export const usePluginsStore = defineStore('plugins', {
      * 插件目录里的新版本不再支持当前系统（例如改为仅 Windows）时，本机已装的旧版本在当前系统上多半不能用：
      * 标为"不支持当前系统"并阻止启动，引导卸载。只记在内存里、不写主进程的下架状态，
      * 目录以后恢复支持当前系统时自动解除；客户端自带的插件打开的是客户端里的那份，不受影响。
+     * 若本机已安装副本自身明确声明支持当前系统且为测试模式本地部署或版本号严格高于目录版本，
+     * 说明线上目录滞后而非“新版本取消支持”，不得反向拦截本机可用版本。
      * @param {Array} list - 插件目录原始条目（未按平台过滤）
      */
     _applyPlatformSupport(list) {
       if (!Array.isArray(list) || list.length === 0) return
+      const installedById = new Map()
+      for (const plugin of this.installedPlugins || []) {
+        const pid = normalizePluginId(plugin?.pluginId || plugin?.id)
+        if (pid) installedById.set(pid, plugin)
+      }
       const next = { ...this.revokedMap }
       let changed = false
       for (const item of list) {
-        if (!item || typeof item !== 'object' || item.revoked) continue
+        if (!item || typeof item !== 'object') continue
         const pid = normalizePluginId(item.pluginId || item.id)
         if (!pid || isClientProvidedPlugin(pid)) continue
         const platforms = getPluginPlatforms(item)
         if (!platforms || platforms.length === 0) continue
         const current = next[pid]
-        if (current && current.kind !== 'platform') continue
+        const catalogVersion = typeof item.version === 'string' ? item.version.trim() : ''
+        const installed = installedById.get(pid) || null
+        const supported =
+          isPluginSupportedOnCurrentPlatform(item) ||
+          isInstalledSupportedOverCatalog(installed, catalogVersion, this.devAllowRevoked)
+        if (item.revoked || (current && current.kind !== 'platform')) {
+          // 已下架条目同时叠加平台不支持标记：保留下架展示文案，但测试模式下同样严禁访问
+          if (!supported) {
+            if (
+              current &&
+              (current.platformUnsupported !== true ||
+                (catalogVersion && current.catalogVersion !== catalogVersion))
+            ) {
+              next[pid] = {
+                ...current,
+                platformUnsupported: true,
+                ...(catalogVersion ? { catalogVersion } : {})
+              }
+              changed = true
+            }
+          } else if (current && current.platformUnsupported === true) {
+            const { platformUnsupported: _ignored, catalogVersion: _ignoredVer, ...rest } = current
+            next[pid] = rest
+            changed = true
+          }
+          continue
+        }
         // 不看是否已安装：目录可能先于已装列表返回；未安装的这类条目本来就不会出现在当前系统的插件市场里
-        if (!isPluginSupportedOnCurrentPlatform(item)) {
+        if (!supported) {
           const targetItem = {
             ...(Array.isArray(item.targets) ? { targets: item.targets } : {}),
             ...(Array.isArray(item.platforms) ? { platforms: item.platforms } : {})
           }
           const platformKey = JSON.stringify(targetItem)
-          if (!current || current.platformKey !== platformKey) {
-            next[pid] = { revoked: true, kind: 'platform', targetItem, platformKey }
+          if (
+            !current ||
+            current.platformKey !== platformKey ||
+            (catalogVersion && current.catalogVersion !== catalogVersion)
+          ) {
+            next[pid] = {
+              revoked: true,
+              kind: 'platform',
+              targetItem,
+              platformKey,
+              ...(catalogVersion ? { catalogVersion } : {})
+            }
             changed = true
           }
         } else if (current) {
@@ -1243,6 +1354,42 @@ export const usePluginsStore = defineStore('plugins', {
       if (changed) {
         this.revokedMap = next
         if (this.installedPlugins?.length) this.installedPlugins = [...this.installedPlugins]
+      }
+    },
+
+    /**
+     * 本地已安装插件列表刷新后，对内存中的平台不支持标记进行对账校准：
+     * 消除「远端旧目录先于 fetchInstalledPlugins 返回」导致的时序竞态误杀。
+     */
+    _reconcilePlatformSupportWithInstalled() {
+      const currentMap = this.revokedMap
+      if (!currentMap || typeof currentMap !== 'object') return
+      const installedById = new Map()
+      for (const plugin of this.installedPlugins || []) {
+        const pid = normalizePluginId(plugin?.pluginId || plugin?.id)
+        if (pid) installedById.set(pid, plugin)
+      }
+      if (installedById.size === 0) return
+
+      let next = null
+      for (const [pid, entry] of Object.entries(currentMap)) {
+        if (!entry || !entry.revoked) continue
+        if (entry.kind !== 'platform' && entry.platformUnsupported !== true) continue
+        const installed = installedById.get(pid)
+        if (!installed) continue
+        if (!isInstalledSupportedOverCatalog(installed, entry.catalogVersion, this.devAllowRevoked)) {
+          continue
+        }
+        if (!next) next = { ...currentMap }
+        if (entry.kind === 'platform') {
+          delete next[pid]
+        } else {
+          const { platformUnsupported: _ignored, catalogVersion: _ignoredVer, ...rest } = entry
+          next[pid] = rest
+        }
+      }
+      if (next) {
+        this.revokedMap = next
       }
     },
 
@@ -1280,20 +1427,29 @@ export const usePluginsStore = defineStore('plugins', {
         const locals = await apiGetLocalPlugins()
         if (requestId !== this._installedRequestId) return this.installedPlugins
         if (revision !== this._installedRevision) return this.fetchInstalledPlugins()
+        const devModeActive = (locals || []).some(
+          (p) => p && (p.devLocalInstalled === true || p.devDraftAllowed === true || p.devRevokedAllowed === true)
+        )
+        this.devAllowRevoked = devModeActive
         setDevAllowedDraftPluginIds(
           (locals || [])
-            .filter((p) => p && p.devDraftAllowed === true && p.revoked !== true)
+            .filter((p) => p && p.devDraftAllowed === true && isPluginSupportedOnCurrentPlatform(p))
+            .map((p) => normalizePluginId(p.pluginId || p.id))
+        )
+        setDevAllowedRevokedPluginIds(
+          (locals || [])
+            .filter((p) => p && p.devRevokedAllowed === true && isPluginSupportedOnCurrentPlatform(p))
             .map((p) => normalizePluginId(p.pluginId || p.id))
         )
         setDevLocalPluginIds(
           (locals || [])
-            .filter((p) => p && p.devLocalInstalled === true && p.revoked !== true)
+            .filter((p) => p && p.devLocalInstalled === true && isPluginSupportedOnCurrentPlatform(p))
             .map((p) => normalizePluginId(p.pluginId || p.id))
         )
         const bundledEntries = getBundledPluginEntries().filter((p) => canShowBundled(p.pluginId))
         const officialList = [...bundledEntries, ...getOfficialPluginsList()]
 
-        // 识别本地已装插件的下架标记
+        // 识别本地已装插件的下架标记（测试模式保留下架标识但不强制置 disabled）
         for (const p of locals || []) {
           const pid = normalizePluginId(p.pluginId || p.id)
           if (!pid) continue
@@ -1312,7 +1468,9 @@ export const usePluginsStore = defineStore('plugins', {
                 isDefault: !localizedReason
               }
             }
-            p.enabled = false
+            if (!this.devAllowRevoked) {
+              p.enabled = false
+            }
           }
         }
 
@@ -1412,6 +1570,9 @@ export const usePluginsStore = defineStore('plugins', {
           const timeB = b.lastUsedTime || 0
           return timeB - timeA
         })
+
+        // 对账清理可能因「远端旧目录先于本地列表返回」产生的平台误杀标记
+        this._reconcilePlatformSupportWithInstalled()
 
         // 用市场数据补充远程 icon URL，并检测图标是否需要更新
         this._patchInstalledIcons()
@@ -1573,15 +1734,15 @@ export const usePluginsStore = defineStore('plugins', {
      */
     async openPlugin(pluginId, options = {}) {
       try {
-        // 已合并进内置插件的旧插件（如 notes → memo）直接打开保留的那个
-        const normalizedId = normalizePluginId(resolveBundledReplacement(normalizePluginId(pluginId)))
-        const featureCode = resolveBundledReplacementFeature(normalizePluginId(pluginId), options?.featureCode)
+        // 已合并进内置插件的旧插件（如 notes → memo）直接打开保留的那个；测试模式本地已部署原下架插件时直接打开原插件
+        const normalizedId = normalizePluginId(resolveTargetPluginId(normalizePluginId(pluginId)))
+        const featureCode = resolveTargetFeatureCode(normalizePluginId(pluginId), options?.featureCode)
         if (!normalizedId) {
           throw new Error(t('pluginsStore.pluginIdMissing'))
         }
 
-        // 下架防御性拦截（M1-8）
-        if (this.isRevoked(normalizedId)) {
+        // 下架防御性拦截（M1-8）：平台不支持始终拦截；官方下架在非打包测试模式放行（仍保留下架标识）
+        if (this.isRevokedAccessBlocked(normalizedId)) {
           const reason = this.getRevokedReason(normalizedId) || t('pluginCatalog.revokedDisabledReason')
           if (this.getRevokedKind(normalizedId) === 'platform') throw new Error(t('pluginsStore.cannotLaunchWithReason', { reason }))
           throw new Error(t('pluginsStore.cannotLaunchRevoked', { reason }))

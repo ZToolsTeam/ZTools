@@ -3,7 +3,13 @@ import { randomUUID } from 'node:crypto'
 import type { CallerIdentity } from '../../contracts/capabilities.js'
 import { validateHostsRequest, type HostsRequest, type HostsSnapshot } from '../../contracts/hosts-manager.js'
 import type { HostsProvider } from './hosts-provider.js'
-import { HostsBackups } from './hosts-backups.js'
+import type { HostsBackup, HostsBackups } from './hosts-backups.js'
+
+export interface HostsBackupStore {
+  list(): Promise<Array<{ id: string; createdAt: string }>>
+  load(id: string): Promise<HostsBackup>
+  save(before: string, after: string): Promise<HostsBackup>
+}
 interface Owned { owner: string; created: number; snapshot: HostsSnapshot }
 interface Plan extends Owned { content: string }
 const owner = (caller: CallerIdentity) => JSON.stringify([caller.webContentsId, caller.pluginId, caller.pluginInstanceId, caller.attributedPlugin?.sessionId])
@@ -12,7 +18,7 @@ export class HostsManagerService {
   #sessions = new Map<string, Owned>(); #plans = new Map<string, Plan>()
   #active: { owner: string; window: number; controller: AbortController; promise: Promise<unknown> } | undefined
   #stopped = false
-  constructor(private readonly provider: HostsProvider, private readonly backups: HostsBackups, private readonly platform: NodeJS.Platform = process.platform) {}
+  constructor(private readonly provider: HostsProvider, private readonly backups: HostsBackups | HostsBackupStore, private readonly platform: NodeJS.Platform = process.platform) {}
   async stop() { this.#stopped = true; this.#active?.controller.abort(); await this.#active?.promise.catch(error => console.warn('Hosts operation finished', failure(error))); this.#sessions.clear(); this.#plans.clear() }
   closeOwner(window: number) {
     if (this.#active?.window === window) this.#active.controller.abort()
@@ -24,7 +30,7 @@ export class HostsManagerService {
   }
   async #handle(value: unknown, caller: CallerIdentity, signal: AbortSignal): Promise<unknown> {
     validateHostsRequest(value); signal.throwIfAborted()
-    if (this.#stopped || this.platform !== 'darwin') throw new Error('Hosts secure management service is unavailable')
+    if (this.#stopped || (this.platform !== 'darwin' && this.platform !== 'win32')) throw new Error('Hosts secure management service is unavailable')
     const key = owner(caller)
     if (value.action === 'cancel') {
       for (const [id, plan] of this.#plans) if (plan.owner === key) this.#plans.delete(id)

@@ -567,7 +567,10 @@
     "webUpdateDone": "Web 资源更新完成",
     "webUpdateFailed": "Web 更新失败",
     "appUpdateFailed": "App 更新失败",
-    "webUpdateFailedWithReason": "Web 更新失败: {reason}"
+    "webUpdateFailedWithReason": "Web 更新失败: {reason}",
+    "hotkeyActionFailed": "快捷键启动「{target}」失败: {reason}",
+    "hotkeyActionFailedGeneric": "快捷键启动失败: {reason}",
+    "noViewHotkeyFailed": "执行「{target}」快捷键命令失败: {reason}"
   },
   "settings": {
     "title": "设置",
@@ -1001,7 +1004,11 @@
       "setSuccess": "已设置「{plugin} - {feature}」快捷键",
       "setFailed": "设置快捷键失败: {reason}",
       "clearSuccess": "已清除「{plugin} - {feature}」快捷键",
-      "clearFailed": "清除快捷键失败: {reason}"
+      "clearFailed": "清除快捷键失败: {reason}",
+      "statusInactive": "未生效",
+      "statusInactiveTitle": "快捷键被其他程序占用或暂不可用，当前未生效",
+      "statusDisabled": "已禁用",
+      "statusDisabledTitle": "该快捷键触发器已禁用"
     },
     "launchModal": {
       "title": "启动快捷键管理",
@@ -1022,7 +1029,11 @@
       "unregisterFailedWithDetail": "注销快捷键失败: {detail}",
       "clearSuccess": "快捷键已清除",
       "clearFailed": "清除快捷键失败",
-      "pluginOnly": "仅支持为插件注册启动快捷键"
+      "pluginOnly": "仅支持为插件注册启动快捷键",
+      "statusInactive": "未生效",
+      "statusInactiveTitle": "快捷键被其他程序占用或暂不可用，当前未生效",
+      "statusDisabled": "已禁用",
+      "statusDisabledTitle": "该快捷键触发器已禁用"
     }
   },
   "pluginCatalog": {

@@ -567,7 +567,10 @@
     "webUpdateDone": "Web resources updated",
     "webUpdateFailed": "Web update failed",
     "appUpdateFailed": "App update failed",
-    "webUpdateFailedWithReason": "Web update failed: {reason}"
+    "webUpdateFailedWithReason": "Web update failed: {reason}",
+    "hotkeyActionFailed": "Failed to trigger shortcut for \"{target}\": {reason}",
+    "hotkeyActionFailedGeneric": "Failed to trigger shortcut: {reason}",
+    "noViewHotkeyFailed": "Failed to run shortcut command for \"{target}\": {reason}"
   },
   "settings": {
     "title": "Settings",
@@ -1001,7 +1004,11 @@
       "setSuccess": "Shortcut set for \"{plugin} - {feature}\"",
       "setFailed": "Failed to set shortcut: {reason}",
       "clearSuccess": "Shortcut cleared for \"{plugin} - {feature}\"",
-      "clearFailed": "Failed to clear shortcut: {reason}"
+      "clearFailed": "Failed to clear shortcut: {reason}",
+      "statusInactive": "Inactive",
+      "statusInactiveTitle": "Shortcut is occupied by another app or currently unavailable",
+      "statusDisabled": "Disabled",
+      "statusDisabledTitle": "This shortcut trigger is disabled"
     },
     "launchModal": {
       "title": "Launch Shortcuts",
@@ -1022,7 +1029,11 @@
       "unregisterFailedWithDetail": "Failed to unregister shortcut: {detail}",
       "clearSuccess": "Shortcut cleared",
       "clearFailed": "Failed to clear shortcut",
-      "pluginOnly": "Launch shortcuts are only supported for plugins"
+      "pluginOnly": "Launch shortcuts are only supported for plugins",
+      "statusInactive": "Inactive",
+      "statusInactiveTitle": "Shortcut is occupied by another app or currently unavailable",
+      "statusDisabled": "Disabled",
+      "statusDisabledTitle": "This shortcut trigger is disabled"
     }
   },
   "pluginCatalog": {

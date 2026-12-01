@@ -2,13 +2,14 @@ import React from "@ztools/declarative-ui";
 import { confirmAlert } from "@ztools/declarative-ui";
 import { List, ActionPanel, Action, Icon, showToast, Toast, Clipboard } from "@ztools/declarative-ui";
 import { useState, useEffect, useMemo, useNavigation, useLocale } from "@ztools/declarative-ui";
-import { t } from "./i18n.js";
+import { t, getUnitCategoryName } from "./i18n.js";
 import RmbCommand from "./rmb.js";
+import UnitBoardCommand from "./unit-board.js";
 import CurrencyCommand, { useRates } from "./currency.js";
 export { default as calcRmb } from "./rmb.js";
 export { default as calcCurrency } from "./currency.js";
 import { parseInlineCurrencyQuery, evaluateInlineCurrency } from "./currency-rates.js";
-import { evaluateCalculatorQuery, getCalculatorHistory, addCalculatorHistory, togglePinCalculatorHistory, deleteCalculatorHistory, clearCalculatorHistory } from "./calculator-engine.js";
+import { evaluateCalculatorQuery, getCalculatorHistory, addCalculatorHistory, togglePinCalculatorHistory, deleteCalculatorHistory, clearCalculatorHistory, getUnitName, UNIT_CATEGORIES } from "./calculator-engine.js";
 import { usePopoutValue } from "./popout-state.js";
 export * from "./calculator-engine.js";
 const DEFAULT_CALC_EXAMPLES = [
@@ -243,6 +244,16 @@ export default function CalculatorCommand(props) {
     const openCurrencyBoard = (initialQuery) => {
         push(() => CurrencyCommand(initialQuery ? { initialQuery } : undefined));
     };
+    const openUnitBoard = (boardProps) => {
+        push(() => UnitBoardCommand(boardProps));
+    };
+    const openRmb = (initialQuery) => {
+        push(() => RmbCommand(initialQuery ? { initialQuery } : undefined));
+    };
+    // 数学结果是普通十进制数（不是科学计数法）时，可直接带入人民币大写
+    const rmbCandidate = queryResult.type === "math" && !queryResult.error && queryResult.fillText && /^-?\d+(?:\.\d+)?$/.test(queryResult.fillText)
+        ? queryResult.fillText
+        : undefined;
     const pinnedItems = history.filter((item) => item.pinned);
     const recentItems = history.filter((item) => !item.pinned);
     const hasActiveResult = queryResult.type !== "none" && !queryResult.error && !queryResult.loadingCurrency;
@@ -256,7 +267,8 @@ export default function CalculatorCommand(props) {
             React.createElement(Action, { title: t("actionDeleteItem"), icon: Icon.Trash, style: Action.Style.Destructive, shortcut: { modifiers: ["ctrl"], key: "x" }, onAction: () => handleDeleteHistory(item.id) }),
             !isPinned && (React.createElement(Action, { title: t("actionClearAllHistory"), icon: Icon.Trash, style: Action.Style.Destructive, onAction: handleClearHistory }))) }));
     return (React.createElement(List, { isLoading: Boolean(queryResult.loadingCurrency), actions: ActionPanel({}, [
-            Action({ title: t("actionOpenRmb"), icon: Icon.Text, onAction: () => push(RmbCommand) }),
+            Action({ title: t("actionOpenRmb"), icon: Icon.Text, onAction: () => openRmb() }),
+            Action({ title: t("actionOpenUnitBoard"), icon: Icon.ArrowRight, onAction: () => openUnitBoard() }),
             Action({ title: t("actionOpenCurrency"), icon: Icon.Globe, onAction: () => openCurrencyBoard() })
         ]), searchBarPlaceholder: unitOnly
             ? t("placeholderUnitOnly")
@@ -296,12 +308,26 @@ export default function CalculatorCommand(props) {
                     } }),
                 queryResult.type === "currency" && (React.createElement(Action, { title: t("actionViewAllCurrencies"), icon: Icon.Globe, shortcut: { modifiers: ["ctrl"], key: "r" }, onAction: () => openCurrencyBoard(inlineCurrencyCandidate?.kind === "convert"
                         ? `${inlineCurrencyCandidate.amountText} ${inlineCurrencyCandidate.from}`
-                        : queryResult.expression) }))) })))),
+                        : queryResult.expression) })),
+                queryResult.unitSource !== undefined && (React.createElement(Action, { title: t("actionViewAllUnits"), icon: Icon.ArrowRight, shortcut: { modifiers: ["ctrl"], key: "r" }, onAction: () => openUnitBoard({
+                        categoryId: queryResult.unitSource.categoryId,
+                        unitId: queryResult.unitSource.unitId,
+                        initialValue: String(queryResult.unitSource.value)
+                    }) })),
+                rmbCandidate !== undefined && (React.createElement(Action, { title: t("actionToRmb"), icon: Icon.Text, shortcut: { modifiers: ["ctrl"], key: "u" }, onAction: () => openRmb(rmbCandidate) }))) })))),
         pinnedItems.length > 0 && (React.createElement(List.Section, { title: t("sectionPinned") }, pinnedItems.map((item) => renderHistoryItem(item, true)))),
         recentItems.length > 0 && (React.createElement(List.Section, { title: t("sectionRecent") }, recentItems.slice(0, 15).map((item) => renderHistoryItem(item, false)))),
         !hasActiveResult && (React.createElement(List.Section, { title: unitOnly ? t("sectionExamplesUnit") : t("sectionExamplesAll") }, examples.map(({ idx, ...eg }) => (React.createElement(List.Item, { key: idx, id: `eg-${idx}`, title: eg.expr, subtitle: t(eg.descKey), icon: exampleIconForCategory(eg.categoryKey), 
             // 单位换算入口里每一行都是“换算”，标签不提供区分信息，只在混合示例里显示分类
             accessories: unitOnly ? [] : [{ text: t(eg.categoryKey) }], actions: React.createElement(ActionPanel, { title: t("panelExamples") },
                 React.createElement(Action, { title: t("actionFillAndCalc"), icon: Icon.Pencil, onAction: () => fillSearch(eg.expr, `eg-${idx}`) }),
-                React.createElement(Action, { title: t("actionCopyExpr"), icon: Icon.CopyClipboard, onAction: () => handleCopy(eg.expr, t("labelExpr"), false) })) })))))));
+                React.createElement(Action, { title: t("actionCopyExpr"), icon: Icon.CopyClipboard, onAction: () => handleCopy(eg.expr, t("labelExpr"), false) })) }))))),
+        unitOnly && !hasActiveResult && (React.createElement(List.Section, { title: t("sectionUnitCategories") }, UNIT_CATEGORIES.map((category) => {
+            const name = getUnitCategoryName(category.id);
+            return (React.createElement(List.Item, { key: category.id, id: `unit-cat-${category.id}`, title: name, subtitle: t("unitCategoryItemSubtitle", {
+                    count: category.units.length,
+                    examples: category.units.slice(0, 4).map((unit) => getUnitName(unit, locale)).join(" / ")
+                }), icon: Icon.ArrowRight, actions: React.createElement(ActionPanel, { title: name },
+                    React.createElement(Action, { title: t("actionOpenCategoryBoard", { category: name }), icon: Icon.ArrowRight, onAction: () => openUnitBoard({ categoryId: category.id }) })) }));
+        })))));
 }

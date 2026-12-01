@@ -107,6 +107,10 @@ export interface DownloadTransferRecord {
   readonly totalBytes?: number
   readonly speedBytesPerSec: number
   readonly connections: number
+  readonly etag?: string
+  readonly lastModified?: string
+  readonly resumedFromDisk?: boolean
+  readonly restartedFromScratch?: boolean
   readonly errorCode?: string
   readonly errorMessage?: string
   readonly createdAt: number

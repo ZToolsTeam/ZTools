@@ -37,7 +37,7 @@ test('缺失组件、符号链接与未实现平台明确失败', nativeFixture,
     await assert.rejects(new KeyboardLockService(path.join(f.root, 'missing'), 'darwin').handle(start, caller, signal()), /尚未构建/)
     const link = path.join(f.root, 'link'); fs.symlinkSync(f.executable, link)
     await assert.rejects(new KeyboardLockService(link, 'darwin').handle(start, caller, signal()), /尚未构建/)
-    await assert.rejects(new KeyboardLockService(f.executable, 'win32').handle(start, caller, signal()), /尚未接入/)
+    await assert.rejects(new KeyboardLockService(f.executable, 'linux').handle(start, caller, signal()), /尚未接入/)
   } finally { await f.close() }
 })
 test('真实子进程确认、归属隔离、心跳、手动解除及重试', nativeFixture, async () => {

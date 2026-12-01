@@ -111,7 +111,7 @@ describe('内置插件显示开关与双向恢复全链路集成及异常覆盖�
         'memo',
         '__proto__',
         'constructor',
-        'kill-process', // 市场官方插件，非随包内置
+        'process-monitor', // 市场官方插件，非随包内置
         'community-foo',
         '',
         123,
@@ -217,7 +217,7 @@ describe('内置插件显示开关与双向恢复全链路集成及异常覆盖�
       expect(targetRow.classes()).toContain('is-highlighted')
 
       // 非内置插件定位返回 false
-      expect(await wrapper.vm.focusPlugin('kill-process')).toBe(false)
+      expect(await wrapper.vm.focusPlugin('process-monitor')).toBe(false)
 
       // 2.2 秒后高亮自动消退
       vi.advanceTimersByTime(2300)
@@ -234,7 +234,7 @@ describe('内置插件显示开关与双向恢复全链路集成及异常覆盖�
   describe('破坏性故障注入与并发互斥断言', () => {
     it('[故障] 非内置插件调用 hideBundledPlugin / restoreBundledPlugin 立即拒绝抛错', async () => {
       await expect(store.hideBundledPlugin('')).rejects.toThrow('仅随客户端内置的插件支持此操作')
-      await expect(store.hideBundledPlugin('kill-process')).rejects.toThrow('仅随客户端内置的插件支持此操作')
+      await expect(store.hideBundledPlugin('process-monitor')).rejects.toThrow('仅随客户端内置的插件支持此操作')
       await expect(store.restoreBundledPlugin('unknown-plugin')).rejects.toThrow('仅随客户端内置的插件支持还原')
     })
 

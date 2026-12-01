@@ -1,14 +1,35 @@
 import { errorCodes, ZToolsError } from './errors.js'
 
+export type MacStartupScope = 'user-agent' | 'system-agent' | 'daemon'
+export type WinStartupScope =
+  | 'registry-hkcu'
+  | 'registry-hklm'
+  | 'startup-folder'
+  | 'scheduled-task'
+  | 'service'
+export type StartupScope = MacStartupScope | WinStartupScope
+
 export interface MacStartupItem {
   id: string; label: string; file: string; domain: string
-  scope: 'user-agent' | 'system-agent' | 'daemon'
+  scope: MacStartupScope
   program: string; args: string[]; scheduled: boolean
   enabled: boolean; loaded: boolean; running: boolean; pid: number | null
   programState: 'available' | 'missing' | 'unknown'
   requiresAdmin: boolean; blockedReason: string | null
 }
+
+/** 跨端启动项条目（兼容 macOS 与 Windows 五类自启源） */
+export interface StartupItem extends Omit<MacStartupItem, 'scope'> {
+  scope: StartupScope
+  registryView?: '64' | '32'
+  registryValueType?: 'REG_SZ' | 'REG_EXPAND_SZ'
+  serviceStartType?: 'auto' | 'auto-delayed' | 'demand' | 'disabled' | 'unknown'
+  legacyRunDisabled?: boolean
+}
+
 export interface MacStartupScan { success: true; items: MacStartupItem[]; warnings: string[] }
+export interface StartupScan { success: true; items: StartupItem[]; warnings: string[] }
+
 export type StartupRequest =
   | { action: 'scan' | 'cancel'; operationId: string }
   | { action: 'set-enabled'; operationId: string; id: string; enabled: boolean }

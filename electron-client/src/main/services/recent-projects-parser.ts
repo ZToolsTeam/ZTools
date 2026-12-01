@@ -20,13 +20,73 @@ export function readProjectText(file: string, limit = 4 * 1024 * 1024) {
     return bytes.subarray(0, n).toString('utf8')
   } finally { fs.closeSync(fd) }
 }
+const UNSAFE_UNC_SHELL_CHARS = /[&|<>^%!"\r\n\0]/
+const JETBRAINS_COMMUNITY_PATTERN = /^(?:IdeaIC|PyCharmCE|PyCharmPC)(?:\d|$)|\b(?:Community(?:\s+Edition)?|CE)\b|(?:CE|Community)(?=\d|\s|$)/i
+
+/** 提取 JetBrains 目录名尾部的点分版本号（如 2024.10 -> [2024, 10]） */
+function parseJetBrainsVersion(dirName: string): number[] {
+  const match = dirName.trim().match(/(\d+(?:\.\d+)*)\s*$/)
+  if (!match) return []
+  return match[1]!.split('.').map(part => Number(part))
+}
+
+/** 判定 JetBrains 目录版本等级：旗舰/专业版（2）优先于社区版（1） */
+function getJetBrainsEditionRank(dirName: string): number {
+  return JETBRAINS_COMMUNITY_PATTERN.test(dirName.trim()) ? 1 : 2
+}
+
+/**
+ * JetBrains 配置目录与安装目录排序比较器：
+ * 1. 按主次版本号数值降序（如 2024.10 优于 2024.3，避免纯字典序倒序取错）；
+ * 2. 同版本号时旗舰/专业版优先于社区版（如 IntelliJIdea2024.3 优于 IdeaIC2024.3）；
+ * 3. 其余情况按稳定字典序排布。
+ */
+export function compareJetBrainsDirNames(a: string, b: string): number {
+  const va = parseJetBrainsVersion(a)
+  const vb = parseJetBrainsVersion(b)
+  if (va.length > 0 || vb.length > 0) {
+    if (va.length === 0) return 1
+    if (vb.length === 0) return -1
+    const maxLen = Math.max(va.length, vb.length)
+    for (let i = 0; i < maxLen; i++) {
+      const diff = (vb[i] ?? 0) - (va[i] ?? 0)
+      if (diff !== 0) return diff
+    }
+  }
+  const rankDiff = getJetBrainsEditionRank(b) - getJetBrainsEditionRank(a)
+  if (rankDiff !== 0) return rankDiff
+  return a.localeCompare(b, 'en')
+}
+
+/** 校验 Windows UNC 路径是否具备合法的 \\server\share 结构（拒绝设备前缀与裸主机名） */
+function isValidWindowsUncPath(uncPath: string): boolean {
+  if (!uncPath.startsWith('\\\\') || uncPath.startsWith('\\\\\\')) return false
+  const parts = uncPath.slice(2).split('\\')
+  const host = parts[0] || ''
+  const share = parts[1] || ''
+  if (!host || !share) return false
+  if (host === '.' || host === '?' || host === '..' || share === '.' || share === '..') return false
+  return true
+}
+
 /** pathApi 默认为当前平台的 path；测试可传入 path.win32 在 macOS 上覆盖 Windows 盘符路径分支 */
 function localPath(value: string, home: string, configDir?: string, pathApi: path.PlatformPath = path) {
   if (value.startsWith('file:')) {
     const uri = new URL(value)
-    if (uri.hostname && uri.hostname !== 'localhost') return null
     if (uri.search || uri.hash) throw new Error('Local project URI contains disallowed query or fragment')
-    value = fileURLToPath(uri, { windows: pathApi.sep === '\\' })
+    const isWindows = pathApi.sep === '\\'
+    if (uri.hostname && uri.hostname !== 'localhost') {
+      // 仅在 Windows 下把合法的 file://server/share/... 规范转换为 \\server\share\... 本地共享路径
+      if (!isWindows || uri.username || uri.password || uri.port) return null
+      const uncPath = fileURLToPath(uri, { windows: true })
+      if (UNSAFE_UNC_SHELL_CHARS.test(uncPath)) {
+        throw new Error('Network path contains unsafe shell characters (& | < > ^ % !)')
+      }
+      if (!isValidWindowsUncPath(uncPath)) return null
+      value = uncPath
+    } else {
+      value = fileURLToPath(uri, { windows: isWindows })
+    }
   } else if (/^[a-z][a-z0-9+.-]*:/i.test(value)) {
     // Windows 盘符路径（C:\ 或 C:/）形似 URI 协议，只在 Windows 上按本地路径处理，其余协议视为远程
     if (!(pathApi.sep === '\\' && /^[A-Za-z]:[\\/]/.test(value))) return null

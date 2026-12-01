@@ -16,7 +16,9 @@ int main(int argc, char* argv[]) {
   _setmode(_fileno(stdin), _O_BINARY);
   _setmode(_fileno(stdout), _O_BINARY);
 
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
   bool initial_mock = false;
+#endif
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -25,11 +27,18 @@ int main(int argc, char* argv[]) {
       std::cerr << "[ztools-uiaccess] Named pipe transport (--pipe) is disabled for security reasons. Use stdin/stdout JSON-RPC transport.\n";
       return 2;
     } else if (arg == "--mock") {
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
       initial_mock = true;
+#else
+      // 正式构建未开启测试 mock 宏，遇 --mock 直接 Fail-Closed 退出
+      std::cerr << "[ztools-uiaccess] Mock mode (--mock) is disabled in release builds.\n";
+      return 2;
+#endif
     }
   }
 
   UIAccessWorker worker;
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
   if (initial_mock) {
     JsonValue mockData = JsonValue::Object();
     JsonValue win = JsonValue::Object();
@@ -46,6 +55,7 @@ int main(int argc, char* argv[]) {
     mockData.set("browser_name", JsonValue("msedge"));
     worker.SetMockState(mockData);
   }
+#endif
 
   auto rpc_handler = [&](const JsonRpcRequest& req) -> JsonRpcResponse {
     if (req.method == "ping") {
@@ -86,10 +96,27 @@ int main(int argc, char* argv[]) {
       if (action.empty()) {
         return JsonRpcResponse::Error(req.id, -32602, "Missing action param");
       }
+      // 解析可选 bounds 参数（用于 restore 还原窗口几何，允许 0 与负坐标）
+      std::optional<WindowRect> restoreBounds;
+      if (const JsonValue* boundsObj = req.params.find("bounds"); boundsObj && boundsObj->is_object()) {
+        const JsonValue* bx = boundsObj->find("x");
+        const JsonValue* by = boundsObj->find("y");
+        const JsonValue* bw = boundsObj->find("width");
+        const JsonValue* bh = boundsObj->find("height");
+        if (bx && bx->is_number() && by && by->is_number() && bw && bw->is_number() && bh && bh->is_number()) {
+          restoreBounds = WindowRect{
+            static_cast<int>(bx->int_val),
+            static_cast<int>(by->int_val),
+            static_cast<int>(bw->int_val),
+            static_cast<int>(bh->int_val)
+          };
+        }
+      }
       WindowManagementResult res = worker.ManageWindow(action,
         static_cast<uint64_t>(req.params.get_int("target_hwnd", 0)),
         static_cast<uint32_t>(req.params.get_int("target_pid", 0)),
-        static_cast<uint32_t>(req.params.get_int("host_pid", 0)));
+        static_cast<uint32_t>(req.params.get_int("host_pid", 0)),
+        restoreBounds);
       if (!res.success && res.error.rfind("Invalid window management action", 0) == 0) {
         return JsonRpcResponse::Error(req.id, -32602, res.error);
       }
@@ -105,6 +132,15 @@ int main(int argc, char* argv[]) {
       rectObj.set("width", JsonValue(res.rect.width));
       rectObj.set("height", JsonValue(res.rect.height));
       result.set("rect", rectObj);
+
+      if (res.hasPreviousRect) {
+        JsonValue prevObj = JsonValue::Object();
+        prevObj.set("x", JsonValue(res.previousRect.x));
+        prevObj.set("y", JsonValue(res.previousRect.y));
+        prevObj.set("width", JsonValue(res.previousRect.width));
+        prevObj.set("height", JsonValue(res.previousRect.height));
+        result.set("previousRect", prevObj);
+      }
 
       JsonValue monObj = JsonValue::Object();
       monObj.set("x", JsonValue(res.monitor.x));
@@ -206,13 +242,21 @@ int main(int argc, char* argv[]) {
     }
 
     if (req.method == "set_mock_state") {
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
       worker.SetMockState(req.params);
       return JsonRpcResponse::Success(req.id, JsonValue(true));
+#else
+      return JsonRpcResponse::Error(req.id, -32601, "Mock RPC is disabled in release builds: set_mock_state");
+#endif
     }
 
     if (req.method == "clear_mock_state") {
+#ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
       worker.ClearMockState();
       return JsonRpcResponse::Success(req.id, JsonValue(true));
+#else
+      return JsonRpcResponse::Error(req.id, -32601, "Mock RPC is disabled in release builds: clear_mock_state");
+#endif
     }
 
     if (req.method == "trim_process_memory") {

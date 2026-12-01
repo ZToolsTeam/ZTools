@@ -1,11 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import type { spawn } from 'node:child_process'
 import type { RecentProject } from '../../src/contracts/recent-projects.js'
 import { findWindowsEditor, launchWindowsProject, type WindowsLaunchDeps } from '../../src/main/services/recent-projects-launcher.js'
-import { parseJetBrainsHistory, parseVscHistory } from '../../src/main/services/recent-projects-parser.js'
+import { compareJetBrainsDirNames, parseJetBrainsHistory, parseVscHistory } from '../../src/main/services/recent-projects-parser.js'
+import { scanRecentProjects } from '../../src/main/services/recent-projects-reader.js'
 
 const signal = () => new AbortController().signal
 const fileStat = { isFile: () => true, isDirectory: () => false }
@@ -153,17 +156,46 @@ test('Windows 启动故障注入：spawn 异步报错、同步抛错、路径类
 
 const jetbrainsXml = (entries: string[], last?: string) => `<application><component name="RecentProjectsManager">${last ? `<option name="lastOpenedProject" value="${last}"/>` : ''}<option name="additionalInfo"><map>${entries.map(key => `<entry key="${key}"><value><RecentProjectMetaInfo><option name="projectOpenTimestamp" value="1700000000000"/></RecentProjectMetaInfo></value></entry>`).join('')}</map></option></component></application>`
 
-test('Windows 路径解析（path.win32）：VS Code 盘符 URI、JetBrains 盘符/UNC/$USER_HOME$，远程与盘符相对路径跳过', () => {
+test('Windows 路径解析（path.win32）：VS Code 盘符与 UNC URI、JetBrains 盘符/UNC/$USER_HOME$，远程与盘符相对路径跳过', () => {
   const win = path.win32
   const vsc = parseVscHistory(JSON.stringify({ entries: [
     { folderUri: 'file:///c%3A/Users/%E6%B5%8B%E8%AF%95/my%20proj' },
     { workspace: { configPath: 'file:///d%3A/ws/team.code-workspace' } },
     { folderUri: 'vscode-remote://ssh-remote%2Bbox/home/u/proj', remoteAuthority: 'ssh-remote+box' },
     { folderUri: 'file://server/share/proj' },
+    { folderUri: 'file://nas01/team%20repo/%E9%A1%B9%E7%9B%AE' },
     { fileUri: 'file:///c%3A/notes.txt' }
   ] }), 'C:\\Users\\测试', win)
-  assert.deepEqual(vsc.projects, [{ path: 'c:\\Users\\测试\\my proj', kind: 'folder', timestamp: null }, { path: 'd:\\ws\\team.code-workspace', kind: 'workspace', timestamp: null }])
-  assert.equal(vsc.skippedRemote, 2)
+  assert.deepEqual(vsc.projects, [
+    { path: 'c:\\Users\\测试\\my proj', kind: 'folder', timestamp: null },
+    { path: 'd:\\ws\\team.code-workspace', kind: 'workspace', timestamp: null },
+    { path: '\\\\server\\share\\proj', kind: 'folder', timestamp: null },
+    { path: '\\\\nas01\\team repo\\项目', kind: 'folder', timestamp: null }
+  ])
+  assert.equal(vsc.skippedRemote, 1)
+  // UNC URI 含 cmd 危险字符（& | < > ^ % ! " 等）严格拦截；不完整 UNC（缺少共享名）与带 remoteAuthority 的按远程跳过
+  for (const badUri of [
+    'file://server/share/x&calc',
+    'file://server/share/a%7Cb',
+    'file://server/share/a%3Cb',
+    'file://server/share/a%3Eb',
+    'file://server/share/R%5ED',
+    'file://server/share/%25PATH%25',
+    'file://server/share/x!y'
+  ]) {
+    assert.throws(
+      () => parseVscHistory(JSON.stringify({ entries: [{ folderUri: badUri }] }), 'C:\\Users\\u', win),
+      /unsafe shell characters/i,
+      badUri
+    )
+  }
+  const skippedUnc = parseVscHistory(JSON.stringify({ entries: [
+    { folderUri: 'file://server/' },
+    { folderUri: 'file://server/share/proj', remoteAuthority: 'ssh-remote+nas' }
+  ] }), 'C:\\Users\\u', win)
+  assert.deepEqual(skippedUnc.projects, [])
+  assert.equal(skippedUnc.skippedRemote, 2)
+
   const rows = parseJetBrainsHistory(jetbrainsXml(['C:/work/proj', '$USER_HOME$/IdeaProjects/demo', '$APPLICATION_CONFIG_DIR$/light-edit', '\\\\server\\share\\proj', 'C:proj', 'D:\\a\\..\\b']), 'C:\\Users\\测试', 'C:\\Users\\测试\\AppData\\Roaming\\JetBrains\\IntelliJIdea2025.2', win)
   assert.deepEqual(rows.map(r => r.path), ['C:\\work\\proj', 'C:\\Users\\测试\\IdeaProjects\\demo', 'C:\\Users\\测试\\AppData\\Roaming\\JetBrains\\IntelliJIdea2025.2\\light-edit', '\\\\server\\share\\proj', 'D:\\b'])
   assert.ok(rows.every(r => r.timestamp === 1700000000000))
@@ -173,7 +205,60 @@ test('Windows 路径解析（path.win32）：VS Code 盘符 URI、JetBrains 盘�
   assert.throws(() => parseJetBrainsHistory(jetbrainsXml(['proj']), 'C:\\Users\\u', undefined, win), /Invalid project path/)
   assert.throws(() => parseVscHistory('{"entries":[{"folderUri":"file:///c%3A/a?x=1"}]}', 'C:\\Users\\u', win), /disallowed query/)
   assert.throws(() => parseVscHistory('{"entries":[{"folderUri":"file:///c%3A/a%00b"}]}', 'C:\\Users\\u', win), /path/i)
-  // 同样的输入按 POSIX 解析：盘符路径不当本地路径
+  // 同样的输入按 POSIX 解析：盘符路径与 file://server/share UNC 均不当本地路径
   assert.deepEqual(parseJetBrainsHistory(jetbrainsXml(['C:/work/proj']), '/Users/u', undefined, path.posix), [])
-  assert.deepEqual(parseVscHistory('{"entries":[{"folderUri":"file:///Users/u/p"}]}', '/Users/u', path.posix).projects.map(p => p.path), ['/Users/u/p'])
+  const posixVsc = parseVscHistory('{"entries":[{"folderUri":"file:///Users/u/p"},{"folderUri":"file://server/share/proj"}]}', '/Users/u', path.posix)
+  assert.deepEqual(posixVsc.projects.map(p => p.path), ['/Users/u/p'])
+  assert.equal(posixVsc.skippedRemote, 1)
+})
+
+test('JetBrains 双版本并存排序：主次版本号数值降序、同版本旗舰版优先于社区版', async () => {
+  // 1. 排序比较器：2024.10 优于 2024.3；同版本 IntelliJIdea / PyCharm 优于 IdeaIC / PyCharmCE
+  const configDirs = ['IdeaIC2024.3', 'IntelliJIdea2024.3', 'IntelliJIdea2024.10', 'IdeaIC2025.1', 'PyCharmCE2024.3', 'PyCharm2024.3']
+  const sorted = [...configDirs].sort(compareJetBrainsDirNames)
+  assert.equal(sorted.indexOf('IdeaIC2025.1') < sorted.indexOf('IntelliJIdea2024.10'), true)
+  assert.equal(sorted.indexOf('IntelliJIdea2024.10') < sorted.indexOf('IntelliJIdea2024.3'), true)
+  assert.equal(sorted.indexOf('IntelliJIdea2024.3') < sorted.indexOf('IdeaIC2024.3'), true)
+  assert.equal(sorted.indexOf('PyCharm2024.3') < sorted.indexOf('PyCharmCE2024.3'), true)
+
+  // 2. Windows 安装目录查找：2024.10 优先于 2024.3；同版本旗舰版（默认目录）优先于 Community Edition
+  const v10 = 'C:\\Program Files\\JetBrains\\IntelliJ IDEA 2024.10\\bin\\idea64.exe'
+  const v3 = 'C:\\Program Files\\JetBrains\\IntelliJ IDEA 2024.3\\bin\\idea64.exe'
+  const v3Ce = 'C:\\Program Files\\JetBrains\\IntelliJ IDEA Community Edition 2024.3\\bin\\idea64.exe'
+  assert.equal(
+    await findWindowsEditor('idea', deps({
+      files: [v10, v3, v3Ce],
+      dirEntries: { 'C:\\Program Files\\JetBrains': ['IntelliJ IDEA 2024.3', 'IntelliJ IDEA Community Edition 2024.3', 'IntelliJ IDEA 2024.10'] }
+    }).value),
+    v10
+  )
+  assert.equal(
+    await findWindowsEditor('idea', deps({
+      files: [v3, v3Ce],
+      dirEntries: { 'C:\\Program Files\\JetBrains': ['IntelliJ IDEA Community Edition 2024.3', 'IntelliJ IDEA 2024.3'] }
+    }).value),
+    v3
+  )
+
+  // 3. scanRecentProjects 配置目录遍历：IntelliJIdea2024.3 排在 IdeaIC2024.3 之前（同无时间戳项目优先取高版本/旗舰版目录中的项目顺序）
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-jb-sort-'))
+  try {
+    const support = path.join(home, 'AppData', 'Roaming')
+    const projUlt = path.join(home, 'ult-proj')
+    const projCe = path.join(home, 'ce-proj')
+    fs.mkdirSync(projUlt, { recursive: true })
+    fs.mkdirSync(projCe, { recursive: true })
+    const writeXml = (dirName: string, projPath: string) => {
+      const file = path.join(support, 'JetBrains', dirName, 'options', 'recentProjects.xml')
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      const normalized = projPath.replace(/\\/g, '/')
+      fs.writeFileSync(file, `<application><component name="RecentProjectsManager"><option name="lastOpenedProject" value="${normalized}"/></component></application>`)
+    }
+    writeXml('IdeaIC2024.3', projCe)
+    writeXml('IntelliJIdea2024.3', projUlt)
+    const scan = scanRecentProjects({ home, support })
+    assert.deepEqual(scan.projects.map(p => p.path), [projUlt, projCe])
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
 })

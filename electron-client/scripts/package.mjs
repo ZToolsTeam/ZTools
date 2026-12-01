@@ -16,7 +16,9 @@ import {
   stageWindowsNativeSidecars,
   WINDOWS_CLASSIC_LEVEL_VERSION,
   WINDOWS_ELECTRON_VERSION,
-  WINDOWS_ONNXRUNTIME_WEB_VERSION
+  WINDOWS_NAPI_RS_CANVAS_VERSION,
+  WINDOWS_ONNXRUNTIME_WEB_VERSION,
+  WINDOWS_PDFJS_DIST_VERSION
 } from './windows-package-contract.mjs'
 import { hasCommercialMainSource } from './edition-output.mjs'
 import { ensureOcrModels } from './fetch-ocr-models.mjs'
@@ -71,6 +73,8 @@ if (packageJson.devDependencies.electron !== electronVersion) throw new Error('E
 if (packageJson.dependencies?.['classic-level'] !== WINDOWS_CLASSIC_LEVEL_VERSION) throw new Error('classic-level 版本未精确锁定')
 if (packageJson.dependencies?.yauzl !== '3.4.0') throw new Error('yauzl 版本未精确锁定')
 if (packageJson.dependencies?.['onnxruntime-web'] !== WINDOWS_ONNXRUNTIME_WEB_VERSION) throw new Error('onnxruntime-web 版本未精确锁定')
+if (packageJson.dependencies?.['@napi-rs/canvas'] !== WINDOWS_NAPI_RS_CANVAS_VERSION) throw new Error('@napi-rs/canvas 版本未精确锁定')
+if (packageJson.dependencies?.['pdfjs-dist'] !== WINDOWS_PDFJS_DIST_VERSION) throw new Error('pdfjs-dist 版本未精确锁定')
 if (fs.existsSync(outputRoot)) throw new Error(`输出目录已存在，请归档后重试: ${outputRoot}`)
 if (!fs.existsSync(nativeHostSource)) throw new Error(`NativeHost32 产物不存在: ${nativeHostSource}`)
 if (!fs.existsSync(serviceSource)) throw new Error(`ZToolsService 产物不存在: ${serviceSource}`)

@@ -45,8 +45,16 @@ import { createToolRuntimeError, isPlainObject } from './core/errors.js'
 import { GuardedProcessRunner } from './core/guarded-process.js'
 import { PathSlotGuard, type PathSlotGuardOptions } from './core/path-slot-guard.js'
 import { ToolTaskManager, type ToolProgressEmitter } from './core/task-manager.js'
+import { UntrustedWorkerHost } from './core/untrusted-worker-host.js'
+import { createArchiveDomain, type ArchiveDomainDriver } from './domains/archive/index.js'
+import { createDocumentDomain, type DocumentDomainDriver } from './domains/document/index.js'
 import { createDownloadDomain, type DownloadDomainDriver } from './domains/download/index.js'
-import { createMediaDomain, type MediaDomainDriver } from './domains/media/index.js'
+import { createImageDomain, type ImageDomainDriver } from './domains/image/index.js'
+import {
+  createMediaDomain,
+  type MediaCaptureAdapter,
+  type MediaDomainDriver
+} from './domains/media/index.js'
 
 /**
  * 宿主薄原语与公共引擎工具池单一注册中心（ToolRuntimeRegistry）：
@@ -97,7 +105,13 @@ export interface ToolRuntimeRegistryOptions {
   readonly onAnalyticsEvent?: CommonLibsManagerOptions['onAnalyticsEvent']
   readonly concurrency?: ConcurrencyLimiterOptions
   readonly mediaDriver?: MediaDomainDriver
+  readonly mediaCaptureAdapter?: MediaCaptureAdapter
   readonly downloadDriver?: DownloadDomainDriver
+  readonly archiveDriver?: ArchiveDomainDriver
+  readonly documentDriver?: DocumentDomainDriver
+  readonly imageDriver?: ImageDomainDriver
+  /** 可选注入共享不受信解析子进程宿主（缺省由注册中心自动创建并托管生命周期） */
+  readonly workerHost?: UntrustedWorkerHost
   /** 可选自定义域注册表（用于扩展域或在测试中验证冲突 Fail-Fast 校验） */
   readonly domains?: readonly ToolDomainRegistration[]
   readonly now?: () => number
@@ -116,6 +130,8 @@ export class ToolRuntimeRegistry {
   readonly #pathGuard: PathSlotGuard
   readonly #limiter: ConcurrencyLimiter
   readonly #tasks: ToolTaskManager
+  readonly #workerHost: UntrustedWorkerHost
+  readonly #ownsWorkerHost: boolean
   readonly #domains = new Map<ToolDomainId, ToolDomainRegistration>()
   readonly #primitiveOwners = new Map<ToolPrimitiveId, ToolDomainRegistration>()
   readonly #domainHandlers = new Map<string, ToolRuntimeIpcHandler>()
@@ -191,6 +207,8 @@ export class ToolRuntimeRegistry {
       ...(options.onProgress !== undefined ? { onProgress: options.onProgress } : {}),
       ...(options.now !== undefined ? { now: options.now } : {})
     })
+    this.#ownsWorkerHost = options.workerHost === undefined
+    this.#workerHost = options.workerHost ?? new UntrustedWorkerHost()
 
     const coreContext: ToolRuntimeCoreContext = {
       platform: this.#platform,
@@ -204,10 +222,25 @@ export class ToolRuntimeRegistry {
 
     const registrations = options.domains ?? [
       createMediaDomain(coreContext, {
-        ...(options.mediaDriver !== undefined ? { driver: options.mediaDriver } : {})
+        ...(options.mediaDriver !== undefined ? { driver: options.mediaDriver } : {}),
+        ...(options.mediaCaptureAdapter !== undefined
+          ? { captureAdapter: options.mediaCaptureAdapter }
+          : {})
       }),
       createDownloadDomain(coreContext, {
         ...(options.downloadDriver !== undefined ? { driver: options.downloadDriver } : {})
+      }),
+      createDocumentDomain(coreContext, {
+        ...(options.documentDriver !== undefined ? { driver: options.documentDriver } : {}),
+        workerHost: this.#workerHost
+      }),
+      createArchiveDomain(coreContext, {
+        ...(options.archiveDriver !== undefined ? { driver: options.archiveDriver } : {}),
+        workerHost: this.#workerHost
+      }),
+      createImageDomain(coreContext, {
+        ...(options.imageDriver !== undefined ? { driver: options.imageDriver } : {}),
+        workerHost: this.#workerHost
       })
     ]
 
@@ -228,6 +261,10 @@ export class ToolRuntimeRegistry {
 
   get taskManager(): ToolTaskManager {
     return this.#tasks
+  }
+
+  get workerHost(): UntrustedWorkerHost {
+    return this.#workerHost
   }
 
   /** 返回所有已注册薄原语的实时能力状态快照（tool_runtime_capabilities） */
@@ -494,6 +531,9 @@ export class ToolRuntimeRegistry {
     this.#tasks.stop()
     this.#limiter.stop()
     const stops: Promise<unknown>[] = [this.#processRunner.stop()]
+    if (this.#ownsWorkerHost) {
+      stops.push(this.#workerHost.stop())
+    }
     for (const domain of this.#domains.values()) {
       if (domain.stop) {
         stops.push(Promise.resolve().then(() => domain.stop?.()))

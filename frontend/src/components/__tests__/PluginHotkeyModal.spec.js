@@ -73,7 +73,85 @@ describe('PluginHotkeyModal', () => {
     expect(wrapper.find('.hotkey-keys').text()).toBe('CtrlB')
   })
 
-  it('修改快捷键时先注册新触发器，再注销该目标的全部历史触发器', async () => {
+  it('单条已有快捷键修改时复用 triggerId 执行原子原地更新，不产生多余 unregister 调用', async () => {
+    window.ztools.trigger.list.mockResolvedValue([
+      createLaunchTrigger('existing-trigger', 'Ctrl+A')
+    ])
+    window.ztools.trigger.register.mockResolvedValue({ triggerId: 'existing-trigger' })
+
+    const wrapper = mount(PluginHotkeyModal, {
+      global: {
+        plugins: [pinia],
+        stubs: {
+          AModal: {
+            props: ['open'],
+            template: '<div v-if="open"><slot /></div>'
+          },
+          AInputSearch: true
+        }
+      }
+    })
+
+    await wrapper.vm.show()
+    await wrapper.find('.hotkey-recorder').trigger('click')
+    await wrapper.find('.hotkey-hidden-input').trigger('keydown', {
+      key: 'B',
+      ctrlKey: true
+    })
+    await flushPromises()
+
+    expect(window.ztools.trigger.register).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'existing-trigger',
+        pluginId: 'demo',
+        config: { key: 'Ctrl+B' }
+      })
+    )
+    expect(window.ztools.trigger.unregister).not.toHaveBeenCalled()
+    expect(wrapper.find('.hotkey-keys').text()).toBe('CtrlB')
+  })
+
+  it('存在未生效（被占用）或已禁用触发器时展示明确状态徽标，重设成功后状态自动恢复', async () => {
+    window.ztools.trigger.list.mockResolvedValue([
+      {
+        ...createLaunchTrigger('occupied-trigger', 'Ctrl+Q'),
+        enabled: true,
+        effectiveEnabled: false
+      }
+    ])
+    window.ztools.trigger.register.mockResolvedValue({ triggerId: 'occupied-trigger' })
+
+    const wrapper = mount(PluginHotkeyModal, {
+      global: {
+        plugins: [pinia],
+        stubs: {
+          AModal: {
+            props: ['open'],
+            template: '<div v-if="open"><slot /></div>'
+          },
+          AInputSearch: true
+        }
+      }
+    })
+
+    await wrapper.vm.show()
+    await flushPromises()
+
+    const badge = wrapper.find('.hotkey-status-badge')
+    expect(badge.exists()).toBe(true)
+    expect(badge.classes()).toContain('is-inactive')
+
+    await wrapper.find('.hotkey-recorder').trigger('click')
+    await wrapper.find('.hotkey-hidden-input').trigger('keydown', {
+      key: 'B',
+      ctrlKey: true
+    })
+    await flushPromises()
+
+    expect(wrapper.find('.hotkey-status-badge').exists()).toBe(false)
+  })
+
+  it('修改快捷键时先注册新触发器，再注销该目标的全部历史多余触发器', async () => {
     window.ztools.trigger.list.mockResolvedValue([
       createLaunchTrigger('old-trigger-1', 'Ctrl+A'),
       createLaunchTrigger('old-trigger-2', 'Ctrl+C')

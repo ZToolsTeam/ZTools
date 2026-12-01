@@ -88,7 +88,13 @@ export function auditReleasePackageIntegrity(distDirectory) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const sidecarDir = path.join(rootDir, 'out', 'native', 'win32-x64', 'bin')
   console.log('[harden-production] 开始校验侧车二进制安全加固标志...')
-  const targets = ['ztools-uiaccess.exe', 'ztools-uiaccess-standard.exe', 'ztools-indexer.exe']
+  const targets = [
+    'ztools-uiaccess.exe',
+    'ztools-uiaccess-standard.exe',
+    'ztools-indexer.exe',
+    'ztools-win-helper.exe',
+    'ztools-input-lock.exe'
+  ]
 
   for (const bin of targets) {
     const p = path.join(sidecarDir, bin)
