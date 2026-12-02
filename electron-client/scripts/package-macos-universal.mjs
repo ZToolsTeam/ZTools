@@ -15,6 +15,7 @@ import { buildMacosIndexerSidecar } from './build-sidecars.mjs'
 import { compareOsVersions } from './macos-minimum-os.mjs'
 import { extractFile, uncache } from '@electron/asar'
 import { packager } from '@electron/packager'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -70,6 +71,8 @@ const ignoredMacPackagingPaths = [
   /\.(?:exp|ilk|lib|map|obj|pdb)$/i,
   /^\/\.git(?:\/|$)/,
   /^\/node_modules\/\.package-lock\.json$/,
+  // 防御性排除可能残留的父仓库链接，避免打包器递归拷入测试断链或内部仓库本体
+  /^\/node_modules\/ztools(?:\/|$)/,
   /^\/node_modules\/(?:.*\/)?tests?(?:\/|$)/,
   /^\/node_modules\/(?:.*\/)?(?:AUTHORS|CHANGELOG|README|SECURITY|UPGRADING)\.md$/i,
   /^\/node_modules\/classic-level\/deps(?:\/|$)/,
@@ -169,12 +172,131 @@ function resolveOutputRoot({ sourceRoot, sourcePackage, buildQualifier }) {
   return path.join(sourceRoot, 'artifacts', artifactVersion, 'darwin-universal')
 }
 
+const MACOS_CANVAS_SLICE_SPECS = [
+  { key: 'x64NodePath', label: 'darwin-x64', packageDir: 'canvas-darwin-x64', nodeFile: 'skia.darwin-x64.node' },
+  { key: 'arm64NodePath', label: 'darwin-arm64', packageDir: 'canvas-darwin-arm64', nodeFile: 'skia.darwin-arm64.node' }
+]
+
+function verifySriIntegrity(buffer, integrity, label) {
+  if (typeof integrity !== 'string' || !integrity.startsWith('sha512-')) {
+    throw new Error(`package-lock.json 中 @napi-rs/${label} 缺少有效的 sha512 integrity 校验值`)
+  }
+  const expectedBase64 = integrity.slice('sha512-'.length).trim()
+  if (!expectedBase64) {
+    throw new Error(`package-lock.json 中 @napi-rs/${label} 的 integrity 为空`)
+  }
+  const actualBase64 = crypto.createHash('sha512').update(buffer).digest('base64')
+  if (actualBase64 !== expectedBase64) {
+    throw new Error(`@napi-rs/${label} 下载内容 SHA-512 校验失败（期望 ${integrity}，实际 sha512-${actualBase64}）`)
+  }
+}
+
+/**
+ * 打包 macOS Universal 时，单架构构建机（如 arm64）通过 npm ci 只会安装当前架构的
+ * @napi-rs/canvas-darwin-* 可选依赖。此处按 package-lock.json 锁定的版本、URL 与 sha512 SRI
+ * 将缺失的对端切片落地到受控临时目录供 lipo 合成，绝不改动 sourceRoot 与 lockfile。
+ */
+export async function ensureMacosCanvasSlices({
+  sourceRoot,
+  workDir,
+  fsApi = fs,
+  exec = execFileSync,
+  fetchImpl = globalThis.fetch
+}) {
+  const napiScopeDir = path.join(sourceRoot, 'node_modules', '@napi-rs')
+  const canvasDir = path.join(napiScopeDir, 'canvas')
+  if (!fsApi.existsSync(canvasDir)) return undefined
+
+  const resolvedSlices = {}
+  const missingSpecs = []
+  for (const spec of MACOS_CANVAS_SLICE_SPECS) {
+    const localSlice = path.join(napiScopeDir, spec.packageDir, spec.nodeFile)
+    if (fsApi.existsSync(localSlice)) {
+      const stats = fsApi.lstatSync(localSlice)
+      if (!stats.isFile() || stats.isSymbolicLink()) {
+        throw new Error(`@napi-rs/canvas ${spec.label} 原生切片必须是普通文件: ${localSlice}`)
+      }
+      resolvedSlices[spec.key] = localSlice
+    } else {
+      missingSpecs.push(spec)
+    }
+  }
+  if (missingSpecs.length === 0) return resolvedSlices
+
+  const lockfilePath = path.join(sourceRoot, 'package-lock.json')
+  if (!fsApi.existsSync(lockfilePath)) {
+    throw new Error(`缺少 @napi-rs/canvas 对端切片且未找到 package-lock.json: ${lockfilePath}`)
+  }
+  const lockfile = JSON.parse(fsApi.readFileSync(lockfilePath, 'utf8').replace(/^\uFEFF/, ''))
+  const canvasLockEntry = lockfile?.packages?.['node_modules/@napi-rs/canvas']
+  const expectedCanvasVersion = canvasLockEntry?.version
+  if (typeof expectedCanvasVersion !== 'string' || !expectedCanvasVersion) {
+    throw new Error('package-lock.json 中缺少 node_modules/@napi-rs/canvas 版本信息')
+  }
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('当前 Node 运行时不支持 fetch，无法拉取缺失的 @napi-rs/canvas 对端架构切片')
+  }
+
+  fsApi.mkdirSync(workDir, { recursive: true })
+  for (const spec of missingSpecs) {
+    const lockKey = `node_modules/@napi-rs/${spec.packageDir}`
+    const sliceLockEntry = lockfile?.packages?.[lockKey]
+    if (!sliceLockEntry || sliceLockEntry.version !== expectedCanvasVersion) {
+      throw new Error(`package-lock.json 中 ${lockKey} 缺失或版本与 @napi-rs/canvas@${expectedCanvasVersion} 不一致`)
+    }
+    const downloadUrl = sliceLockEntry.resolved
+    if (typeof downloadUrl !== 'string' || !downloadUrl.startsWith('https://')) {
+      throw new Error(`package-lock.json 中 ${lockKey} 缺少合法的 HTTPS 下载地址`)
+    }
+
+    let response
+    try {
+      response = await fetchImpl(downloadUrl)
+    } catch (error) {
+      throw new Error(`下载 @napi-rs/${spec.packageDir}@${expectedCanvasVersion} 失败: ${errorMessage(error)}`)
+    }
+    if (!response || !response.ok) {
+      throw new Error(`下载 @napi-rs/${spec.packageDir}@${expectedCanvasVersion} 失败: HTTP ${response?.status ?? 'unknown'}`)
+    }
+    const tgzBuffer = Buffer.from(await response.arrayBuffer())
+    verifySriIntegrity(tgzBuffer, sliceLockEntry.integrity, spec.packageDir)
+
+    const sliceExtractDir = path.join(workDir, spec.packageDir)
+    fsApi.mkdirSync(sliceExtractDir, { recursive: true })
+    const tgzPath = path.join(workDir, `${spec.packageDir}.tgz`)
+    fsApi.writeFileSync(tgzPath, tgzBuffer)
+    try {
+      exec('tar', ['-xzf', tgzPath, '-C', sliceExtractDir, `package/${spec.nodeFile}`], {
+        encoding: 'utf8',
+        shell: false,
+        windowsHide: true
+      })
+    } catch (error) {
+      throw new Error(`解压 @napi-rs/${spec.packageDir} 切片失败: ${errorMessage(error)}`)
+    }
+
+    const extractedNode = path.join(sliceExtractDir, 'package', spec.nodeFile)
+    let extractedStats
+    try {
+      extractedStats = fsApi.lstatSync(extractedNode)
+    } catch (error) {
+      throw new Error(`解压后未找到 @napi-rs/canvas ${spec.label} 切片: ${extractedNode} (${errorMessage(error)})`)
+    }
+    if (!extractedStats.isFile() || extractedStats.isSymbolicLink()) {
+      throw new Error(`解压出的 @napi-rs/canvas ${spec.label} 切片必须是普通文件: ${extractedNode}`)
+    }
+    resolvedSlices[spec.key] = extractedNode
+  }
+
+  return resolvedSlices
+}
+
 /**
  * 在 macOS Universal 打包的 afterPrune 阶段，将 @napi-rs/canvas 的 darwin-x64 与 darwin-arm64
  * 单架构原生切片通过 lipo -create 合并为 node_modules/@napi-rs/canvas/skia.darwin-universal.node
  * （匹配 @napi-rs/canvas/js-binding.js:151 最高优先级路径），并剔除单架构子包目录与嵌套旧版 Skia。
  */
-export function createPrepareMacosCanvasUniversalHook({ fsApi = fs, exec = execFileSync } = {}) {
+export function createPrepareMacosCanvasUniversalHook({ fsApi = fs, exec = execFileSync, externalSlices = null } = {}) {
   return function prepareMacosCanvasUniversal({ buildPath }) {
     const nodeModules = path.join(buildPath, 'node_modules')
     if (!fsApi.existsSync(nodeModules)) return
@@ -197,8 +319,10 @@ export function createPrepareMacosCanvasUniversalHook({ fsApi = fs, exec = execF
     }
 
     const universalTarget = path.join(canvasDir, 'skia.darwin-universal.node')
-    const x64Node = path.join(napiScopeDir, 'canvas-darwin-x64', 'skia.darwin-x64.node')
-    const arm64Node = path.join(napiScopeDir, 'canvas-darwin-arm64', 'skia.darwin-arm64.node')
+    const localX64Node = path.join(napiScopeDir, 'canvas-darwin-x64', 'skia.darwin-x64.node')
+    const localArm64Node = path.join(napiScopeDir, 'canvas-darwin-arm64', 'skia.darwin-arm64.node')
+    const x64Node = fsApi.existsSync(localX64Node) ? localX64Node : (externalSlices?.x64NodePath ?? localX64Node)
+    const arm64Node = fsApi.existsSync(localArm64Node) ? localArm64Node : (externalSlices?.arm64NodePath ?? localArm64Node)
 
     if (!fsApi.existsSync(universalTarget)) {
       for (const [label, slicePath] of [
@@ -248,9 +372,12 @@ export function createPrepareMacosCanvasUniversalHook({ fsApi = fs, exec = execF
 
 export const prepareMacosCanvasUniversal = createPrepareMacosCanvasUniversalHook()
 
-export function createMacUniversalPackagerOptions({ sourceRoot, outputRoot, appBundleId, minimumOs, shortVersion, buildVersion, appPackageVersion }) {
+export function createMacUniversalPackagerOptions({ sourceRoot, outputRoot, appBundleId, minimumOs, shortVersion, buildVersion, appPackageVersion, canvasSlicePaths = null }) {
   const validatedBundleId = validateAppBundleId(appBundleId)
   validateMacBundleVersions(shortVersion, buildVersion)
+  const canvasUniversalHook = canvasSlicePaths
+    ? createPrepareMacosCanvasUniversalHook({ externalSlices: canvasSlicePaths })
+    : prepareMacosCanvasUniversal
   return {
     dir: sourceRoot,
     name: APPLICATION_NAME,
@@ -273,7 +400,7 @@ export function createMacUniversalPackagerOptions({ sourceRoot, outputRoot, appB
     },
     // onnxruntime-web 的工作线程要从真实文件加载 wasm 运行时，@napi-rs/canvas 原生绑定目录同步解到 asar 外
     asar: { unpack: '**/{.**,**}/**/*.node', unpackDir: `{**/node_modules/exiftool-vendored.*,${ONNXRUNTIME_WEB_UNPACK_DIR},${NAPI_RS_CANVAS_UNPACK_DIR}}` },
-    afterPrune: [pruneOnnxRuntimeDependencies, prepareMacosCanvasUniversal],
+    afterPrune: [pruneOnnxRuntimeDependencies, canvasUniversalHook],
     // 打包器会把包内 package.json 的 version 改成 appVersion（三段式 Info.plist 版本），
     // 丢掉第 4 位后 app.getVersion() 与签名预检都会对不上；打 asar 前改回四段式完整版本
     ...(appPackageVersion ? { beforeAsar: [restorePackagedAppVersion(appPackageVersion)] } : {}),
@@ -507,6 +634,7 @@ export async function stageMacUniversal({
   buildQualifier = process.env.ZTOOLS_BUILD_QUALIFIER ?? '',
   fsApi = fs,
   build = buildElectronApplication,
+  prepareCanvasSlices = ensureMacosCanvasSlices,
   packageApp = packager,
   verifyBundle = verifyMacosUniversalBundle,
   stdout = console.log,
@@ -552,16 +680,26 @@ export async function stageMacUniversal({
   const networkNative = await buildNetworkNative({ outputRoot: path.join(outputRoot, 'network-native-build'), minimumOs })
   const indexerNative = await buildIndexerNative({ outputRoot: path.join(outputRoot, 'indexer-native-build'), minimumOs })
 
-  const options = createMacUniversalPackagerOptions({
-    sourceRoot,
-    outputRoot,
-    appBundleId: validatedBundleId,
-    minimumOs,
-    shortVersion,
-    buildVersion,
-    appPackageVersion: sourcePackage.version
-  })
-  const packagePaths = await packageApp(options)
+  const canvasWorkDir = path.join(outputRoot, 'canvas-slices')
+  let packagePaths
+  try {
+    const canvasSlicePaths = await prepareCanvasSlices({ sourceRoot, workDir: canvasWorkDir, fsApi })
+    const options = createMacUniversalPackagerOptions({
+      sourceRoot,
+      outputRoot,
+      appBundleId: validatedBundleId,
+      minimumOs,
+      shortVersion,
+      buildVersion,
+      appPackageVersion: sourcePackage.version,
+      canvasSlicePaths
+    })
+    packagePaths = await packageApp(options)
+  } finally {
+    if (fsApi.existsSync(canvasWorkDir)) {
+      fsApi.rmSync(canvasWorkDir, { recursive: true, force: true })
+    }
+  }
   const expectedPackagePath = path.resolve(outputRoot, `${APPLICATION_NAME}-darwin-universal`)
   if (!Array.isArray(packagePaths) || packagePaths.length !== 1 ||
       path.resolve(packagePaths[0]) !== expectedPackagePath) {

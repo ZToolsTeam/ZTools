@@ -2,6 +2,7 @@ import { NETWORK_HELPER_EXECUTABLE } from '../../scripts/macos-network-bundle.mj
 import assert from 'node:assert/strict'
 import { createPackage, createPackageWithOptions, statFile, uncache } from '@electron/asar'
 import { createWindowsPackagerOptions } from '../../scripts/windows-package-contract.mjs'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -12,6 +13,7 @@ import {
   CANVAS_UNIVERSAL_ADDON,
   createMacUniversalPackagerOptions,
   createPrepareMacosCanvasUniversalHook,
+  ensureMacosCanvasSlices,
   macApplicationIconPath,
   main,
   prepareMacosCanvasUniversal,
@@ -205,6 +207,10 @@ test('keeps only the combined Darwin classic-level prebuild and excludes build/t
   assert.equal(isIgnored(options, '/node_modules/@napi-rs/canvas-darwin-arm64/skia.darwin-arm64.node'), false)
   assert.equal(isIgnored(options, '/node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node'), true)
   assert.equal(isIgnored(options, '/node_modules/@napi-rs/canvas-linux-x64-gnu/skia.linux-x64-gnu.node'), true)
+  // 防御性排除可能残留的父仓库链接，与 Windows 打包契约保持一致
+  assert.equal(isIgnored(options, '/node_modules/ztools'), true)
+  assert.equal(isIgnored(options, '/node_modules/ztools/package.json'), true)
+  assert.equal(isIgnored(options, '/node_modules/ztools/electron-client/out-test/runtime-data/linked'), true)
   assert.equal(isIgnored(options, '/tests/unit/example.test.ts'), true)
   // 打包后主进程要读 resources/app/app-icon.png，缺了它应用启动即失败；其余 resources 仍不进包
   assert.equal(isIgnored(options, '/resources'), false)
@@ -395,6 +401,134 @@ test('macOS afterPrune 钩子通过 lipo -create 合成 skia.darwin-universal.no
   const emptyBuild = path.join(temporaryRoot, 'empty')
   fs.mkdirSync(emptyBuild, { recursive: true })
   assert.doesNotThrow(() => prepareMacosCanvasUniversal({ buildPath: emptyBuild }))
+
+  // 单架构构建机（如 arm64）经 externalSlices 补齐对端 x64 切片后成功合成 Universal 并清掉单架构子包
+  const arm64OnlyBuild = path.join(temporaryRoot, 'arm64-only')
+  const arm64OnlyScope = path.join(arm64OnlyBuild, 'node_modules', '@napi-rs')
+  const arm64OnlyCanvasDir = path.join(arm64OnlyScope, 'canvas')
+  const externalX64 = path.join(temporaryRoot, 'external', 'skia.darwin-x64.node')
+  for (const [file, content] of [
+    [path.join(arm64OnlyCanvasDir, 'js-binding.js'), 'module.exports = {}'],
+    [path.join(arm64OnlyScope, 'canvas-darwin-arm64', 'skia.darwin-arm64.node'), 'local-arm64'],
+    [externalX64, 'external-x64']
+  ]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, content)
+  }
+  const hookWithExternal = createPrepareMacosCanvasUniversalHook({
+    externalSlices: { x64NodePath: externalX64 },
+    exec(_tool, args) {
+      fs.writeFileSync(args[4], Buffer.concat([fs.readFileSync(args[1]), fs.readFileSync(args[2])]))
+      return ''
+    }
+  })
+  hookWithExternal({ buildPath: arm64OnlyBuild })
+  assert.equal(fs.readFileSync(path.join(arm64OnlyCanvasDir, 'skia.darwin-universal.node'), 'utf8'), 'external-x64local-arm64')
+  assert.equal(fs.existsSync(path.join(arm64OnlyScope, 'canvas-darwin-arm64')), false)
+})
+
+test('ensureMacosCanvasSlices 按锁文件 SRI 校验补齐缺失对端切片，并在篡改/版本漂移/HTTP 失败时 Fail-Fast', async (t) => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-canvas-slices-'))
+  t.after(() => fs.rmSync(temporaryRoot, { recursive: true, force: true }))
+
+  const sourceRoot = path.join(temporaryRoot, 'source')
+  const workDir = path.join(temporaryRoot, 'work')
+  const napiScope = path.join(sourceRoot, 'node_modules', '@napi-rs')
+  fs.mkdirSync(path.join(napiScope, 'canvas'), { recursive: true })
+  const localArm64 = path.join(napiScope, 'canvas-darwin-arm64', 'skia.darwin-arm64.node')
+  fs.mkdirSync(path.dirname(localArm64), { recursive: true })
+  fs.writeFileSync(localArm64, 'arm64-binary')
+
+  const fakeTgz = Buffer.from('fake-x64-tarball-payload')
+  const validIntegrity = `sha512-${crypto.createHash('sha512').update(fakeTgz).digest('base64')}`
+  const writeLockfile = (override = {}) => {
+    const lock = {
+      name: 'ztools-electron-client',
+      lockfileVersion: 3,
+      packages: {
+        'node_modules/@napi-rs/canvas': { version: '1.2.1' },
+        'node_modules/@napi-rs/canvas-darwin-x64': {
+          version: '1.2.1',
+          resolved: 'https://registry.npmjs.org/@napi-rs/canvas-darwin-x64/-/canvas-darwin-x64-1.2.1.tgz',
+          integrity: validIntegrity,
+          ...override
+        }
+      }
+    }
+    fs.writeFileSync(path.join(sourceRoot, 'package-lock.json'), JSON.stringify(lock, null, 2))
+  }
+  writeLockfile()
+
+  let fetchCalls = 0
+  const okFetch = async () => {
+    fetchCalls += 1
+    return { ok: true, status: 200, arrayBuffer: async () => fakeTgz }
+  }
+  const fakeTarExec = (tool, args, options) => {
+    assert.equal(tool, 'tar')
+    assert.equal(options.shell, false)
+    const extractDir = args[3]
+    const targetMember = args[4]
+    const dest = path.join(extractDir, targetMember)
+    fs.mkdirSync(path.dirname(dest), { recursive: true })
+    fs.writeFileSync(dest, 'extracted-x64-binary')
+    return ''
+  }
+
+  // 1. 仅缺 x64 时拉取并校验 SRI 后解压，不改动 sourceRoot
+  const slices = await ensureMacosCanvasSlices({ sourceRoot, workDir, exec: fakeTarExec, fetchImpl: okFetch })
+  assert.equal(fetchCalls, 1)
+  assert.equal(slices.arm64NodePath, localArm64)
+  assert.equal(fs.readFileSync(slices.x64NodePath, 'utf8'), 'extracted-x64-binary')
+  assert.equal(fs.existsSync(path.join(napiScope, 'canvas-darwin-x64')), false)
+
+  // 2. 破坏性：SRI 校验失败立即拒绝
+  await assert.rejects(
+    ensureMacosCanvasSlices({
+      sourceRoot,
+      workDir: path.join(temporaryRoot, 'work-tampered'),
+      exec: fakeTarExec,
+      fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => Buffer.from('tampered') })
+    }),
+    /SHA-512 校验失败/
+  )
+
+  // 3. 破坏性：HTTP 非 200 立即拒绝
+  await assert.rejects(
+    ensureMacosCanvasSlices({
+      sourceRoot,
+      workDir: path.join(temporaryRoot, 'work-http-500'),
+      exec: fakeTarExec,
+      fetchImpl: async () => ({ ok: false, status: 500 })
+    }),
+    /HTTP 500/
+  )
+
+  // 4. 破坏性：版本与 @napi-rs/canvas 不一致立即拒绝
+  writeLockfile({ version: '1.2.0' })
+  await assert.rejects(
+    ensureMacosCanvasSlices({ sourceRoot, workDir: path.join(temporaryRoot, 'work-ver'), exec: fakeTarExec, fetchImpl: okFetch }),
+    /版本与 @napi-rs\/canvas@1\.2\.1 不一致/
+  )
+
+  // 5. 破坏性：非 HTTPS 下载地址立即拒绝
+  writeLockfile({ resolved: 'http://registry.npmjs.org/evil.tgz' })
+  await assert.rejects(
+    ensureMacosCanvasSlices({ sourceRoot, workDir: path.join(temporaryRoot, 'work-http'), exec: fakeTarExec, fetchImpl: okFetch }),
+    /缺少合法的 HTTPS 下载地址/
+  )
+
+  // 6. 本地双切片均存在时零网络请求直接返回
+  const localX64 = path.join(napiScope, 'canvas-darwin-x64', 'skia.darwin-x64.node')
+  fs.mkdirSync(path.dirname(localX64), { recursive: true })
+  fs.writeFileSync(localX64, 'x64-binary')
+  const localOnly = await ensureMacosCanvasSlices({
+    sourceRoot,
+    workDir: path.join(temporaryRoot, 'work-local'),
+    exec: () => { throw new Error('should not extract') },
+    fetchImpl: () => { throw new Error('should not fetch') }
+  })
+  assert.deepEqual(localOnly, { x64NodePath: localX64, arm64NodePath: localArm64 })
 })
 
 test('rejects a pre-existing staging directory before building or invoking Packager', async () => {
