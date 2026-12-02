@@ -120,7 +120,16 @@ jobs:
       - name: Build OSS frontend & electron-client
         env:
           ZTOOLS_RELEASE_VERSION: ${{ steps.version.outputs.windows }}
-        run: npm --prefix electron-client run build
+        run: |
+          npm --prefix electron-client run build
+          node -e "
+            const fs = require('node:fs');
+            const v = JSON.parse(fs.readFileSync('electron-client/out/assets/web/version.json', 'utf8')).version;
+            if (v !== process.env.ZTOOLS_RELEASE_VERSION) {
+              throw new Error('Expected injected version ' + process.env.ZTOOLS_RELEASE_VERSION + ', got ' + v);
+            }
+            console.log('Verified Windows injected version.json:', v);
+          "
 
       - name: Verify ZToolsService CMake version injection
         shell: pwsh
@@ -170,7 +179,24 @@ jobs:
       - name: Build OSS frontend, electron-client & macOS native helpers
         env:
           ZTOOLS_RELEASE_VERSION: ${{ steps.version.outputs.macos }}
-        run: npm --prefix electron-client run build
+        run: |
+          npm --prefix electron-client run build
+          node -e "
+            const fs = require('node:fs');
+            const v = JSON.parse(fs.readFileSync('electron-client/out/assets/web/version.json', 'utf8')).version;
+            if (v !== process.env.ZTOOLS_RELEASE_VERSION) {
+              throw new Error('Expected injected version ' + process.env.ZTOOLS_RELEASE_VERSION + ', got ' + v);
+            }
+            console.log('Verified macOS injected version.json:', v);
+          "
 
-      - name: Run macOS OSS contract checks
-        run: npm --prefix electron-client run test:mac:contracts
+      - name: Run macOS OSS packaging & plugin gate tests
+        run: |
+          npm --prefix electron-client run lint
+          npm --prefix electron-client run build:test
+          node --test \
+            electron-client/tests/scripts/test-macos-bundle-version.mjs \
+            electron-client/tests/scripts/test-package-macos-universal.mjs \
+            electron-client/out-test/tests/unit/macos-app-update.test.js \
+            electron-client/out-test/tests/unit/plugin-runtime-target-resolver.test.js \
+            electron-client/out-test/tests/unit/plugin-install-service.test.js
