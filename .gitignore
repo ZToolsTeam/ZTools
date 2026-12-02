@@ -38,6 +38,9 @@ scratch/
 !assets/screenshots/*.jpg
 !assets/screenshots/*.jpeg
 !electron-client/resources/app/app-icon.png
+!electron-client/resources/app/tray/*.png
+!electron-client/tests/fixtures/**/*.png
+!frontend/public/bundled-plugins/**/screenshots/**/*.png
 !tests/fixtures/plugins/**/icon.png
 
 # ---------------------------------------------------------------------------
