@@ -1800,3 +1800,127 @@ test('installs signed native plugin by prefetching signedCommonLibs concurrently
   assert.equal(failComplete?.payload.errorCode, errorCodes.networkError)
   await assert.rejects(() => fs.access(path.join(rootFail, 'Plugins', 'video-downloader')))
 })
+
+test('主进程安装兜底门禁：绕过前端直调 startInstall 或本地预置不兼容插件时均按平台 minAppVersion 拦截', async (context) => {
+  // 1. validateMethodParams 允许合法可选 minAppVersion，拒绝非法格式
+  assert.doesNotThrow(() => validateMethodParams('plugin_install', {
+    pluginId: 'plugin.test',
+    url: 'https://cdn.example/plugin-2.0.0.zip',
+    version: '2.0.0',
+    checksum: 'a'.repeat(64),
+    fileSize: 1024,
+    minAppVersion: '1.5.0.0'
+  }))
+  assert.throws(
+    () => validateMethodParams('plugin_install', {
+      pluginId: 'plugin.test',
+      url: 'https://cdn.example/plugin-2.0.0.zip',
+      version: '2.0.0',
+      checksum: 'a'.repeat(64),
+      fileSize: 1024,
+      minAppVersion: '1.5.0-beta'
+    }),
+    (error: unknown) => error instanceof ZToolsError && error.code === errorCodes.invalidRequest
+  )
+
+  // 2. 构造含分平台 minAppVersion 的 ZIP：Windows 需要 1.5.0.0，macOS 需要 1.3.0.0
+  const zipBytes = pluginZip('2.0.0', [], {
+    targets: [
+      { id: 'win-x64', platform: 'windows', runtime: 'electron', arch: 'x64', minAppVersion: '1.5.0.0' },
+      { id: 'mac-any', platform: 'macos', runtime: 'electron', arch: 'any', minAppVersion: '1.3.0.0' }
+    ],
+    nativeComponents: []
+  })
+
+  // Windows 1.4.0.0 绕过前端直接调用 startInstall：被主进程拦截且绝不落盘
+  const winRoot = runtimeRoot('plugin-min-app-win-block')
+  const winEvents: PublishedEvent[] = []
+  const winService = new PluginInstallService(winRoot, createPublisher(winEvents), {
+    runtimeTarget: windowsX64Electron,
+    appVersion: '1.4.0.0',
+    fetchImpl: (async () => response(zipBytes)) as typeof fetch
+  })
+  context.after(async () => {
+    await winService.stop()
+    await fs.rm(winRoot, { recursive: true, force: true })
+  })
+  await winService.startInstall({
+    pluginId: 'plugin.test',
+    url: 'https://cdn.example/plugin-2.0.0.zip',
+    version: '2.0.0',
+    checksum: sha256(zipBytes),
+    fileSize: zipBytes.length
+  }, false)
+  await winService.waitForIdle()
+  const winComplete = winEvents.find((e) => e.type === 'plugin_install_complete')
+  assert.equal(winComplete?.payload.success, false)
+  assert.equal(winComplete?.payload.errorCode, 'PLUGIN_VERSION_INCOMPATIBLE')
+  assert.match(String(winComplete?.payload.error), /1\.5\.0\.0/)
+  await assert.rejects(() => fs.access(path.join(winRoot, 'Plugins', 'plugin.test')))
+
+  // macOS 1.4.0.0 安装同一个包：满足 macOS target >= 1.3.0.0 成功落盘
+  const macRoot = runtimeRoot('plugin-min-app-mac-allow')
+  const macEvents: PublishedEvent[] = []
+  const macService = new PluginInstallService(macRoot, createPublisher(macEvents), {
+    runtimeTarget: macArm64Electron,
+    appVersion: '1.4.0.0',
+    fetchImpl: (async () => response(zipBytes)) as typeof fetch
+  })
+  context.after(async () => {
+    await macService.stop()
+    await fs.rm(macRoot, { recursive: true, force: true })
+  })
+  await macService.startInstall({
+    pluginId: 'plugin.test',
+    url: 'https://cdn.example/plugin-2.0.0.zip',
+    version: '2.0.0',
+    checksum: sha256(zipBytes),
+    fileSize: zipBytes.length
+  }, false)
+  await macService.waitForIdle()
+  assert.equal(macEvents.find((e) => e.type === 'plugin_install_complete')?.payload.success, true)
+
+  // 3. 商店目录透传更高 minAppVersion（即使 ZIP 内 target 门槛较低）也必须拦截
+  const catalogBlockEvents: PublishedEvent[] = []
+  const macCatalogService = new PluginInstallService(runtimeRoot('plugin-catalog-min-block'), createPublisher(catalogBlockEvents), {
+    runtimeTarget: macArm64Electron,
+    appVersion: '1.4.0.0',
+    fetchImpl: (async () => response(zipBytes)) as typeof fetch
+  })
+  context.after(async () => {
+    await macCatalogService.stop()
+  })
+  await macCatalogService.startInstall({
+    pluginId: 'plugin.test',
+    url: 'https://cdn.example/plugin-2.0.0.zip',
+    version: '2.0.0',
+    checksum: sha256(zipBytes),
+    fileSize: zipBytes.length,
+    minAppVersion: '1.6.0.0'
+  }, false)
+  await macCatalogService.waitForIdle()
+  const catalogBlockEvent = catalogBlockEvents.find((e) => e.type === 'plugin_install_complete')
+  assert.equal(catalogBlockEvent?.payload.success, false)
+  assert.equal(catalogBlockEvent?.payload.errorCode, 'PLUGIN_VERSION_INCOMPATIBLE')
+  assert.match(String(catalogBlockEvent?.payload.error), /1\.6\.0\.0/)
+
+  // 4. 本地离线直接拷贝进 Plugins/ 目录的不兼容插件，在 withPluginDirectory 时同样被主进程拦截
+  const offlineDir = path.join(winRoot, 'Plugins', 'offline.high')
+  await fs.mkdir(offlineDir, { recursive: true })
+  await fs.writeFile(path.join(offlineDir, 'index.html'), '<html>ok</html>', 'utf8')
+  await fs.writeFile(path.join(offlineDir, 'plugin.json'), JSON.stringify({
+    id: 'offline.high',
+    name: 'Offline High Version',
+    version: '1.0.0',
+    entry: 'index.html',
+    targets: [{ id: 'win-x64', platform: 'windows', runtime: 'electron', arch: 'x64', minAppVersion: '1.5.0.0' }],
+    nativeComponents: []
+  }), 'utf8')
+  await assert.rejects(
+    () => winService.withPluginDirectory('offline.high', async () => 'should-not-run'),
+    (error: unknown) =>
+      error instanceof ZToolsError &&
+      error.details?.errorCode === 'PLUGIN_VERSION_INCOMPATIBLE' &&
+      error.details?.minAppVersion === '1.5.0.0'
+  )
+})

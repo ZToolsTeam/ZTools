@@ -152,4 +152,29 @@ describe('PluginCard3D', () => {
       expect(wrapper.text()).not.toContain('4.8')
     }
   })
+
+  it('不兼容更新时隐藏直达更新按钮并展示当前平台最低版本告警提示', async () => {
+    const wrapper = mount(PluginCard3D, {
+      props: {
+        plugin: {
+          pluginId: 'plugin-incompat',
+          name: 'Plugin Incompat',
+          description: 'needs newer host'
+        },
+        isInstalled: true,
+        updateInfo: {
+          hasUpdate: true,
+          version: '2.0.0',
+          incompatible: true,
+          incompatReason: '需要客户端版本 >= 1.5.0.0（当前 1.4.0.0），请先升级客户端'
+        }
+      }
+    })
+
+    expect(wrapper.find('.card-icon-btn.update').exists()).toBe(false)
+    const warnMark = wrapper.find('.card-mark-status.is-incompat')
+    expect(warnMark.exists()).toBe(true)
+    expect(warnMark.attributes('title')).toContain('1.5.0.0')
+    expect(apiMocks.downloadPluginUpdate).not.toHaveBeenCalled()
+  })
 })

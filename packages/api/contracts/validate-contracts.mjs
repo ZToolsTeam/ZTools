@@ -28,7 +28,7 @@ function assertSchemaShape(schema, file, seen = new Set()) {
   seen.add(schema)
   const knownKeywords = new Set([
     '$schema', '$id', '$ref', 'title', 'description', 'type', 'required', 'properties',
-    'additionalProperties', 'enum', 'const', 'pattern', 'minLength', 'minimum', 'maximum', 'items', 'allOf', 'if', 'then'
+    'additionalProperties', 'enum', 'const', 'pattern', 'minLength', 'minimum', 'maximum', 'items', 'uniqueItems', 'allOf', 'if', 'then'
   ])
   for (const keyword of Object.keys(schema)) {
     assert(knownKeywords.has(keyword), `${file}: validator does not implement schema keyword ${keyword}`)
@@ -115,9 +115,21 @@ function validate(instance, schema, schemaFile, dataPath = '$') {
       }
     }
   }
-  if ((schema.type === 'array' || (Array.isArray(schema.type) && schema.type.includes('array'))) && Array.isArray(instance) && schema.items) {
-    for (let index = 0; index < instance.length; index += 1) {
-      errors.push(...validate(instance[index], schema.items, schemaFile, `${dataPath}[${index}]`))
+  if ((schema.type === 'array' || (Array.isArray(schema.type) && schema.type.includes('array'))) && Array.isArray(instance)) {
+    if (schema.items) {
+      for (let index = 0; index < instance.length; index += 1) {
+        errors.push(...validate(instance[index], schema.items, schemaFile, `${dataPath}[${index}]`))
+      }
+    }
+    if (schema.uniqueItems === true) {
+      const seenItems = new Set()
+      for (let index = 0; index < instance.length; index += 1) {
+        const key = JSON.stringify(instance[index])
+        if (seenItems.has(key)) {
+          errors.push(`${dataPath}[${index}]: array items must be unique`)
+        }
+        seenItems.add(key)
+      }
     }
   }
   if (schema.allOf) {
@@ -351,6 +363,10 @@ assertInvalid({ ...validTarget, arch: 'unknown' }, 'platform-target.schema.json'
 assertInvalid({ ...validTarget, platform: 'macos', runtime: 'legacy-delphi' }, 'platform-target.schema.json', 'Mac Delphi target is not a new runtime')
 assertInvalid({ ...validTarget, platform: 'macos', arch: 'ia32' }, 'platform-target.schema.json', 'Mac cannot run an ia32 Electron target')
 assertInvalid({ ...validTarget, minSdkContractVersion: 0 }, 'platform-target.schema.json', 'zero minimum contract version')
+assertValid({ ...validTarget, minAppVersion: '1.3.0.4', optionalHostApis: ['image_ocr', 'tool_image'] }, 'platform-target.schema.json', 'valid target minAppVersion and optionalHostApis')
+assertInvalid({ ...validTarget, minAppVersion: '1.3.0-beta' }, 'platform-target.schema.json', 'invalid target minAppVersion SemVer suffix')
+assertInvalid({ ...validTarget, optionalHostApis: ['image_ocr', 'image_ocr'] }, 'platform-target.schema.json', 'duplicate optionalHostApis')
+assertInvalid({ ...validTarget, optionalHostApis: ['ImageOCR'] }, 'platform-target.schema.json', 'invalid optionalHostApis identifier')
 assertInvalid({ ...validTarget, id: 'Windows_Electron' }, 'platform-target.schema.json', 'invalid stable target id')
 assertInvalid({ ...validTarget, abi: 'ztools-native-host' }, 'platform-target.schema.json', 'unversioned ABI')
 assertInvalid({ ...validTarget, channel: 'stable' }, 'platform-target.schema.json', 'release channel is outside target schema')

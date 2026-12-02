@@ -1,63 +1,79 @@
-import { List, Form, ActionPanel, Action, Icon, showToast, Toast, useNavigation, useState, useEffect, useRef, useLocale, LocalStorage, confirmAlert } from "@ztools/declarative-ui";
+import { List, Form, ActionPanel, Action, Icon, Color, showToast, Toast, Clipboard, useNavigation, useState, useEffect, useRef, useLocale, LocalStorage, confirmAlert } from "@ztools/declarative-ui";
 import { t } from "./i18n.js";
-import { createTodo, updateTodoItem, deleteTodoItem, clearCompletedTodos, filterAndSearchTodos, readStoredTodos, formatListDate, CorruptTodosError, isBlankQuery, quickAddTitle, TODOS_STORAGE_KEY } from "./logic.js";
+import { createTodo, updateTodoItem, deleteTodoItem, clearCompletedTodos, filterAndSearchTodos, readStoredTodos, formatListDate, formatLocalDateKey, isValidDateKey, isTodoDueTodayOrOverdue, parseQuickAddInput, normalizeTags, exportTodosToMarkdown, CorruptTodosError, isBlankQuery, quickAddTitle, TODOS_STORAGE_KEY } from "./logic.js";
 import { updateStorageItem, hostUpgradeError } from "./host-compat.js";
 function errorMessage(err) {
     return err instanceof Error && err.message ? err.message : String(err);
 }
-/**
- * 新建待办事项 Form 表单
- */
-export function CreateTodoForm({ onCreated, initialTitle = "" }) {
+function parseTagsText(raw) {
+    return normalizeTags((raw || "").split(/[\s,，]+/).filter(Boolean));
+}
+function formatPriorityLabel(priority) {
+    return priority === "high" ? t("priorityHigh") : priority === "low" ? t("priorityLow") : t("priorityMedium");
+}
+function formatQuickAddSubtitle(parsed) {
+    if (!parsed.hasSyntaxSugar)
+        return t("quickAddSubtitle");
+    const parts = [formatPriorityLabel(parsed.priority)];
+    if (parsed.tags.length > 0) {
+        parts.push(parsed.tags.map((tag) => `#${tag}`).join(" "));
+    }
+    if (parsed.dueDate) {
+        const todayKey = formatLocalDateKey();
+        parts.push(parsed.dueDate === todayKey ? t("dueTodayTag") : t("dueDateTag", { date: parsed.dueDate }));
+    }
+    return t("quickAddSugarSubtitle", { details: parts.join(" · ") });
+}
+function TodoFormEditor(options) {
     useLocale();
     const { pop } = useNavigation();
-    const [title, setTitle] = useState(initialTitle);
-    const [priority, setPriority] = useState("medium");
+    const [title, setTitle] = useState(options.initialTitle);
+    const [priority, setPriority] = useState(options.initialPriority);
+    const [tagsText, setTagsText] = useState(options.initialTags.join(" "));
+    const [dueDate, setDueDate] = useState(options.initialDueDate);
     const [error, setError] = useState(undefined);
-    // 保存进行中再按 ⌘↵ 不会重复创建
+    const [dueDateError, setDueDateError] = useState(undefined);
+    // 保存进行中再按 ⌘↵ 不会重复提交
     const submitting = useRef(false);
     const handleSubmit = async (values) => {
         const todoTitle = typeof values.title === "string" && values.title ? values.title : title;
         const todoPriority = (typeof values.priority === "string" && values.priority ? values.priority : priority);
+        const todoTagsRaw = typeof values.tags === "string" ? values.tags : tagsText;
+        const todoDueRaw = (typeof values.dueDate === "string" ? values.dueDate : dueDate).trim();
         if (!todoTitle || !todoTitle.trim()) {
             setError(t("titleEmptyError"));
             await showToast(Toast.Style.Failure, t("titleEmptyToast"));
+            return;
+        }
+        if (todoDueRaw && !isValidDateKey(todoDueRaw)) {
+            setDueDateError(t("dueDateInvalidError"));
+            await showToast(Toast.Style.Failure, t("dueDateInvalidToast"), t("dueDateInvalidError"));
             return;
         }
         if (submitting.current)
             return;
         submitting.current = true;
         try {
-            const newTodo = createTodo(todoTitle, todoPriority);
-            if (!(await onCreated(newTodo)))
+            const ok = await options.onSave({
+                title: todoTitle.trim(),
+                priority: todoPriority,
+                tags: parseTagsText(todoTagsRaw),
+                dueDate: todoDueRaw
+            });
+            if (!ok)
                 return;
-            await showToast(Toast.Style.Success, t("createSuccess"));
+            await showToast(Toast.Style.Success, t(options.successToastKey));
             pop();
         }
         catch (err) {
             const message = errorMessage(err);
             setError(message);
-            await showToast(Toast.Style.Failure, t("createFailed"), message);
+            await showToast(Toast.Style.Failure, t(options.failedToastKey), message);
         }
         finally {
             submitting.current = false;
         }
     };
-    return renderTodoFormView({
-        navigationTitle: t("formNavTitle"),
-        title,
-        priority,
-        error,
-        onTitleChange: (val) => {
-            setTitle(val);
-            if (error)
-                setError(undefined);
-        },
-        onPriorityChange: setPriority,
-        onSubmit: handleSubmit
-    });
-}
-function renderTodoFormView(options) {
     return Form({
         navigationTitle: options.navigationTitle,
         // 只保留「保存」：返回用 Esc，表单里 ⌘↵ 也是保存
@@ -65,7 +81,7 @@ function renderTodoFormView(options) {
             Action.SubmitForm({
                 title: t("saveTodo"),
                 icon: Icon.Check,
-                onSubmit: options.onSubmit
+                onSubmit: handleSubmit
             })
         ])
     }, [
@@ -73,71 +89,80 @@ function renderTodoFormView(options) {
             id: "title",
             title: t("titleField"),
             placeholder: t("titlePlaceholder"),
-            value: options.title,
-            error: options.error,
+            value: title,
+            error,
             autoFocus: true,
-            onChange: options.onTitleChange
+            onChange: (val) => {
+                setTitle(val);
+                if (error)
+                    setError(undefined);
+            }
         }),
         Form.Dropdown({
             id: "priority",
             title: t("priorityField"),
-            value: options.priority,
-            onChange: (val) => options.onPriorityChange(val)
+            value: priority,
+            onChange: (val) => setPriority(val)
         }, [
             Form.Dropdown.Item({ title: t("priorityHigh"), value: "high" }),
             Form.Dropdown.Item({ title: t("priorityMedium"), value: "medium" }),
             Form.Dropdown.Item({ title: t("priorityLow"), value: "low" })
-        ])
+        ]),
+        Form.TextField({
+            id: "tags",
+            title: t("tagsField"),
+            placeholder: t("tagsPlaceholder"),
+            value: tagsText,
+            onChange: setTagsText
+        }),
+        Form.TextField({
+            id: "dueDate",
+            title: t("dueDateField"),
+            placeholder: t("dueDatePlaceholder"),
+            value: dueDate,
+            error: dueDateError,
+            onChange: (val) => {
+                setDueDate(val);
+                if (dueDateError)
+                    setDueDateError(undefined);
+            }
+        })
     ]);
+}
+/**
+ * 新建待办事项 Form 表单
+ */
+export function CreateTodoForm({ onCreated, initialTitle = "", initialPriority = "medium", initialTags = [], initialDueDate = "" }) {
+    return TodoFormEditor({
+        navigationTitle: t("formNavTitle"),
+        initialTitle,
+        initialPriority,
+        initialTags,
+        initialDueDate,
+        successToastKey: "createSuccess",
+        failedToastKey: "createFailed",
+        onSave: async ({ title, priority, tags, dueDate }) => {
+            const newTodo = createTodo(title, priority, {
+                tags,
+                dueDate: dueDate || undefined
+            });
+            return onCreated(newTodo);
+        }
+    });
 }
 /**
  * 编辑已有待办事项 Form 表单（保留原完成状态与创建时间）
  */
 export function EditTodoForm({ todo, onSaved }) {
-    useLocale();
-    const { pop } = useNavigation();
-    const [title, setTitle] = useState(todo.title);
-    const [priority, setPriority] = useState(todo.priority);
-    const [error, setError] = useState(undefined);
-    const submitting = useRef(false);
-    const handleSubmit = async (values) => {
-        const todoTitle = typeof values.title === "string" && values.title ? values.title : title;
-        const todoPriority = (typeof values.priority === "string" && values.priority ? values.priority : priority);
-        if (!todoTitle || !todoTitle.trim()) {
-            setError(t("titleEmptyError"));
-            await showToast(Toast.Style.Failure, t("titleEmptyToast"));
-            return;
-        }
-        if (submitting.current)
-            return;
-        submitting.current = true;
-        try {
-            if (!(await onSaved({ title: todoTitle.trim(), priority: todoPriority })))
-                return;
-            await showToast(Toast.Style.Success, t("editSuccess"));
-            pop();
-        }
-        catch (err) {
-            const message = errorMessage(err);
-            setError(message);
-            await showToast(Toast.Style.Failure, t("editFailed"), message);
-        }
-        finally {
-            submitting.current = false;
-        }
-    };
-    return renderTodoFormView({
+    return TodoFormEditor({
         navigationTitle: t("formEditNavTitle"),
-        title,
-        priority,
-        error,
-        onTitleChange: (val) => {
-            setTitle(val);
-            if (error)
-                setError(undefined);
-        },
-        onPriorityChange: setPriority,
-        onSubmit: handleSubmit
+        initialTitle: todo.title,
+        initialPriority: todo.priority,
+        initialTags: todo.tags || [],
+        initialDueDate: todo.dueDate || "",
+        successToastKey: "editSuccess",
+        failedToastKey: "editFailed",
+        onSave: onSaved
     });
 }
 function toLoadError(err) {
@@ -260,12 +285,15 @@ export default function TodoCommand() {
             await showToast(Toast.Style.Success, count > 0 ? t("clearedCompleted", { count }) : t("noCompletedTodos"));
         }
     };
-    const handleQuickAdd = async (title) => {
+    const handleQuickAdd = async (parsed) => {
         if (adding.current)
             return;
         adding.current = true;
         try {
-            const item = createTodo(title, "medium");
+            const item = createTodo(parsed.title, parsed.priority, {
+                tags: parsed.tags,
+                dueDate: parsed.dueDate
+            });
             if (await commit(current => [item, ...current])) {
                 setSearchText("");
                 if (filter === "completed")
@@ -280,13 +308,32 @@ export default function TodoCommand() {
             adding.current = false;
         }
     };
-    const handleOpenCreateForm = (initialTitle = "") => {
+    const handleExportMarkdown = async () => {
+        const target = filtered.length > 0 ? filtered : todos;
+        if (target.length === 0) {
+            await showToast(Toast.Style.Failure, t("exportMarkdownEmpty"));
+            return;
+        }
+        try {
+            const markdown = exportTodosToMarkdown(target);
+            await Clipboard.copy(markdown);
+            await showToast(Toast.Style.Success, t("exportMarkdownSuccess", { count: target.length }));
+        }
+        catch (err) {
+            await showToast(Toast.Style.Failure, t("exportMarkdownFailed"), errorMessage(err));
+        }
+    };
+    const handleOpenCreateForm = (initialInput = "") => {
         if (!writable.current) {
             showToast(Toast.Style.Failure, t("cannotEditTitle"), t("cannotEditDesc"));
             return;
         }
+        const parsed = parseQuickAddInput(initialInput);
         push(() => CreateTodoForm({
-            initialTitle,
+            initialTitle: parsed.hasSyntaxSugar ? parsed.title : initialInput.trim(),
+            initialPriority: parsed.hasSyntaxSugar ? parsed.priority : "medium",
+            initialTags: parsed.hasSyntaxSugar ? parsed.tags : [],
+            initialDueDate: parsed.hasSyntaxSugar ? (parsed.dueDate || "") : "",
             onCreated: async (newTodo) => {
                 const ok = await commit(current => [newTodo, ...current]);
                 if (ok && filter === "completed")
@@ -351,6 +398,12 @@ export default function TodoCommand() {
             shortcut: { modifiers: ["ctrl"], key: "n" },
             onAction: () => handleOpenCreateForm()
         }),
+        ...(todos.length > 0 && !loadError ? [Action({
+                title: t("exportMarkdown"),
+                icon: Icon.Document,
+                shortcut: { modifiers: ["ctrl", "shift"], key: "m" },
+                onAction: handleExportMarkdown
+            })] : []),
         // 没有已完成项时不提供「清空已完成」，避免空状态下次动作是无效操作
         ...(todos.some((item) => item.completed) ? [Action({
                 title: t("clearCompleted"),
@@ -361,6 +414,11 @@ export default function TodoCommand() {
     // 有输入且没有标题完全相同的待办时，「添加待办」始终排第一，回车即添加；
     // 部分匹配的已有待办排在后面，要操作它们用 ↓ 选中
     const quickTitle = loaded && !loadError ? quickAddTitle(filtered, searchText) : null;
+    const parsedQuick = quickTitle ? parseQuickAddInput(searchText) : null;
+    const todayKey = formatLocalDateKey();
+    const activeCount = todos.filter((item) => !item.completed).length;
+    const todayCount = todos.filter((item) => !item.completed && Boolean(item.dueDate) && item.dueDate <= todayKey).length;
+    const completedCount = todos.length - activeCount;
     const emptyTitle = loadError ? (loadError.corrupt ? t("emptyCorrupt") : t("emptyLoadErr")) : blankQuery
         ? t("emptyBlankQuery")
         : !loaded
@@ -369,6 +427,13 @@ export default function TodoCommand() {
                 ? t("emptyNone")
                 : t("emptyFilterNone");
     const emptyDescription = loadError ? (loadError.corrupt ? t("emptyLoadErrCorruptSub", { message: loadError.message }) : t("emptyLoadErrSub", { message: loadError.message })) : blankQuery ? t("emptyBlankQuerySub") : !loaded ? "" : t("emptyHintSub");
+    const sectionTitle = filter === "all"
+        ? t("sectionAll", { count: filtered.length })
+        : filter === "today"
+            ? t("sectionToday", { count: filtered.length })
+            : filter === "active"
+                ? t("sectionActive", { count: filtered.length })
+                : t("sectionCompleted", { count: filtered.length });
     return List({
         // 读取完成前交给客户端显示加载状态，不提前下「还没有待办」的结论
         isLoading: !loaded && !loadError,
@@ -378,6 +443,7 @@ export default function TodoCommand() {
         onSearchTextChange: (text) => setSearchText(text),
         ...(loadError ? {} : {
             filterBar: {
+                ...(todos.length > 0 ? { summaryText: t("summaryBar", { active: activeCount, today: todayCount, completed: completedCount }) } : {}),
                 actions: [
                     {
                         id: "new-todo",
@@ -396,6 +462,7 @@ export default function TodoCommand() {
             onChange: (val) => setFilter(val)
         }, [
             List.Dropdown.Item({ title: t("filterAll"), value: "all" }),
+            List.Dropdown.Item({ title: t("filterToday"), value: "today" }),
             List.Dropdown.Item({ title: t("filterActive"), value: "active" }),
             List.Dropdown.Item({ title: t("filterCompleted"), value: "completed" })
         ]),
@@ -403,59 +470,71 @@ export default function TodoCommand() {
     }, [
         // 没有任何条目时不输出分组：否则空状态上方会多一个「全部待办 (0)」标题
         ...(quickTitle || filtered.length > 0 ? [List.Section({
-                title: filter === "all" ? t("sectionAll", { count: filtered.length }) : filter === "active" ? t("sectionActive", { count: filtered.length }) : t("sectionCompleted", { count: filtered.length })
+                title: sectionTitle
             }, [
-                ...(quickTitle
+                ...(quickTitle && parsedQuick
                     ? [
                         List.Item({
                             id: "quick-add",
                             title: t("quickAddTitle", { title: quickTitle }),
-                            subtitle: t("quickAddSubtitle"),
+                            subtitle: formatQuickAddSubtitle(parsedQuick),
                             icon: Icon.Plus,
                             actions: ActionPanel({ title: t("actionsTitle") }, [
-                                Action({ title: t("quickAddAction"), icon: Icon.Plus, onAction: () => handleQuickAdd(quickTitle) }),
-                                Action({ title: t("addWithDetailsAction"), icon: Icon.Pencil, onAction: () => handleOpenCreateForm(quickTitle) })
+                                Action({ title: t("quickAddAction"), icon: Icon.Plus, onAction: () => handleQuickAdd(parsedQuick) }),
+                                Action({ title: t("addWithDetailsAction"), icon: Icon.Pencil, onAction: () => handleOpenCreateForm(searchText) })
                             ])
                         })
                     ]
                     : []),
-                ...filtered.map((item) => List.Item({
-                    id: item.id,
-                    title: item.title,
-                    subtitle: item.priority === "high" ? t("priorityHigh") : item.priority === "medium" ? t("priorityMedium") : t("priorityLow"),
-                    icon: item.completed ? Icon.Check : Icon.Circle,
-                    accessories: [
-                        {
-                            text: item.completed ? t("statusCompleted") : t("statusPending")
-                        },
-                        ...(item.createdAt > 0 ? [{ text: formatListDate(item.createdAt) }] : [])
-                    ],
-                    actions: ActionPanel({ title: t("todoActionsTitle") }, [
-                        Action({
-                            title: item.completed ? t("markIncomplete") : t("markCompleted"),
-                            icon: item.completed ? Icon.Circle : Icon.Check,
-                            onAction: () => handleToggle(item.id)
-                        }),
-                        Action({
-                            title: t("editTodo"),
-                            icon: Icon.Pencil,
-                            shortcut: { modifiers: ["ctrl"], key: "e" },
-                            onAction: () => handleOpenEditForm(item)
-                        }),
-                        Action.CopyToClipboard({
-                            title: t("copyTitle"),
-                            content: item.title,
-                            icon: Icon.CopyClipboard
-                        }),
-                        Action({
-                            title: t("deleteTodo"),
-                            icon: Icon.Trash,
-                            style: Action.Style.Destructive,
-                            shortcut: { modifiers: ["ctrl"], key: "backspace" },
-                            onAction: () => handleDelete(item)
-                        })
-                    ])
-                }))
+                ...filtered.map((item) => {
+                    const dueState = !item.completed ? isTodoDueTodayOrOverdue(item) : null;
+                    const dueAccessory = item.dueDate
+                        ? dueState === "overdue"
+                            ? { tag: { value: t("dueOverdueTag"), color: Color.Red } }
+                            : dueState === "today"
+                                ? { tag: t("dueTodayTag") }
+                                : { tag: item.dueDate }
+                        : null;
+                    return List.Item({
+                        id: item.id,
+                        title: item.title,
+                        subtitle: formatPriorityLabel(item.priority),
+                        icon: item.completed ? Icon.Check : Icon.Circle,
+                        accessories: [
+                            ...(item.tags && item.tags.length > 0 ? item.tags.map((tag) => ({ tag: `#${tag}` })) : []),
+                            ...(dueAccessory ? [dueAccessory] : []),
+                            {
+                                text: item.completed ? t("statusCompleted") : t("statusPending")
+                            },
+                            ...(item.createdAt > 0 ? [{ text: formatListDate(item.createdAt) }] : [])
+                        ],
+                        actions: ActionPanel({ title: t("todoActionsTitle") }, [
+                            Action({
+                                title: item.completed ? t("markIncomplete") : t("markCompleted"),
+                                icon: item.completed ? Icon.Circle : Icon.Check,
+                                onAction: () => handleToggle(item.id)
+                            }),
+                            Action({
+                                title: t("editTodo"),
+                                icon: Icon.Pencil,
+                                shortcut: { modifiers: ["ctrl"], key: "e" },
+                                onAction: () => handleOpenEditForm(item)
+                            }),
+                            Action.CopyToClipboard({
+                                title: t("copyTitle"),
+                                content: item.title,
+                                icon: Icon.CopyClipboard
+                            }),
+                            Action({
+                                title: t("deleteTodo"),
+                                icon: Icon.Trash,
+                                style: Action.Style.Destructive,
+                                shortcut: { modifiers: ["ctrl"], key: "backspace" },
+                                onAction: () => handleDelete(item)
+                            })
+                        ])
+                    });
+                })
             ])] : []),
         // 没有可显示的待办时用空状态说明原因与下一步，不再塞一条可选中的占位行；
         // 空列表时回车、⌘K 由客户端回退到上面的 List 级动作（新建 / 重新读取）

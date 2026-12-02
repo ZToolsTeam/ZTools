@@ -1,6 +1,6 @@
-import { List, Form, ActionPanel, Action, Icon, showToast, Toast, useState, useRef, useEffect, useNavigation, useLocale, Clipboard } from "@ztools/declarative-ui";
+import { List, Form, ActionPanel, Action, Icon, Color, showToast, Toast, useState, useRef, useEffect, useNavigation, useLocale, Clipboard } from "@ztools/declarative-ui";
 import { t } from "./i18n.js";
-import { calculateMultiHash, calculateFileHash, decodeBase64, encodeBase64, aesEncrypt, aesDecrypt, calculateHmac, valueMarkdown } from "./logic.js";
+import { calculateMultiHash, calculateFileHash, pickFileForHash, matchClipboardChecksum, decodeBase64, encodeBase64, aesEncrypt, aesDecrypt, calculateHmac, valueMarkdown } from "./logic.js";
 import { createCompatFileInputProps } from "./host-compat.js";
 import { usePopoutValue } from "./popout-state.js";
 import { encodeText, decodeText, hasLoneSurrogate } from "./codecs.js";
@@ -136,28 +136,90 @@ export default function CryptoToolCommand() {
     const [aesDraft, setAesDraft] = usePopoutValue("aesDraft", () => DEFAULT_AES_DRAFT, isAesDraft);
     const [hmacDraft, setHmacDraft] = usePopoutValue("hmacDraft", () => DEFAULT_HMAC_DRAFT, isHmacDraft);
     const [fileHash, setFileHash] = useState(null);
+    const [checksumMatch, setChecksumMatch] = useState(null);
     const { push } = useNavigation();
     const clearAllInput = () => {
         setFileHash(null);
+        setChecksumMatch(null);
         setInputText("");
+    };
+    const computeFileHashByPath = async (targetPath) => {
+        const normalized = targetPath.trim();
+        if (!normalized)
+            return;
+        try {
+            const res = await calculateFileHash(normalized);
+            setFileHash(res);
+            setInputText("");
+            setMode("hash");
+            let autoMatch = null;
+            try {
+                const clipText = await Clipboard.readText();
+                autoMatch = matchClipboardChecksum(res, clipText ?? "");
+            }
+            catch {
+                autoMatch = null;
+            }
+            setChecksumMatch(autoMatch);
+            if (autoMatch?.isMatch && autoMatch.matchedAlgorithm) {
+                await showToast(Toast.Style.Success, t("checksumMatchedToast", { algo: autoMatch.matchedAlgorithm }), res.fileName);
+            }
+            else {
+                await showToast(Toast.Style.Success, t("fileHashSuccess"), res.fileName);
+            }
+        }
+        catch (err) {
+            await showToast(Toast.Style.Failure, t("fileHashFailed"), err instanceof Error ? err.message : String(err));
+        }
+    };
+    const pickFileAndHash = async () => {
+        try {
+            const picked = await pickFileForHash(t("pickFileDialogTitle"));
+            if (!picked)
+                return;
+            await computeFileHashByPath(picked);
+        }
+        catch (err) {
+            await showToast(Toast.Style.Failure, t("fileHashFailed"), err instanceof Error ? err.message : String(err));
+        }
+    };
+    const verifyClipboardChecksum = async () => {
+        if (!fileHash)
+            return;
+        try {
+            const clipText = await Clipboard.readText();
+            if (!clipText || !clipText.trim()) {
+                await showToast(Toast.Style.Failure, t("clipboardEmpty"));
+                return;
+            }
+            const match = matchClipboardChecksum(fileHash, clipText);
+            if (!match) {
+                setChecksumMatch(null);
+                await showToast(Toast.Style.Failure, t("checksumInvalidClipboardToast"));
+                return;
+            }
+            setChecksumMatch(match);
+            if (match.isMatch && match.matchedAlgorithm) {
+                await showToast(Toast.Style.Success, t("checksumMatchedToast", { algo: match.matchedAlgorithm }), fileHash.fileName);
+            }
+            else {
+                await showToast(Toast.Style.Failure, t("checksumMismatchToast"), t("checksumMismatchToastMsg"));
+            }
+        }
+        catch (err) {
+            await showToast(Toast.Style.Failure, t("readClipboardFailed"), err instanceof Error ? err.message : String(err));
+        }
     };
     const fileInputProps = createCompatFileInputProps(async (files) => {
         const targetPath = files[0]?.trim();
         if (!targetPath)
             return;
-        try {
-            const res = await calculateFileHash(targetPath);
-            setFileHash(res);
-            setMode("hash");
-            await showToast(Toast.Style.Success, t("fileHashSuccess"), res.fileName);
-        }
-        catch (err) {
-            await showToast(Toast.Style.Failure, t("fileHashFailed"), err instanceof Error ? err.message : String(err));
-        }
+        await computeFileHashByPath(targetPath);
     }, {
         onTextPaste: (text) => {
             if (text) {
                 setFileHash(null);
+                setChecksumMatch(null);
                 setInputText(text);
             }
         }
@@ -176,6 +238,7 @@ export default function CryptoToolCommand() {
                 return;
             }
             setFileHash(null);
+            setChecksumMatch(null);
             setInputText(text);
         }
         catch (err) {
@@ -264,20 +327,53 @@ export default function CryptoToolCommand() {
             ...(fileHash.sha1 ? [{ id: "file-sha1", title: fileHash.sha1, subtitle: t("fileSha1Sub", { name: fileHash.fileName }), value: fileHash.sha1, icon: Icon.Lock }] : []),
             ...(fileHash.sha512 ? [{ id: "file-sha512", title: fileHash.sha512, subtitle: t("fileSha512Sub", { name: fileHash.fileName }), value: fileHash.sha512, icon: Icon.Lock }] : [])
         ];
+        const checksumNotice = checksumMatch
+            ? checksumMatch.isMatch && checksumMatch.matchedAlgorithm
+                ? t("checksumMatchedMd", { algo: checksumMatch.matchedAlgorithm, len: checksumMatch.length })
+                : t("checksumMismatchMd", { len: checksumMatch.length, expected: checksumMatch.normalized })
+            : null;
         const fileDetailHeader = [
             t("fileNameMd", { name: fileHash.fileName }),
             t("filePathMd", { path: fileHash.filePath }),
-            ...(typeof fileHash.byteLength === "number" ? [t("fileSizeMd", { bytes: fileHash.byteLength })] : [])
+            ...(typeof fileHash.byteLength === "number" ? [t("fileSizeMd", { bytes: fileHash.byteLength })] : []),
+            ...(checksumNotice ? [checksumNotice] : [])
         ].join("\n\n");
-        items = fileItems.map((item) => List.Item({
-            id: item.id,
-            title: item.title,
-            subtitle: item.subtitle,
-            icon: item.icon,
-            accessories: [{ text: fileHash.filePath }],
-            detail: List.Item.Detail({ markdown: `${fileDetailHeader}\n\n${valueMarkdown(item.value)}` }),
-            actions: commonItemActions(item.value, item.subtitle)
-        }));
+        items = fileItems.map((item) => {
+            const isMatchedItem = Boolean(checksumMatch?.isMatch &&
+                (checksumMatch.matchedItemId === item.id ||
+                    (checksumMatch.matchedItemId === "file-md5-lower" && item.id === "file-md5-upper")));
+            const itemAccessories = isMatchedItem
+                ? [{ tag: t("checksumMatchedTag") }, { text: fileHash.filePath }]
+                : checksumMatch && !checksumMatch.isMatch && item.id === "file-sha256"
+                    ? [{ tag: { value: t("checksumMismatchTag"), color: Color.Red } }, { text: fileHash.filePath }]
+                    : [{ text: fileHash.filePath }];
+            return List.Item({
+                id: item.id,
+                title: item.title,
+                subtitle: item.subtitle,
+                icon: item.icon,
+                accessories: itemAccessories,
+                detail: List.Item.Detail({ markdown: `${fileDetailHeader}\n\n${valueMarkdown(item.value)}` }),
+                actions: ActionPanel({ title: item.subtitle }, [
+                    Action.CopyToClipboard({ title: t("copy"), content: item.value, icon: Icon.CopyClipboard }),
+                    Action.Paste({ title: t("pasteToActive"), content: item.value, icon: Icon.ArrowRight, shortcut: { modifiers: ["ctrl"], key: "return" } }),
+                    Action({ title: t("clearInput"), icon: Icon.Trash, shortcut: { modifiers: ["ctrl"], key: "backspace" }, onAction: clearAllInput }),
+                    Action({
+                        title: t("verifyClipboardHashAction"),
+                        icon: Icon.Check,
+                        shortcut: { modifiers: ["ctrl", "shift"], key: "v" },
+                        onAction: () => { void verifyClipboardChecksum(); }
+                    }),
+                    Action({
+                        title: t("pickFileAction"),
+                        icon: Icon.Document,
+                        shortcut: { modifiers: ["ctrl"], key: "o" },
+                        onAction: () => { void pickFileAndHash(); }
+                    }),
+                    ...globalActions
+                ])
+            });
+        });
     }
     else if (!inputText) {
         items = [
@@ -332,19 +428,41 @@ export default function CryptoToolCommand() {
         isShowingDetail: Boolean(inputText || fileHash),
         searchBarPlaceholder: mode === "hash" ? t("placeholderHash") : mode === "base64-decode" ? t("placeholderBase64") : t("placeholderCodec"),
         searchText: inputText,
-        onSearchTextChange: (text) => { setFileHash(null); setInputText(text); },
+        onSearchTextChange: (text) => { setFileHash(null); setChecksumMatch(null); setInputText(text); },
         filterBar: {
             actions: [
+                {
+                    id: "pick-file",
+                    label: t("pickFileBtn"),
+                    title: t("pickFileAction"),
+                    icon: Icon.Document,
+                    style: "primary",
+                    onAction: () => {
+                        void pickFileAndHash();
+                    }
+                },
                 {
                     id: "read-clipboard",
                     label: t("readClipboardBtn"),
                     title: t("pasteFromClipboard"),
                     icon: Icon.Clipboard,
-                    style: "primary",
                     onAction: () => {
                         void pasteFromClipboard();
                     }
-                }
+                },
+                ...(fileHash && !inputText
+                    ? [
+                        {
+                            id: "verify-clipboard-hash",
+                            label: t("verifyClipboardHashBtn"),
+                            title: t("verifyClipboardHashAction"),
+                            icon: Icon.Check,
+                            onAction: () => {
+                                void verifyClipboardChecksum();
+                            }
+                        }
+                    ]
+                    : [])
             ]
         },
         searchBarAccessory: List.Dropdown({ tooltip: t("modeTooltip"), value: mode, onChange: (v) => setMode(isMode(v) ? v : "hash") }, [

@@ -193,7 +193,8 @@ export class HybridArchiveDriver implements ArchiveDomainDriver {
   }
 
   getStaticToolIds(_primitiveId: ArchivePrimitiveId): readonly string[] {
-    return []
+    if (this.#platform !== 'win32' && this.#platform !== 'darwin') return []
+    return [this.#sevenZipToolId]
   }
 
   getOptionalExtensions(_primitiveId: ArchivePrimitiveId): readonly string[] {

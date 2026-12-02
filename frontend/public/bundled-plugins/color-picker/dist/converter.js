@@ -1,18 +1,26 @@
-import { LocalStorage, getLocale } from "@ztools/declarative-ui";
+import { LocalStorage, getDeclarativeBridge, getLocale } from "@ztools/declarative-ui";
 const CONVERTER_MESSAGES = {
     "zh-CN": {
         paletteCorrupted: "调色板数据损坏，原数据已保留，请先恢复数据后重试",
+        historyCorrupted: "取色历史数据损坏，原数据已保留",
         upgradeZtoolsPalette: "请升级 ZTools 以安全保存调色板",
         paletteLimitExceeded: "调色板最多保存 100 个颜色，请先删除一些",
         previewLargeText: "大字 Aa 24px",
-        previewBodyText: "正文示例 The quick brown fox 0123"
+        previewBodyText: "正文示例 The quick brown fox 0123",
+        errScreenRecordingPerm: "需要开启屏幕录制权限才能使用屏幕吸管取色",
+        errScreenPickerUnavailable: "当前平台或环境暂不支持屏幕吸管取色",
+        errColorPickerFailed: "无法从宿主获取屏幕像素颜色"
     },
     "en-US": {
         paletteCorrupted: "Palette data is corrupted; original data was preserved. Please restore it before retrying.",
+        historyCorrupted: "Pick history data is corrupted; original data was preserved.",
         upgradeZtoolsPalette: "Please upgrade ZTools to safely save palettes",
         paletteLimitExceeded: "Palette can store up to 100 colors; please remove some first",
         previewLargeText: "Large Aa 24px",
-        previewBodyText: "Body sample The quick brown fox 0123"
+        previewBodyText: "Body sample The quick brown fox 0123",
+        errScreenRecordingPerm: "Screen Recording permission is required to pick screen colors",
+        errScreenPickerUnavailable: "Screen eyedropper is not available in this environment",
+        errColorPickerFailed: "Failed to read screen pixel color from host"
     }
 };
 function converterStrings() {
@@ -602,4 +610,356 @@ export function generateContrastPreviewSvg(foregroundHex, backgroundHex, width =
     <text x="20" y="88" fill="${fg}" font-size="15" font-family="sans-serif">${s.previewBodyText}</text>
   </svg>`;
     return `data:image/svg+xml;utf8,${encodeURIComponent(svg).replace(/\(/g, "%28").replace(/\)/g, "%29")}`;
+}
+const SCALE_STOPS = [
+    { step: 50, targetL: 0.97, chromaFactor: 0.16 },
+    { step: 100, targetL: 0.93, chromaFactor: 0.30 },
+    { step: 200, targetL: 0.86, chromaFactor: 0.50 },
+    { step: 300, targetL: 0.77, chromaFactor: 0.72 },
+    { step: 400, targetL: 0.68, chromaFactor: 0.90 },
+    { step: 500, targetL: 0.60, chromaFactor: 1.0 },
+    { step: 600, targetL: 0.52, chromaFactor: 0.96 },
+    { step: 700, targetL: 0.44, chromaFactor: 0.86 },
+    { step: 800, targetL: 0.36, chromaFactor: 0.72 },
+    { step: 900, targetL: 0.28, chromaFactor: 0.58 },
+    { step: 950, targetL: 0.20, chromaFactor: 0.44 }
+];
+/**
+ * 基于 OKLCH 亮度曲线生成 50–950 11 级色阶（500 精确保留原色 HEX）
+ */
+export function generateColorScale(rgb) {
+    const baseHex = rgbToHex(rgb);
+    const oklch = rgbToOklch(rgb);
+    const baseC = oklch.c;
+    const baseH = oklch.h;
+    return SCALE_STOPS.map(({ step, targetL, chromaFactor }) => {
+        if (step === 500) {
+            return { step, hex: baseHex };
+        }
+        const { rgb: stepRgb } = oklchToRgb(targetL, baseC * chromaFactor, baseH);
+        return { step, hex: rgbToHex(stepRgb) };
+    });
+}
+/**
+ * 生成完整 50–950 CSS 变量代码块
+ */
+export function generateCssScaleVariables(color, scale) {
+    const steps = scale ?? generateColorScale(color.rgb);
+    const baseValue = color.hasAlpha ? color.hex8 : color.hex;
+    const lines = [
+        ":root {",
+        `  --color-primary: ${baseValue};`,
+        ...steps.map((s) => `  --color-primary-${s.step}: ${s.hex};`),
+        "}"
+    ];
+    return lines.join("\n");
+}
+/**
+ * 当对比度未达目标标准（默认 WCAG AA 4.5:1）时，沿亮度方向寻找最接近的合规色
+ */
+export function suggestAccessibleColor(fg, bg, targetRatio = 4.5) {
+    if (calculateContrast(fg, bg) >= targetRatio)
+        return null;
+    const bgLum = getLuminance(bg);
+    const hsl = rgbToHsl(fg);
+    // 背景偏亮则往暗处找，背景偏暗则往亮处找
+    const step = bgLum > 0.5 ? -1 : 1;
+    for (let l = hsl.l; l >= 0 && l <= 100; l += step) {
+        const candidate = hslToRgb({ h: hsl.h, s: hsl.s, l });
+        const ratio = calculateContrast(candidate, bg);
+        if (ratio >= targetRatio) {
+            return { hex: rgbToHex(candidate), ratio };
+        }
+    }
+    const fallback = bgLum > 0.5 ? { r: 0, g: 0, b: 0 } : { r: 255, g: 255, b: 255 };
+    return { hex: rgbToHex(fallback), ratio: calculateContrast(fallback, bg) };
+}
+let hostIpcSeq = 1;
+function nextIpcMessageId(method) {
+    hostIpcSeq = (hostIpcSeq + 1) % 1_000_000;
+    return `${method.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 24)}_${Date.now()}_${hostIpcSeq}`;
+}
+function asColorPayload(value) {
+    return value && typeof value === "object" && !Array.isArray(value)
+        ? value
+        : undefined;
+}
+function unwrapTransportPayload(raw) {
+    if (raw === null || raw === undefined) {
+        return { ok: false, error: "EMPTY_IPC_RESPONSE", errorCode: "EMPTY_IPC_RESPONSE" };
+    }
+    if (typeof raw !== "object" || Array.isArray(raw)) {
+        return { ok: true, data: { hex: raw } };
+    }
+    const rec = raw;
+    if (rec.success === false) {
+        const errObj = rec.error;
+        const errMsg = typeof errObj === "object" && errObj !== null
+            ? String(errObj.message || errObj.code || "IPC_CALL_FAILED")
+            : String(errObj || "IPC_CALL_FAILED");
+        const errorCode = typeof rec.errorCode === "string"
+            ? rec.errorCode
+            : typeof errObj === "object" && errObj !== null && typeof errObj.code === "string"
+                ? errObj.code
+                : undefined;
+        return { ok: false, error: errMsg, ...(errorCode ? { errorCode } : {}) };
+    }
+    const firstLayer = "data" in rec && rec.data !== undefined ? rec.data : rec;
+    if (firstLayer && typeof firstLayer === "object" && !Array.isArray(firstLayer)) {
+        const inner = firstLayer;
+        if (inner.success === false) {
+            const errObj = inner.error;
+            const errMsg = typeof errObj === "object" && errObj !== null
+                ? String(errObj.message || errObj.code || "IPC_INNER_FAILED")
+                : String(errObj || "IPC_INNER_FAILED");
+            return { ok: false, error: errMsg };
+        }
+        if ("data" in inner && inner.data !== undefined) {
+            return { ok: true, data: asColorPayload(inner.data) };
+        }
+        return { ok: true, data: asColorPayload(inner) };
+    }
+    return { ok: true, data: asColorPayload(firstLayer) };
+}
+function getWindowTransport() {
+    if (typeof window === "undefined")
+        return null;
+    const w = window;
+    const methods = w.__ztoolsElectron?.transport?.methods || w.ztools?.transport?.methods;
+    const call = w.ztools?.transport?.call;
+    if (!methods && typeof call !== "function")
+        return null;
+    return { methods, call };
+}
+async function callScreenTransport(method, params, hostOverride) {
+    if (hostOverride) {
+        const directFn = hostOverride[method];
+        if (typeof directFn === "function") {
+            try {
+                const res = await directFn(params);
+                return unwrapTransportPayload(res);
+            }
+            catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) };
+            }
+        }
+        if (typeof hostOverride.transport?.call === "function") {
+            try {
+                const res = await hostOverride.transport.call(method, params);
+                return unwrapTransportPayload(res);
+            }
+            catch (err) {
+                return { ok: false, error: err instanceof Error ? err.message : String(err) };
+            }
+        }
+        return { ok: false, error: `METHOD_NOT_AVAILABLE: ${method}`, errorCode: "METHOD_NOT_AVAILABLE" };
+    }
+    const transport = getWindowTransport();
+    if (!transport) {
+        return { ok: false, error: `METHOD_NOT_AVAILABLE: ${method}`, errorCode: "METHOD_NOT_AVAILABLE" };
+    }
+    const fn = transport.methods?.[method];
+    if (typeof fn === "function") {
+        try {
+            const res = await fn({ messageId: nextIpcMessageId(method), params });
+            return unwrapTransportPayload(res);
+        }
+        catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+    }
+    if (typeof transport.call === "function") {
+        try {
+            const res = await transport.call(method, params);
+            return unwrapTransportPayload(res);
+        }
+        catch (err) {
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+    }
+    return { ok: false, error: `METHOD_NOT_AVAILABLE: ${method}`, errorCode: "METHOD_NOT_AVAILABLE" };
+}
+export function isScreenRecordingPermissionError(err, data) {
+    if (data?.permissionDenied)
+        return true;
+    const rec = err && typeof err === "object"
+        ? err
+        : null;
+    const code = typeof rec?.errorCode === "string" ? rec.errorCode : typeof rec?.code === "string" ? rec.code : "";
+    const hostCode = typeof rec?.details?.hostCode === "string" ? rec.details.hostCode : "";
+    if (code === "SCREEN_RECORDING_PERMISSION_DENIED" ||
+        hostCode === "SCREEN_RECORDING_PERMISSION_DENIED" ||
+        code === "PERMISSION_DENIED") {
+        return true;
+    }
+    const errText = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+    if (errText.includes("SCREEN_RECORDING") ||
+        errText.includes("TCC") ||
+        errText.includes("Screen Recording")) {
+        return true;
+    }
+    if (!code && !hostCode) {
+        // i18n-allow: legacy host fallback
+        return errText.includes("屏幕录制");
+    }
+    return false;
+}
+function throwIfPermissionError(errText, data) {
+    if (isScreenRecordingPermissionError(errText, data)) {
+        const permErr = new Error(converterStrings().errScreenRecordingPerm);
+        permErr.code = "SCREEN_RECORDING_PERMISSION_DENIED";
+        throw permErr;
+    }
+}
+function createAbortError() {
+    const err = new Error("Screen color pick cancelled");
+    err.name = "AbortError";
+    return err;
+}
+function buildPickedColorResultFromRaw(raw, fallbackX = 0, fallbackY = 0) {
+    if (!raw)
+        return null;
+    if (typeof raw === "string" && raw.trim()) {
+        const parsed = parseColor(raw.trim());
+        if (parsed.isValid) {
+            return {
+                hex: parsed.hex,
+                rgb: { r: parsed.rgb.r, g: parsed.rgb.g, b: parsed.rgb.b },
+                hsl: parsed.hsl,
+                hsv: parsed.hsv,
+                x: fallbackX,
+                y: fallbackY,
+                source: "native",
+                pickedAt: Date.now()
+            };
+        }
+    }
+    const obj = asColorPayload(raw);
+    if (!obj)
+        return null;
+    let hexStr = typeof obj.hex === "string" ? obj.hex : typeof obj.color === "string" ? obj.color : "";
+    if (!hexStr && typeof obj.r === "number" && typeof obj.g === "number" && typeof obj.b === "number") {
+        hexStr = rgbToHex({ r: obj.r, g: obj.g, b: obj.b });
+    }
+    else if (!hexStr &&
+        obj.rgb &&
+        typeof obj.rgb.r === "number" &&
+        typeof obj.rgb.g === "number" &&
+        typeof obj.rgb.b === "number") {
+        hexStr = rgbToHex({ r: obj.rgb.r, g: obj.rgb.g, b: obj.rgb.b });
+    }
+    if (!hexStr)
+        return null;
+    const parsed = parseColor(hexStr);
+    if (!parsed.isValid)
+        return null;
+    return {
+        hex: parsed.hex,
+        rgb: { r: parsed.rgb.r, g: parsed.rgb.g, b: parsed.rgb.b },
+        hsl: parsed.hsl,
+        hsv: parsed.hsv,
+        x: typeof obj.x === "number" ? obj.x : fallbackX,
+        y: typeof obj.y === "number" ? obj.y : fallbackY,
+        source: "native",
+        pickedAt: Date.now()
+    };
+}
+/**
+ * 真实屏幕吸管取色（Win/macOS 双端统一，彻底移除 simulated 假色值）：
+ * 1. 优先调用宿主 Declarative Bridge 的 pickScreenColor（原生像素放大镜吸管）
+ * 2. 其次走真实 Electron Transport：screen_get_cursor_pos + ColorPickerPlugin.pickScreenPixel / screen_pick_color / screen_capture
+ * 3. 当前环境不支持时诚实抛出 SCREEN_PICKER_UNAVAILABLE，绝不造假色值
+ */
+export async function pickScreenColor(hostOverride) {
+    const override = hostOverride && typeof hostOverride === "object" ? hostOverride : undefined;
+    const bridge = getDeclarativeBridge();
+    if (!override && bridge && typeof bridge.pickScreenColor === "function") {
+        const res = await bridge.pickScreenColor();
+        const resObj = asColorPayload(res);
+        if (resObj?.cancelled || resObj?.canceled) {
+            throw createAbortError();
+        }
+        throwIfPermissionError(String(resObj?.error || ""), resObj);
+        const picked = buildPickedColorResultFromRaw(res);
+        if (picked)
+            return picked;
+        throw new Error(String(resObj?.error || converterStrings().errColorPickerFailed));
+    }
+    const hasTransport = Boolean(override || getWindowTransport());
+    if (!hasTransport) {
+        const unavailable = new Error(converterStrings().errScreenPickerUnavailable);
+        unavailable.code = "SCREEN_PICKER_UNAVAILABLE";
+        throw unavailable;
+    }
+    const cursorRes = await callScreenTransport("screen_get_cursor_pos", {}, override);
+    const cursorX = typeof cursorRes.data?.x === "number" ? cursorRes.data.x : 0;
+    const cursorY = typeof cursorRes.data?.y === "number" ? cursorRes.data.y : 0;
+    const dllRes = await callScreenTransport("dllplugin_call", { plugin: "ColorPickerPlugin", func: "pickScreenPixel", params: { x: cursorX, y: cursorY } }, override);
+    throwIfPermissionError(String(dllRes.error || dllRes.data?.error || ""), dllRes.data);
+    if (dllRes.ok && dllRes.data?.ok !== false) {
+        const picked = buildPickedColorResultFromRaw(dllRes.data, cursorX, cursorY);
+        if (picked)
+            return picked;
+    }
+    const pickRes = await callScreenTransport("screen_pick_color", { x: cursorX, y: cursorY }, override);
+    throwIfPermissionError(String(pickRes.error || pickRes.data?.error || ""), pickRes.data);
+    if (pickRes.ok && pickRes.data?.ok !== false) {
+        const picked = buildPickedColorResultFromRaw(pickRes.data, cursorX, cursorY);
+        if (picked)
+            return picked;
+    }
+    const capRes = await callScreenTransport("screen_capture", { mode: "color", x: cursorX, y: cursorY }, override);
+    throwIfPermissionError(String(capRes.error || capRes.data?.error || ""), capRes.data);
+    if (capRes.ok && capRes.data?.ok !== false) {
+        const picked = buildPickedColorResultFromRaw(capRes.data, cursorX, cursorY);
+        if (picked)
+            return picked;
+    }
+    const allUnavailable = dllRes.errorCode === "METHOD_NOT_AVAILABLE" &&
+        pickRes.errorCode === "METHOD_NOT_AVAILABLE" &&
+        capRes.errorCode === "METHOD_NOT_AVAILABLE";
+    if (allUnavailable) {
+        const unavailable = new Error(converterStrings().errScreenPickerUnavailable);
+        unavailable.code = "SCREEN_PICKER_UNAVAILABLE";
+        throw unavailable;
+    }
+    const errMsg = dllRes.error || pickRes.error || capRes.error || converterStrings().errColorPickerFailed;
+    throw new Error(errMsg);
+}
+const HISTORY_STORAGE_KEY = "color_picker_history";
+function sanitizeHistory(list) {
+    if (list === undefined || list === null)
+        return [];
+    if (!Array.isArray(list) ||
+        list.some((item) => !item ||
+            typeof item !== "object" ||
+            typeof item.hex !== "string" ||
+            !/^#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?$/.test(item.hex))) {
+        throw new Error(converterStrings().historyCorrupted);
+    }
+    return list;
+}
+export async function getColorHistory() {
+    return sanitizeHistory(await LocalStorage.getItem(HISTORY_STORAGE_KEY));
+}
+export async function saveColorHistory(item) {
+    const normalizedHex = paletteHex(item.hex);
+    const entry = { ...item, hex: normalizedHex, source: "native" };
+    if (typeof LocalStorage.updateItem === "function") {
+        return LocalStorage.updateItem(HISTORY_STORAGE_KEY, (raw) => {
+            const current = sanitizeHistory(raw);
+            return [entry, ...current.filter((c) => c.hex !== normalizedHex)].slice(0, 30);
+        });
+    }
+    const current = await getColorHistory();
+    const updated = [entry, ...current.filter((c) => c.hex !== normalizedHex)].slice(0, 30);
+    await LocalStorage.setItem(HISTORY_STORAGE_KEY, updated);
+    return updated;
+}
+export async function clearColorHistory() {
+    if (typeof LocalStorage.updateItem === "function") {
+        await LocalStorage.updateItem(HISTORY_STORAGE_KEY, () => []);
+        return;
+    }
+    await LocalStorage.removeItem(HISTORY_STORAGE_KEY);
 }

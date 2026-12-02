@@ -96,12 +96,14 @@ class PluginAPI {
    * @returns {Promise<any>}
    */
   async install(pluginId, url, info = {}) {
+    const minAppVersion = typeof info?.minAppVersion === 'string' ? info.minAppVersion.trim() : ''
     return await this.transport.call('plugin_install', {
       pluginId,
       url,
       version: info.version || '',
       checksum: info.checksum || '',
-      fileSize: info.fileSize || info.file_size || 0
+      fileSize: info.fileSize || info.file_size || 0,
+      ...(minAppVersion ? { minAppVersion } : {})
     })
   }
 

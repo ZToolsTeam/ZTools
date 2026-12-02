@@ -13,6 +13,8 @@ export interface PluginPlatformTarget extends Record<string, unknown> {
   runtime: 'electron' | 'legacy-delphi'
   arch: 'any' | 'ia32' | 'x64' | 'arm64' | 'universal'
   minSdkContractVersion?: number
+  minAppVersion?: string
+  optionalHostApis?: readonly string[]
 }
 
 export interface PluginNativeComponent extends Record<string, unknown> {
@@ -51,6 +53,8 @@ export interface ResolvedPluginRuntimeTarget {
 export interface PluginRuntimeTargetResolverOptions {
   readonly sdkContractVersion?: number
   readonly macNativeCatalogLookup?: MacNativeCatalogLookup
+  readonly appVersion?: string
+  readonly catalogMinAppVersion?: string
 }
 
 /** Injected only by Main from a trusted, ready Mac Host; never a manifest field. */
@@ -61,8 +65,23 @@ export type MacNativeCatalogLookup = (pluginId: string, componentId: string) => 
 
 const TARGET_ID_PATTERN = /^[a-z][a-z0-9-]*$/
 const ABI_PATTERN = /^[a-z][a-z0-9.-]*(?:\/v|@)(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){0,2}$/
+const PLUGIN_APP_VERSION_PATTERN = /^\d+(?:\.\d+){1,3}$/
+const PLUGIN_APP_VERSION_PART_PATTERN = /^\d{1,15}$/
+const RESOLVER_OPTION_KEYS = new Set([
+  'sdkContractVersion',
+  'macNativeCatalogLookup',
+  'appVersion',
+  'catalogMinAppVersion'
+])
 const TARGET_KEYS = new Set([
-  'id', 'platform', 'runtime', 'arch', 'abi', 'minSdkContractVersion'
+  'id',
+  'platform',
+  'runtime',
+  'arch',
+  'abi',
+  'minSdkContractVersion',
+  'minAppVersion',
+  'optionalHostApis'
 ])
 const COMPONENT_KEYS = new Set([
   'id', 'kind', 'targetId', 'arch', 'abi', 'entry', 'protocolVersion', 'hostComponentId', 'sha256', 'payloadFiles'
@@ -109,6 +128,111 @@ function unsupported(message: string): never {
   throw new ZToolsError(errorCodes.notSupported, message)
 }
 
+function parsePluginAppVersionParts(value: unknown): readonly [number, number, number, number] | null {
+  if (typeof value !== 'string' || !PLUGIN_APP_VERSION_PATTERN.test(value)) return null
+  const rawParts = value.split('.')
+  if (rawParts.length < 2 || rawParts.length > 4) return null
+  const parsed: number[] = []
+  for (const part of rawParts) {
+    if (!PLUGIN_APP_VERSION_PART_PATTERN.test(part)) return null
+    const numeric = Number(part)
+    if (!Number.isSafeInteger(numeric) || numeric < 0) return null
+    parsed.push(numeric)
+  }
+  while (parsed.length < 4) parsed.push(0)
+  return [parsed[0] ?? 0, parsed[1] ?? 0, parsed[2] ?? 0, parsed[3] ?? 0]
+}
+
+/**
+ * 严格解析并比较 2~4 段纯数字客户端版本号（按 4 段补 0 比较），任一格式非法返回 null（Fail-Closed）。
+ */
+export function comparePluginAppVersions(a: unknown, b: unknown): -1 | 0 | 1 | null {
+  const left = parsePluginAppVersionParts(a)
+  const right = parsePluginAppVersionParts(b)
+  if (!left || !right) return null
+  for (let index = 0; index < 4; index += 1) {
+    const lv = left[index] ?? 0
+    const rv = right[index] ?? 0
+    if (lv > rv) return 1
+    if (lv < rv) return -1
+  }
+  return 0
+}
+
+function isBaselineMinAppVersion(version: string): boolean {
+  return version === '1.0.0' || version === '1.0.0.0'
+}
+
+function maxPluginAppVersion(left?: string, right?: string): string | undefined {
+  if (!left) return right
+  if (!right) return left
+  const diff = comparePluginAppVersions(left, right)
+  if (diff === null) return undefined
+  return diff >= 0 ? left : right
+}
+
+function assertPluginAppVersionCompatible(
+  manifestValue: Record<string, unknown>,
+  target: PluginPlatformTarget | undefined,
+  options?: PluginRuntimeTargetResolverOptions
+): void {
+  let manifestMinAppVersion: string | undefined
+  if (Object.hasOwn(manifestValue, 'minAppVersion')) {
+    const rawManifestMin = manifestValue.minAppVersion
+    if (rawManifestMin !== undefined && rawManifestMin !== null && rawManifestMin !== '') {
+      if (parsePluginAppVersionParts(rawManifestMin) === null) {
+        invalid('manifest.minAppVersion must be a 2-to-4-part numeric version')
+      }
+      manifestMinAppVersion = rawManifestMin as string
+    }
+  }
+
+  let catalogMinAppVersion: string | undefined
+  if (options?.catalogMinAppVersion !== undefined && options.catalogMinAppVersion !== '') {
+    if (parsePluginAppVersionParts(options.catalogMinAppVersion) === null) {
+      unsupported('Invalid catalogMinAppVersion format')
+    }
+    catalogMinAppVersion = options.catalogMinAppVersion
+  }
+
+  // 同平台 target.minAppVersion 优先于顶层 manifest.minAppVersion；再与目录侧 catalogMinAppVersion 取较大值
+  const targetOrManifestMin = target?.minAppVersion ?? manifestMinAppVersion
+  const effectiveMinAppVersion = maxPluginAppVersion(catalogMinAppVersion, targetOrManifestMin)
+  if (!effectiveMinAppVersion || isBaselineMinAppVersion(effectiveMinAppVersion)) {
+    return
+  }
+
+  const shouldEnforce =
+    options !== undefined &&
+    (Object.hasOwn(options, 'appVersion') || Object.hasOwn(options, 'catalogMinAppVersion'))
+  if (!shouldEnforce) {
+    return
+  }
+
+  const normalizedCurrent =
+    typeof options?.appVersion === 'string'
+      ? options.appVersion.trim().replace(/^v/i, '')
+      : ''
+  const cmp = normalizedCurrent ? comparePluginAppVersions(normalizedCurrent, effectiveMinAppVersion) : null
+  if (!normalizedCurrent || cmp === null || cmp < 0) {
+    const currentAppVersion = normalizedCurrent || null
+    throw new ZToolsError(
+      errorCodes.notSupported,
+      `Plugin requires ZTools version >= ${effectiveMinAppVersion} (current: ${currentAppVersion ?? 'unknown'})`,
+      {
+        errorCode: 'PLUGIN_VERSION_INCOMPATIBLE',
+        minAppVersion: effectiveMinAppVersion,
+        currentAppVersion,
+        public: {
+          errorCode: 'PLUGIN_VERSION_INCOMPATIBLE',
+          minAppVersion: effectiveMinAppVersion,
+          currentAppVersion
+        }
+      }
+    )
+  }
+}
+
 function resolveSdkContractVersion(options?: PluginRuntimeTargetResolverOptions): number {
   if (options === undefined) {
     if (!Number.isSafeInteger(SDK_HOST_MAXIMUM_CONTRACT_VERSION) || SDK_HOST_MAXIMUM_CONTRACT_VERSION < 1) {
@@ -117,11 +241,17 @@ function resolveSdkContractVersion(options?: PluginRuntimeTargetResolverOptions)
     return SDK_HOST_MAXIMUM_CONTRACT_VERSION
   }
   if (!isRecord(options)) return unsupported('Invalid host SDK contract version options')
-  if (Object.keys(options).some((key) => key !== 'sdkContractVersion' && key !== 'macNativeCatalogLookup')) {
+  if (Object.keys(options).some((key) => !RESOLVER_OPTION_KEYS.has(key))) {
     return unsupported('Host SDK contract version options contain unknown fields')
   }
   if (options.macNativeCatalogLookup !== undefined && typeof options.macNativeCatalogLookup !== 'function') {
     return unsupported('Invalid host Mac native catalog lookup option')
+  }
+  if (options.appVersion !== undefined && typeof options.appVersion !== 'string') {
+    return unsupported('Invalid host appVersion option')
+  }
+  if (options.catalogMinAppVersion !== undefined && typeof options.catalogMinAppVersion !== 'string') {
+    return unsupported('Invalid host catalogMinAppVersion option')
   }
   if (!Object.hasOwn(options, 'sdkContractVersion')) {
     return unsupported('Missing host SDK contract version')
@@ -171,6 +301,21 @@ function validateTarget(value: unknown, index: number): PluginPlatformTarget {
     (!Number.isSafeInteger(value.minSdkContractVersion) || (value.minSdkContractVersion as number) < 1)
   ) {
     invalid(`${label}.minSdkContractVersion must be a positive integer`)
+  }
+  if (Object.hasOwn(value, 'minAppVersion') && value.minAppVersion !== undefined) {
+    if (parsePluginAppVersionParts(value.minAppVersion) === null) {
+      invalid(`${label}.minAppVersion must be a 2-to-4-part numeric version`)
+    }
+  }
+  if (Object.hasOwn(value, 'optionalHostApis') && value.optionalHostApis !== undefined) {
+    if (
+      !Array.isArray(value.optionalHostApis) ||
+      value.optionalHostApis.some(
+        (item) => typeof item !== 'string' || item.trim() === '' || item.length > 128 || /[\u0000-\u001f\u007f]/.test(item)
+      )
+    ) {
+      invalid(`${label}.optionalHostApis must be an array of non-empty strings`)
+    }
   }
   return value as unknown as PluginPlatformTarget
 }
@@ -300,6 +445,7 @@ export function resolvePluginRuntimeTarget(
     if (runtime.arch !== 'ia32') {
       unsupported(`Legacy plugins without targets are only compatible with Windows Electron ia32 (current architecture: ${runtime.arch})`)
     }
+    assertPluginAppVersionCompatible(manifestValue, undefined, options)
     return { nativeComponents: [], legacyWindows: true }
   }
   if (!Array.isArray(manifestValue.targets)) invalid('targets must be an array of target objects')
@@ -464,6 +610,7 @@ export function resolvePluginRuntimeTarget(
       `Plugin target ${target.id} requires SDK contract version ${minimumSdkContractVersion}, but current host version is ${sdkContractVersion}`
     )
   }
+  assertPluginAppVersionCompatible(manifestValue, target, options)
   const nativeComponents = components.filter((component) => component.targetId === target.id)
   if (platform === 'macos' && nativeComponents.length > 0) {
     if (!options?.macNativeCatalogLookup) {

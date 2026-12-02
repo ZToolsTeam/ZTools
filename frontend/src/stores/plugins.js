@@ -1889,10 +1889,13 @@ export const usePluginsStore = defineStore('plugins', {
           }
         }
 
-        // 6. 先订阅，再发起；早到通知与超时查询都匹配同一个 operationId。
+        // 6. 先订阅，再发起；早到通知与超时查询都匹配同一个 operationId，并向宿主透传当前平台生效的 minAppVersion 兜底门禁。
+        const nativeDownloadInfo = downloadInfo.minAppVersion
+          ? { ...downloadInfo, minAppVersion: downloadInfo.minAppVersion }
+          : downloadInfo
         await runPluginInstall({
           pluginId: pid,
-          start: () => installPluginNative(pid, downloadInfo),
+          start: () => installPluginNative(pid, nativeDownloadInfo),
           events: window.ztools?.events,
           getStatus: (id, operationId) => window.ztools.plugin.getInstallStatus(id, operationId)
         })

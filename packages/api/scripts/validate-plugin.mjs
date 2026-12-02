@@ -31,7 +31,7 @@ const SUPPORTED_TARGET_SCHEMA_KEYS = new Set([
   'required', 'properties', 'allOf', 'if', 'then', 'else'
 ])
 const SUPPORTED_TARGET_FIELD_KEYS = new Set([
-  'type', 'const', 'enum', 'minLength', 'pattern', 'minimum', 'additionalProperties',
+  'type', 'const', 'enum', 'minLength', 'pattern', 'minimum', 'items', 'uniqueItems', 'additionalProperties',
   'required', 'properties', 'allOf', 'if', 'then', 'else'
 ])
 const NATIVE_COMPONENT_KINDS = new Set(['dll', 'shared-library', 'worker'])
@@ -138,6 +138,9 @@ function assertTargetSchemaSupported(schema, path = '$', allowedKeys = SUPPORTED
   for (const [field, fieldSchema] of Object.entries(schema.properties ?? {})) {
     assertTargetSchemaSupported(fieldSchema, `${path}.properties.${field}`, SUPPORTED_TARGET_FIELD_KEYS)
   }
+  if (schema.items) {
+    assertTargetSchemaSupported(schema.items, `${path}.items`, SUPPORTED_TARGET_FIELD_KEYS)
+  }
   for (const [index, childSchema] of (schema.allOf ?? []).entries()) {
     assertTargetSchemaSupported(childSchema, `${path}.allOf[${index}]`)
   }
@@ -202,15 +205,33 @@ function validateSchemaNode(value, schema, path, errors) {
     if (!Object.hasOwn(value, field)) continue
     valid = validateSchemaNode(value[field], fieldSchema, `${path}.${field}`, errors) && valid
   }
-  if (schema.minLength !== undefined && value.length < schema.minLength) {
+  if (Array.isArray(value)) {
+    if (schema.items) {
+      for (let index = 0; index < value.length; index += 1) {
+        valid = validateSchemaNode(value[index], schema.items, `${path}[${index}]`, errors) && valid
+      }
+    }
+    if (schema.uniqueItems === true) {
+      const seenItems = new Set()
+      for (let index = 0; index < value.length; index += 1) {
+        const serialized = JSON.stringify(value[index])
+        if (seenItems.has(serialized)) {
+          errors.push(`${path}[${index}] must not contain duplicate items`)
+          valid = false
+        }
+        seenItems.add(serialized)
+      }
+    }
+  }
+  if (schema.minLength !== undefined && typeof value === 'string' && value.length < schema.minLength) {
     errors.push(`${path} must not be empty`)
     valid = false
   }
-  if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) {
+  if (schema.pattern !== undefined && typeof value === 'string' && !new RegExp(schema.pattern).test(value)) {
     errors.push(`${path} has invalid format`)
     valid = false
   }
-  if (schema.minimum !== undefined && value < schema.minimum) {
+  if (schema.minimum !== undefined && typeof value === 'number' && value < schema.minimum) {
     errors.push(`${path} must be >= ${schema.minimum}`)
     valid = false
   }
@@ -676,6 +697,22 @@ function validateDirectory(input) {
     errors.push('requireAdmin must be a boolean')
   }
   validateTargets(manifest, pluginDir, errors, warnings)
+  if (manifest.optionalHostApis !== undefined) {
+    if (!Array.isArray(manifest.optionalHostApis)) {
+      errors.push('optionalHostApis must be an array')
+    } else {
+      const seenApis = new Set()
+      manifest.optionalHostApis.forEach((api, index) => {
+        if (typeof api !== 'string' || !/^[a-z][a-z0-9_]{1,63}$/.test(api)) {
+          errors.push(`optionalHostApis[${index}] has invalid format`)
+        } else if (seenApis.has(api)) {
+          errors.push(`optionalHostApis[${index}] must not contain duplicate items`)
+        } else {
+          seenApis.add(api)
+        }
+      })
+    }
+  }
   if (manifest.commonLibs !== undefined &&
       (!Array.isArray(manifest.commonLibs) || manifest.commonLibs.some((item) => typeof item !== 'string' || !item))) {
     errors.push('commonLibs must be an array of non-empty strings')

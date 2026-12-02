@@ -13,7 +13,8 @@ const apiMocks = vi.hoisted(() => ({
   openPlugin: vi.fn(),
   batchCheckPlugins: vi.fn(),
   getDownloadSign: vi.fn(),
-  installPluginNative: vi.fn()
+  installPluginNative: vi.fn(),
+  downloadPluginUpdate: vi.fn()
 }))
 
 const toastSpies = vi.hoisted(() => ({
@@ -29,6 +30,7 @@ vi.mock('@/api/apiserver', () => ({
   batchCheckPlugins: apiMocks.batchCheckPlugins,
   getDownloadSign: apiMocks.getDownloadSign,
   installPluginNative: apiMocks.installPluginNative,
+  downloadPluginUpdate: apiMocks.downloadPluginUpdate,
   isPluginVersionIncompatibleError: () => false,
   getPluginVersionIncompatibleMessage: (e) => e?.message || ''
 }))
@@ -767,5 +769,33 @@ describe('List page', () => {
     } finally {
       hostWrapper.unmount()
     }
+  })
+
+  it('动作面板对已安装且有兼容更新的插件提供「更新插件」动作并触发更新', async () => {
+    const updateInfo = { hasUpdate: true, incompatible: false, version: '2.0.0' }
+    apiMocks.getMarketPlugins.mockResolvedValue({
+      list: [{ pluginId: 'installed-plugin', name: '已装插件' }],
+      total: 1
+    })
+    apiMocks.downloadPluginUpdate.mockResolvedValue({ success: true })
+    pluginsStore.$patch({
+      updateMap: { 'installed-plugin': updateInfo }
+    })
+
+    wrapper = mount(List, {
+      global: {
+        plugins: [router],
+        stubs: { PluginCard3D: true, SkeletonCard: true, APagination: true, AButton: true }
+      }
+    })
+    await flushPromises()
+
+    const updateAction = wrapper.vm.activePluginActions.find((act) => act.props?.title === '更新插件')
+    expect(updateAction).toBeTruthy()
+    await updateAction.props.onAction()
+    await flushPromises()
+
+    expect(apiMocks.downloadPluginUpdate).toHaveBeenCalledWith('installed-plugin', updateInfo)
+    expect(toastSpies.toastSuccess).toHaveBeenCalledWith('开始更新插件，请稍候...')
   })
 })

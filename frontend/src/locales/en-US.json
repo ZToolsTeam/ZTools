@@ -267,6 +267,7 @@
     "openFailed": "Failed to open",
     "openFailedWithReason": "Failed to open: {reason}",
     "actionOpenPlugin": "Open Plugin",
+    "actionUpdatePlugin": "Update Plugin",
     "actionInstallPlugin": "Install Plugin",
     "actionViewDetails": "View Details",
     "actionUninstallPlugin": "Uninstall Plugin",
@@ -385,11 +386,13 @@
       "platformUnsupported": "Unsupported OS (Disabled)",
       "revoked": "Removed (Disabled)",
       "installing": "Installing...",
+      "updating": "Updating...",
       "viewDetails": "View Details",
       "pinTop": "Pin to Top"
     },
     "tile": {
       "hasUpdate": "Update",
+      "updating": "Updating",
       "doubleTap": "Double {key}",
       "uninstalledHint": "Not installed · Click for details",
       "clickToOpen": "Click to open",

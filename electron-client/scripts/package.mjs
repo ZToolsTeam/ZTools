@@ -12,6 +12,7 @@ import {
   NATIVE_TRUST_RESOURCE_FILES,
   OCR_MODEL_RESOURCE_DIRECTORY,
   resolveWindowsNativeSidecarSources,
+  resolveWindowsReleaseVersion,
   REVOKED_DEV_NATIVE_TRUST_KEY_IDS,
   stageWindowsNativeSidecars,
   WINDOWS_CLASSIC_LEVEL_VERSION,
@@ -28,11 +29,16 @@ import { assertWindowsExecutableBranding } from './windows-executable-branding.m
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const packageJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
 const electronVersion = WINDOWS_ELECTRON_VERSION
+const effectiveVersion = resolveWindowsReleaseVersion({
+  argv: process.argv.slice(2),
+  env: process.env,
+  fallbackVersion: packageJson.version
+})
 const buildQualifier = process.env.ZTOOLS_BUILD_QUALIFIER ?? ''
 if (buildQualifier && !/^[a-z0-9][a-z0-9-]{0,31}$/.test(buildQualifier)) {
   throw new Error('ZTOOLS_BUILD_QUALIFIER 格式无效')
 }
-const artifactVersion = buildQualifier ? `${packageJson.version}-${buildQualifier}` : packageJson.version
+const artifactVersion = buildQualifier ? `${effectiveVersion}-${buildQualifier}` : effectiveVersion
 const outputRoot = getWindowsArtifactRoot(root, artifactVersion)
 const nativeHostSource = path.join(root, 'out', 'native', 'win32-ia32', 'ZToolsNativeHost32.exe')
 const serviceSource = path.join(root, 'out', 'native', 'service-win32-ia32', 'ZToolsService.exe')
@@ -99,7 +105,8 @@ const ocrModelDirectory = await ensureOcrModels()
 const applicationPaths = await packager(createWindowsPackagerOptions({
   clientRoot: root,
   outputRoot,
-  applicationIcon
+  applicationIcon,
+  ...(effectiveVersion !== packageJson.version ? { appVersion: effectiveVersion } : {})
 }))
 
 function assertNoDataPayload(applicationPath) {
@@ -120,7 +127,7 @@ for (const applicationPath of applicationPaths) {
     `(${(pruneResult.removedLocaleBytes / 1048576).toFixed(2)} MB)`
   )
   const applicationExecutable = path.join(applicationPath, 'ZTools.exe')
-  assertWindowsExecutableBranding(applicationExecutable, { icon: applicationIcon, version: packageJson.version })
+  assertWindowsExecutableBranding(applicationExecutable, { icon: applicationIcon, version: effectiveVersion })
   const nativeDirectory = path.join(applicationPath, 'resources', 'native')
   fs.mkdirSync(nativeDirectory, { recursive: true })
   fs.copyFileSync(nativeHostSource, path.join(nativeDirectory, 'ZToolsNativeHost32.exe'))
@@ -149,7 +156,7 @@ for (const applicationPath of applicationPaths) {
   fs.cpSync(ocrModelDirectory, ocrDirectory, { recursive: true })
   fs.copyFileSync(serviceSource, path.join(applicationPath, 'ZToolsService.exe'))
   const manifest = createWindowsApplicationManifest({
-    appVersion: packageJson.version,
+    appVersion: effectiveVersion,
     gitCommit,
     gitDirty,
     buildQualifier,

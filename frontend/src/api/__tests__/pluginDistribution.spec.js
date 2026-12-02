@@ -146,6 +146,52 @@ describe('新版插件安装分发链路', () => {
     transport.call.mockResolvedValue({ success: false })
     await expect(downloadPluginUpdate(latest.id)).rejects.toThrow('插件更新启动失败')
   })
+
+  it('双端版本号分叉：getDownloadSign 与 buildCatalogUpdateInfo 精确按当前平台解析 minAppVersion 并透传给宿主', async () => {
+    const bifurcated = plugin({
+      id: 'bifurcated-plugin',
+      version: '2.2.0',
+      minAppVersion: '1.2.0.0',
+      targets: [
+        { id: 'win-x64', platform: 'windows', runtime: 'electron', arch: 'x64', minAppVersion: '1.5.0.0' },
+        { id: 'mac-universal', platform: 'macos', runtime: 'electron', arch: 'universal', minAppVersion: '1.3.2.0' }
+      ]
+    })
+    serve([bifurcated])
+
+    // macOS 1.4.0.0 满足 macOS target (1.3.2.0) -> 允许安装并透传 1.3.2.0
+    window.ztools.sys.getInfo.mockResolvedValue({ platform: 'macos' })
+    window.ztools.sys.getCurrentVersion.mockResolvedValue({ appVersion: '1.4.0.0', webVersion: '1.0.4' })
+    const pluginsMac = await api()
+    const macSign = await pluginsMac.getDownloadSign('bifurcated-plugin')
+    expect(macSign.minAppVersion).toBe('1.3.2.0')
+    expect(macSign.targets).toEqual(bifurcated.targets)
+
+    const { downloadPluginUpdate, checkPluginUpdate } = await import('@/api/update')
+    const macUpdate = await checkPluginUpdate('bifurcated-plugin', { current_version: '1.0.0', platform: 'macos' })
+    expect(macUpdate.minAppVersion).toBe('1.3.2.0')
+    expect(macUpdate.targets).toEqual(bifurcated.targets)
+
+    const transport = { call: vi.fn().mockResolvedValue({ success: true }) }
+    window.ztools.update = new UpdateAPI(transport)
+    expect(await downloadPluginUpdate('bifurcated-plugin')).toBe(true)
+    expect(transport.call).toHaveBeenCalledWith('plugin_update', {
+      pluginId: 'bifurcated-plugin',
+      url: bifurcated.downloadUrl,
+      version: '2.2.0',
+      checksum: SHA,
+      fileSize: 1024,
+      minAppVersion: '1.3.2.0'
+    })
+
+    // Windows 1.4.0.0 不满足 Windows target (1.5.0.0) -> 拒绝安装且透传 Windows 门槛 1.5.0.0
+    window.ztools.sys.getInfo.mockResolvedValue({ platform: 'windows' })
+    const pluginsWin = await api()
+    await expect(pluginsWin.getDownloadSign('bifurcated-plugin')).rejects.toMatchObject({
+      code: 'PLUGIN_VERSION_INCOMPATIBLE',
+      minAppVersion: '1.5.0.0'
+    })
+  })
 })
 
 describe('原生插件附加目录合并与容错', () => {

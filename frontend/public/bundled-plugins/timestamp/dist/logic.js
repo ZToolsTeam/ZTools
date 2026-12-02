@@ -1,4 +1,5 @@
 import { getLocale } from "@ztools/declarative-ui";
+import { ZH_YMD_REGEX_PREFIX } from "./world-clock.zh-data.js";
 /**
  * ZTools 时间戳助手核心转换逻辑 (纯函数)
  */
@@ -21,7 +22,7 @@ const LOGIC_STRINGS = {
         yearPast: (n) => `${n} 年前`,
         errOverflow: "时间戳数值超出安全表示范围",
         errInvalidDate: (text) => `「${text}」不是一个存在的日期或时间`,
-        errUnparseable: (text) => `无法解析的时间内容: "${text}"，支持秒/毫秒时间戳，或带年份的标准日期（如 2024-01-31 08:00:00、ISO 8601、RFC 2822）`,
+        errUnparseable: (text) => `无法解析的时间内容: "${text}"，支持 10/13/16/19 位时间戳、标准日期（ISO 8601 / RFC 2822）或偏移算式（如 now + 7d）`,
         errYearRange: (year) => `年份超出合理范围 (${year})，请检查时间戳位数是否混淆`
     },
     "en-US": {
@@ -42,8 +43,8 @@ const LOGIC_STRINGS = {
         yearPast: (n) => `${n}y ago`,
         errOverflow: "Timestamp value exceeds safe numeric range",
         errInvalidDate: (text) => `"${text}" is not a valid calendar date or time`,
-        errUnparseable: (text) => `Unable to parse "${text}". Supports Unix timestamps (sec/ms) or standard dates (e.g. 2024-01-31 08:00:00, ISO 8601, RFC 2822)`,
-        errYearRange: (year) => `Year (${year}) is out of supported range (1970-2200); check seconds vs. milliseconds`
+        errUnparseable: (text) => `Unable to parse "${text}". Supports 10/13/16/19-digit Unix timestamps, standard dates (ISO 8601 / RFC 2822), or offsets (e.g. now + 7d)`,
+        errYearRange: (year) => `Year (${year}) is out of supported range (1970-2200); check timestamp digit precision`
     }
 };
 function currentStrings() {
@@ -61,6 +62,15 @@ export function formatDateTime(d) {
     const min = pad(d.getMinutes());
     const s = pad(d.getSeconds());
     return `${y}-${m}-${day} ${h}:${min}:${s}`;
+}
+export function formatCompactDateTime(d) {
+    const y = d.getFullYear();
+    const m = pad(d.getMonth() + 1);
+    const day = pad(d.getDate());
+    const h = pad(d.getHours());
+    const min = pad(d.getMinutes());
+    const s = pad(d.getSeconds());
+    return `${y}${m}${day}_${h}${min}${s}`;
 }
 export function formatBeijingTime(d) {
     // 只读 UTC 字段，避免本地 DST 偏移在加八小时后发生变化。
@@ -94,7 +104,6 @@ const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "
 const WEEKDAYS = "(?:mon|tue|wed|thu|fri|sat|sun)";
 const MONTH_NAMES = "(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)";
 const ZONE = "(z|utc|gmt|ut|[+-]\\d{2}:?\\d{2})";
-import { ZH_YMD_REGEX_PREFIX } from "./world-clock.zh-data.js";
 // 年-月-日[ 时:分[:秒[.毫秒]]][时区]：- / . 年月日 分隔，日期与时间之间用空格或 T（ISO 8601）
 const YMD_RE = new RegExp(ZH_YMD_REGEX_PREFIX + ZONE + "?$", "i");
 // 美式 月/日/年[ 时:分[:秒]]
@@ -179,50 +188,287 @@ function buildExactDate(f) {
     return exact ? new Date(wall.getTime() - f.offsetMinutes * 60000) : null;
 }
 /**
- * 解析用户输入的时间戳或日期字符串
+ * 解析纯数字 Unix 时间戳，按位数自动识别秒 (<=11位) / 毫秒 (12-14位) / 微秒 (15-16位) / 纳秒 (18-19位)。
+ * 使用 BigInt 保证 16 位微秒与 19 位纳秒零精度丢失。
+ */
+function parseNumericTimestamp(text) {
+    const s = currentStrings();
+    const isNegative = text.startsWith("-");
+    const digits = isNegative ? text.slice(1) : text;
+    const digitCount = digits.length;
+    // 17 位或 >=20 位不属于标准秒/毫秒/微秒/纳秒位数，直接拒绝
+    if (digitCount === 17 || digitCount >= 20) {
+        return { ok: false, error: s.errOverflow };
+    }
+    let big;
+    try {
+        big = BigInt(text);
+    }
+    catch {
+        return { ok: false, error: s.errOverflow };
+    }
+    if (digitCount <= 11) {
+        const msBig = big * 1000n;
+        const ms = Number(msBig);
+        if (!Number.isSafeInteger(ms))
+            return { ok: false, error: s.errOverflow };
+        return {
+            ok: true,
+            data: {
+                date: new Date(ms),
+                precision: "seconds",
+                unixMicroseconds: (msBig * 1000n).toString(),
+                unixNanoseconds: (msBig * 1000000n).toString()
+            }
+        };
+    }
+    if (digitCount <= 14) {
+        const ms = Number(big);
+        if (!Number.isSafeInteger(ms))
+            return { ok: false, error: s.errOverflow };
+        return {
+            ok: true,
+            data: {
+                date: new Date(ms),
+                precision: "milliseconds",
+                unixMicroseconds: (big * 1000n).toString(),
+                unixNanoseconds: (big * 1000000n).toString()
+            }
+        };
+    }
+    if (digitCount <= 16) {
+        const msBig = big / 1000n;
+        const ms = Number(msBig);
+        if (!Number.isSafeInteger(ms))
+            return { ok: false, error: s.errOverflow };
+        return {
+            ok: true,
+            data: {
+                date: new Date(ms),
+                precision: "microseconds",
+                unixMicroseconds: big.toString(),
+                unixNanoseconds: (big * 1000n).toString()
+            }
+        };
+    }
+    // 18-19 digits: nanoseconds
+    const msBig = big / 1000000n;
+    const usBig = big / 1000n;
+    const ms = Number(msBig);
+    if (!Number.isSafeInteger(ms))
+        return { ok: false, error: s.errOverflow };
+    return {
+        ok: true,
+        data: {
+            date: new Date(ms),
+            precision: "nanoseconds",
+            unixMicroseconds: usBig.toString(),
+            unixNanoseconds: big.toString()
+        }
+    };
+}
+function normalizeOffsetUnit(raw) {
+    const u = raw.toLowerCase();
+    if (u === "ms" || u === "msec" || u === "millisecond" || u === "milliseconds")
+        return "ms";
+    if (u === "s" || u === "sec" || u === "secs" || u === "second" || u === "seconds")
+        return "s";
+    if (u === "m" || u === "min" || u === "mins" || u === "minute" || u === "minutes")
+        return "m";
+    if (u === "h" || u === "hr" || u === "hrs" || u === "hour" || u === "hours")
+        return "h";
+    if (u === "d" || u === "day" || u === "days")
+        return "d";
+    if (u === "w" || u === "wk" || u === "wks" || u === "week" || u === "weeks")
+        return "w";
+    if (u === "mo" || u === "mon" || u === "month" || u === "months")
+        return "mo";
+    if (u === "y" || u === "yr" || u === "yrs" || u === "year" || u === "years")
+        return "y";
+    return null;
+}
+/** 按日历月份安全加减月数（如 1 月 31 日 + 1mo → 2 月 28/29 日，不跨月溢出） */
+function addCalendarMonths(base, deltaMonths) {
+    const year = base.getFullYear();
+    const month = base.getMonth() + deltaMonths;
+    const day = base.getDate();
+    const targetYear = year + Math.floor(month / 12);
+    const targetMonth = ((month % 12) + 12) % 12;
+    const maxDay = new Date(targetYear, targetMonth + 1, 0).getDate();
+    return new Date(targetYear, targetMonth, Math.min(day, maxDay), base.getHours(), base.getMinutes(), base.getSeconds(), base.getMilliseconds());
+}
+function applyOffsetTokens(base, tokens) {
+    let current = new Date(base.getTime());
+    for (const token of tokens) {
+        const signed = token.sign * token.amount;
+        switch (token.unit) {
+            case "ms":
+                current = new Date(current.getTime() + signed);
+                break;
+            case "s":
+                current = new Date(current.getTime() + signed * 1000);
+                break;
+            case "m":
+                current = new Date(current.getTime() + signed * 60000);
+                break;
+            case "h":
+                current = new Date(current.getTime() + signed * 3600000);
+                break;
+            case "d":
+                current = new Date(current.getTime() + signed * 86400000);
+                break;
+            case "w":
+                current = new Date(current.getTime() + signed * 7 * 86400000);
+                break;
+            case "mo":
+                current = addCalendarMonths(current, signed);
+                break;
+            case "y":
+                current = addCalendarMonths(current, signed * 12);
+                break;
+        }
+    }
+    return current;
+}
+const OFFSET_UNIT_PATTERN = "(?:milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|months?|mon|mo|m|hours?|hrs?|h|days?|d|weeks?|wks?|w|years?|yrs?|y)";
+const OFFSET_TERM_RE = new RegExp(`([+-])\\s*(\\d+)\\s*(${OFFSET_UNIT_PATTERN})`, "gi");
+const OFFSET_TAIL_RE = new RegExp(`^\\s*(?:[+-]\\s*\\d+\\s*${OFFSET_UNIT_PATTERN}\\s*)+$`, "i");
+function parseOffsetTerms(tail) {
+    if (!OFFSET_TAIL_RE.test(tail))
+        return null;
+    const tokens = [];
+    for (const match of tail.matchAll(OFFSET_TERM_RE)) {
+        const amount = Number(match[2]);
+        const unit = normalizeOffsetUnit(match[3]);
+        if (!Number.isSafeInteger(amount) || !unit)
+            return null;
+        tokens.push({
+            sign: match[1] === "-" ? -1 : 1,
+            amount,
+            unit
+        });
+    }
+    return tokens.length > 0 ? tokens : null;
+}
+/**
+ * 解析日期加减偏移算式：
+ * - "now"
+ * - "+7d" / "-3h" / "+1d -2h"
+ * - "now + 7d" / "now - 3h" / "now + 1mo - 2d"
+ * - "<时间戳或日期> + 7d" / "<时间戳或日期> - 3h"
+ */
+function parseOffsetExpression(text, referenceNow) {
+    if (/^now$/i.test(text)) {
+        return { date: new Date(referenceNow.getTime()), label: "now" };
+    }
+    // 1. 纯偏移简写：+7d / -3h / +1d -30m
+    if (/^[+-]/.test(text)) {
+        const tokens = parseOffsetTerms(text);
+        if (!tokens)
+            return null;
+        return { date: applyOffsetTokens(referenceNow, tokens), label: text };
+    }
+    // 2. "now +/- ..."
+    const nowMatch = text.match(/^now\s*([+-][\s\S]+)$/i);
+    if (nowMatch) {
+        const tokens = parseOffsetTerms(nowMatch[1]);
+        if (!tokens)
+            return null;
+        return { date: applyOffsetTokens(referenceNow, tokens), label: text };
+    }
+    // 3. "<base> +/- <offset>"：从右向左寻找合法的偏移尾部，避免破坏日期中的 "-" 或时区偏移 "+08:00"
+    const splitRegex = new RegExp(`\\s+([+-]\\s*\\d+\\s*${OFFSET_UNIT_PATTERN}(?:\\s*[+-]\\s*\\d+\\s*${OFFSET_UNIT_PATTERN})*)$`, "i");
+    const splitMatch = text.match(splitRegex);
+    if (!splitMatch || splitMatch.index === undefined)
+        return null;
+    const baseRaw = text.slice(0, splitMatch.index).trim();
+    const tailRaw = splitMatch[1].trim();
+    if (!baseRaw)
+        return null;
+    const tokens = parseOffsetTerms(tailRaw);
+    if (!tokens)
+        return null;
+    const baseDate = parseBaseTimeOnly(baseRaw, referenceNow);
+    if (!baseDate)
+        return null;
+    return { date: applyOffsetTokens(baseDate, tokens), label: text };
+}
+function parseBaseTimeOnly(baseText, referenceNow) {
+    if (/^now$/i.test(baseText))
+        return new Date(referenceNow.getTime());
+    if (/^-?\d+$/.test(baseText)) {
+        const numRes = parseNumericTimestamp(baseText);
+        return numRes.ok ? numRes.data.date : null;
+    }
+    const fields = matchDateFields(baseText);
+    if (!fields)
+        return null;
+    return buildExactDate(fields);
+}
+function buildSuccessResult(date, referenceNow, precision, options) {
+    const s = currentStrings();
+    const ms = date.getTime();
+    const msBig = BigInt(ms);
+    return {
+        valid: true,
+        date,
+        detectedPrecision: precision,
+        expressionLabel: options?.expressionLabel,
+        unixSeconds: Math.floor(ms / 1000),
+        unixMilliseconds: ms,
+        unixMicroseconds: options?.unixMicroseconds ?? (msBig * 1000n).toString(),
+        unixNanoseconds: options?.unixNanoseconds ?? (msBig * 1000000n).toString(),
+        localDateTime: formatDateTime(date),
+        beijingDateTime: formatBeijingTime(date),
+        compactDateTime: formatCompactDateTime(date),
+        utcIso: date.toISOString(),
+        relativeTime: options?.isLive ? s.nowJustNow : getRelativeTime(date, referenceNow),
+        dayOfWeek: s.weekdays[date.getDay()]
+    };
+}
+/**
+ * 解析用户输入的时间戳、日期字符串或偏移算式
  */
 export function parseTimeInput(rawInput, referenceNow = new Date()) {
     const text = (rawInput || "").trim();
     const s = currentStrings();
     // 空输入默认当前时间
     if (!text) {
-        const d = referenceNow;
-        return {
-            valid: true,
-            date: d,
-            unixSeconds: Math.floor(d.getTime() / 1000),
-            unixMilliseconds: d.getTime(),
-            localDateTime: formatDateTime(d),
-            beijingDateTime: formatBeijingTime(d),
-            utcIso: d.toISOString(),
-            relativeTime: s.nowJustNow,
-            dayOfWeek: s.weekdays[d.getDay()]
-        };
+        return buildSuccessResult(referenceNow, referenceNow, "live", { isLive: true });
     }
     let date = null;
-    // 1. 纯数字时间戳判断
+    let precision = "date";
+    let unixMicroseconds;
+    let unixNanoseconds;
+    let expressionLabel;
+    // 1. 纯数字时间戳判断（自动识别 10位秒 / 13位毫秒 / 16位微秒 / 19位纳秒）
     if (/^-?\d+$/.test(text)) {
-        const num = Number(text);
-        if (isNaN(num)) {
-            return { valid: false, error: s.errOverflow };
+        const parsedNum = parseNumericTimestamp(text);
+        if (!parsedNum.ok) {
+            return { valid: false, error: parsedNum.error };
         }
-        // 10 位数左右 (秒级)
-        if (Math.abs(num) < 1e11) {
-            date = new Date(num * 1000);
-        }
-        else {
-            // 13 位数 (毫秒级)
-            date = new Date(num);
-        }
+        date = parsedNum.data.date;
+        precision = parsedNum.data.precision;
+        unixMicroseconds = parsedNum.data.unixMicroseconds;
+        unixNanoseconds = parsedNum.data.unixNanoseconds;
     }
     else {
-        // 2. 只接受白名单内的日期写法并逐字段严格校验；不再交给宽松的 Date.parse，
-        //    否则 "abc 1"、"version 3.2"、"Oct 21" 会被 V8 补成 2001 年的伪造日期
+        // 2. 先尝试严格白名单日期解析（避免干扰 ISO 8601 时区偏移如 +08:00）
         const fields = matchDateFields(text);
         if (fields) {
             date = buildExactDate(fields);
             if (!date) {
                 return { valid: false, error: s.errInvalidDate(text) };
+            }
+            precision = "date";
+        }
+        else {
+            // 3. 尝试日期加减偏移算式（如 now + 7d / now - 3h / +2h / 1700000000 + 30m）
+            const expr = parseOffsetExpression(text, referenceNow);
+            if (expr) {
+                date = expr.date;
+                precision = "expression";
+                expressionLabel = expr.label;
             }
         }
     }
@@ -232,7 +478,7 @@ export function parseTimeInput(rawInput, referenceNow = new Date()) {
             error: s.errUnparseable(text)
         };
     }
-    // 边界保护：检查年份合理范围 (1970 ~ 2100)
+    // 边界保护：检查年份合理范围 (1970 ~ 2200)
     const fullYear = date.getUTCFullYear();
     if (fullYear < 1970 || fullYear > 2200) {
         return {
@@ -240,15 +486,9 @@ export function parseTimeInput(rawInput, referenceNow = new Date()) {
             error: s.errYearRange(fullYear)
         };
     }
-    return {
-        valid: true,
-        date,
-        unixSeconds: Math.floor(date.getTime() / 1000),
-        unixMilliseconds: date.getTime(),
-        localDateTime: formatDateTime(date),
-        beijingDateTime: formatBeijingTime(date),
-        utcIso: date.toISOString(),
-        relativeTime: getRelativeTime(date, referenceNow),
-        dayOfWeek: s.weekdays[date.getDay()]
-    };
+    return buildSuccessResult(date, referenceNow, precision, {
+        unixMicroseconds,
+        unixNanoseconds,
+        expressionLabel
+    });
 }

@@ -7,6 +7,10 @@ import MyPage, { resetHomeLayoutCache } from '../MyPage.vue'
 import { usePluginsStore } from '@/stores/plugins'
 import { useUserStore } from '@edition'
 
+const apiMocks = vi.hoisted(() => ({
+  downloadPluginUpdate: vi.fn()
+}))
+
 const toastSpies = vi.hoisted(() => ({
   success: vi.fn(),
   error: vi.fn(),
@@ -16,6 +20,14 @@ const toastSpies = vi.hoisted(() => ({
   toastSuccess: vi.fn(),
   toastWarning: vi.fn()
 }))
+
+vi.mock('@/api/apiserver', async (importOriginal) => {
+  const actual = await importOriginal()
+  return {
+    ...actual,
+    downloadPluginUpdate: apiMocks.downloadPluginUpdate
+  }
+})
 
 vi.mock('@/composables/useToast', () => ({
   useToast: () => toastSpies
@@ -186,6 +198,9 @@ describe('MyPage Component', () => {
     modalConfirmSpy = vi
       .spyOn(Modal, 'confirm')
       .mockImplementation(({ onOk } = {}) => onOk?.())
+
+    apiMocks.downloadPluginUpdate.mockReset()
+    apiMocks.downloadPluginUpdate.mockResolvedValue({ success: true })
 
     for (const spy of Object.values(toastSpies)) {
       spy.mockClear()
@@ -929,18 +944,104 @@ describe('MyPage Component', () => {
       expect(wrapper.find('.context-menu').text()).toContain('查看详情')
     })
 
-    it('[回归] 只有真正可更新且兼容的插件才标记「可更新」', async () => {
+    it('[回归] 只有真正可更新且兼容的已安装插件才直接显示「更新」按钮，点击更新不误打开插件且支持失败回滚', async () => {
       await mountPage({ installedPlugins: basePlugins })
+      const updateInfo = { hasUpdate: true, incompatible: false, version: '2.0.0' }
       pluginsStore.$patch({
         updateMap: {
           'plugin-1': { hasUpdate: false },
-          'plugin-2': { hasUpdate: true, incompatible: false },
+          'plugin-2': updateInfo,
           'plugin-3': { hasUpdate: true, incompatible: true, incompatReason: '宿主版本过低' }
         }
       })
       await flushPromises()
-      const labels = wrapper.findAll('.plugin-tile').map((t) => t.text().includes('可更新'))
-      expect(labels).toEqual([false, true, false])
+
+      const tiles = wrapper.findAll('.plugin-tile')
+      expect(tiles.map((t) => t.find('.tile-update-btn').exists())).toEqual([false, true, false])
+      expect(tiles[1].find('.tile-update-btn').text()).toBe('更新')
+
+      // 点击卡片直达更新按钮：直接启动更新，不触发打开插件
+      await tiles[1].find('.tile-update-btn').trigger('click')
+      await flushPromises()
+      expect(pluginsStore.openPlugin).not.toHaveBeenCalled()
+      expect(pluginsStore.startDownload).toHaveBeenCalledWith('plugin-2')
+      expect(apiMocks.downloadPluginUpdate).toHaveBeenCalledWith('plugin-2', updateInfo)
+      expect(toastSpies.toastSuccess).toHaveBeenCalledWith('开始更新插件，请稍候...')
+
+      // 更新中状态：按钮切换为禁用态「更新中」，再次点击不会重复触发
+      apiMocks.downloadPluginUpdate.mockClear()
+      pluginsStore.startDownload.mockClear()
+      pluginsStore.$patch({ downloadingSet: new Set(['plugin-2']) })
+      await flushPromises()
+      const updatingBtn = tiles[1].find('.tile-update-btn')
+      expect(updatingBtn.text()).toBe('更新中')
+      expect(updatingBtn.attributes('disabled')).toBeDefined()
+      await updatingBtn.trigger('click')
+      await flushPromises()
+      expect(apiMocks.downloadPluginUpdate).not.toHaveBeenCalled()
+
+      // [破坏性] 更新接口异常：清除下载态并如实提示错误，避免按钮永久卡死
+      pluginsStore.$patch({ downloadingSet: new Set() })
+      await flushPromises()
+      apiMocks.downloadPluginUpdate.mockRejectedValueOnce(new Error('网络超时'))
+      await tiles[1].find('.tile-update-btn').trigger('click')
+      await flushPromises()
+      expect(pluginsStore.endDownload).toHaveBeenCalledWith('plugin-2')
+      expect(toastSpies.toastError).toHaveBeenCalledWith('更新失败: 网络超时')
+    })
+
+    it('右键与动作菜单对有兼容更新的插件展示「更新」项，点击触发更新并收起菜单，更新中呈禁用态；不可更新或已下架不展示', async () => {
+      await mountPage({ installedPlugins: basePlugins })
+      const updateInfo = { hasUpdate: true, incompatible: false, version: '2.1.0' }
+      pluginsStore.$patch({
+        updateMap: {
+          'plugin-1': { hasUpdate: false },
+          'plugin-2': updateInfo,
+          'plugin-3': { hasUpdate: true, incompatible: true, incompatReason: '宿主版本过低' }
+        }
+      })
+      await flushPromises()
+
+      // 无更新的插件：右键菜单不显示「更新」
+      await wrapper.findAll('.plugin-tile')[0].trigger('contextmenu', { clientX: 40, clientY: 60 })
+      await flushPromises()
+      expect(wrapper.findAll('.context-menu .menu-item').some((it) => it.text() === '更新')).toBe(false)
+      wrapper.vm.hideMenu()
+
+      // 不兼容更新的插件：右键菜单不显示「更新」
+      await wrapper.findAll('.plugin-tile')[2].trigger('contextmenu', { clientX: 40, clientY: 60 })
+      await flushPromises()
+      expect(wrapper.findAll('.context-menu .menu-item').some((it) => it.text() === '更新')).toBe(false)
+      wrapper.vm.hideMenu()
+
+      // 有兼容更新的插件：右键菜单显示强调态「更新」，点击触发更新并关闭菜单
+      await wrapper.findAll('.plugin-tile')[1].trigger('contextmenu', { clientX: 40, clientY: 60 })
+      await flushPromises()
+      const updateItem = wrapper.findAll('.context-menu .menu-item').find((it) => it.text() === '更新')
+      expect(updateItem).toBeTruthy()
+      expect(updateItem.classes()).toContain('accent')
+      await updateItem.trigger('click')
+      await flushPromises()
+      expect(apiMocks.downloadPluginUpdate).toHaveBeenCalledWith('plugin-2', updateInfo)
+      expect(wrapper.vm.showMenu).toBe(false)
+
+      // 更新中状态：打开右键/动作菜单展示禁用态「更新中...」
+      pluginsStore.$patch({ downloadingSet: new Set(['plugin-2']) })
+      await wrapper.findAll('.plugin-tile')[1].trigger('contextmenu', { clientX: 40, clientY: 60 })
+      await flushPromises()
+      expect(wrapper.find('.context-menu .menu-item.disabled').text()).toBe('更新中...')
+      wrapper.vm.hideMenu()
+
+      // 已下架插件即使 updateMap 有记录，也不显示卡片更新按钮或右键更新菜单项
+      pluginsStore.$patch({
+        downloadingSet: new Set(),
+        revokedMap: { 'plugin-2': { revoked: true, reason: '已下架' } }
+      })
+      await flushPromises()
+      expect(wrapper.findAll('.plugin-tile')[1].find('.tile-update-btn').exists()).toBe(false)
+      await wrapper.findAll('.plugin-tile')[1].trigger('contextmenu', { clientX: 40, clientY: 60 })
+      await flushPromises()
+      expect(wrapper.findAll('.context-menu .menu-item').some((it) => it.text() === '更新')).toBe(false)
     })
 
     it('磁贴显示插件启动快捷键（来自触发器列表），双击修饰键以文字显示', async () => {

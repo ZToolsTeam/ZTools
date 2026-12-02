@@ -1,0 +1,156 @@
+name: OSS Build & Contract Verification
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-oss-verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  oss-contract-and-unit:
+    name: OSS Contracts & Unit Tests (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Validate release-versions.json
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const data = JSON.parse(fs.readFileSync('release-versions.json', 'utf8'));
+            const re = /^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)$/;
+            for (const platform of ['windows', 'macos']) {
+              const ver = data?.[platform];
+              if (typeof ver !== 'string' || !re.test(ver)) {
+                throw new Error('Invalid release version for ' + platform + ': ' + String(ver));
+              }
+              const parts = ver.split('.').map(Number);
+              if (parts[3] > 999) {
+                throw new Error('Fourth version segment exceeds 999 for ' + platform + ': ' + ver);
+              }
+            }
+            console.log('Validated release-versions.json:', JSON.stringify(data));
+          "
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build workspace packages
+        run: |
+          node packages/declarative-ui/scripts/ensure-dist.mjs
+          npm --prefix packages/ai-mcp run build
+          npm --prefix packages/sync-crypto run build
+
+      - name: Typecheck electron-client
+        run: npm --prefix electron-client run lint
+
+      - name: Run frontend OSS unit tests
+        run: npm --prefix frontend test
+
+      - name: Run workspace package & OSS contract tests
+        run: |
+          node --test \
+            tests/edition-oss-locales.test.mjs \
+            packages/ai-mcp/tests/i18n.test.mjs \
+            packages/api/tests/plugin-sdk-i18n.test.mjs \
+            packages/declarative-ui/tests/locale-i18n.test.mjs \
+            packages/sync-crypto/tests/i18n.test.mjs
+
+  oss-build-windows:
+    name: OSS Build & Native Version Injection (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Resolve Windows release version
+        id: version
+        shell: pwsh
+        run: |
+          $versions = Get-Content -LiteralPath 'release-versions.json' -Raw | ConvertFrom-Json
+          $winVer = $versions.windows
+          if (-not $winVer -or $winVer -notmatch '^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$') {
+            throw "Invalid windows version in release-versions.json: $winVer"
+          }
+          "windows=$winVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build OSS frontend & electron-client
+        env:
+          ZTOOLS_RELEASE_VERSION: ${{ steps.version.outputs.windows }}
+        run: npm --prefix electron-client run build
+
+      - name: Verify ZToolsService CMake version injection
+        shell: pwsh
+        run: |
+          $winVer = '${{ steps.version.outputs.windows }}'
+          $buildDir = Join-Path $PWD 'electron-client\out\ci-native-build'
+          $serviceOut = Join-Path $PWD 'electron-client\out\ci-service-bin'
+          cmake -S electron-client/native -B $buildDir -G "Visual Studio 17 2022" -A Win32 `
+            "-DZTOOLS_PRODUCT_VERSION=$winVer" `
+            "-DZTOOLS_SERVICE_OUTPUT_DIR=$($serviceOut.Replace('\', '/'))" `
+            "-DZTOOLS_BUILD_NATIVE_TEST_FIXTURE=OFF" `
+            "-DZTOOLS_BUILD_SERVICE_MANIFEST_TESTS=OFF"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $buildDir --config Release --target ZToolsService -- "/p:SolutionDir=$buildDir\"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Join-Path $serviceOut 'ZToolsService.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw "Expected ZToolsService.exe at $exe"
+          }
+
+  oss-build-macos:
+    name: OSS Build & Native Helpers Verification (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Resolve macOS release version
+        id: version
+        run: |
+          MAC_VER=$(node -p "JSON.parse(require('node:fs').readFileSync('release-versions.json', 'utf8')).macos")
+          if [ -z "$MAC_VER" ]; then
+            echo "Missing macos version in release-versions.json" >&2
+            exit 1
+          fi
+          echo "macos=$MAC_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build OSS frontend, electron-client & macOS native helpers
+        env:
+          ZTOOLS_RELEASE_VERSION: ${{ steps.version.outputs.macos }}
+        run: npm --prefix electron-client run build
+
+      - name: Run macOS OSS contract checks
+        run: npm --prefix electron-client run test:mac:contracts

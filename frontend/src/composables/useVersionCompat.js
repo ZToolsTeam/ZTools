@@ -6,6 +6,7 @@ import { computed, ref, unref } from 'vue'
 import { i18n, t } from '@/i18n'
 import { formatVersionForDisplay } from '@/utils/versionDisplay'
 import { compareAppVersions, isNumericVersionGte } from '@/utils/version'
+import { resolvePlatformMinAppVersion, resolveRawPlatformMinAppVersion } from '@/utils/platform'
 
 // 模块级缓存，避免重复 IPC 调用
 let _cachedAppVersion = null
@@ -85,11 +86,20 @@ function createCompatResult(compatible, reasonResolver) {
 /**
  * 检查插件是否与当前环境兼容
  * 返回对象的 `reason` 为可枚举动态 getter，热切换语言后自动按当前 locale 重新求值。
- * @param {Object} info - 包含 minAppVersion / minWebVersion 的对象
+ * @param {Object} info - 包含 targets / minAppVersion / minWebVersion 的对象
+ * @param {string | null | undefined} appVersion - 当前客户端版本
+ * @param {string | null | undefined} webVersion - 当前前端版本
+ * @param {'windows' | 'macos' | string} [platform] - 可选目标平台，默认自动检测当前平台
  * @returns {{ compatible: boolean, reason: string }}
  */
-function checkCompat(info, appVersion, webVersion) {
-  const configuredMinAppVersion = info?.minAppVersion
+function checkCompat(info, appVersion, webVersion, platform) {
+  const resolvedMinAppVersion = resolvePlatformMinAppVersion(info, platform)
+  const rawMinAppVersion = resolveRawPlatformMinAppVersion(info, platform)
+  // 若 target 或顶层存在损坏值（如非字符串或纯空白字符串），保留原值交由 isVersionGte Fail-Closed 拦截；否则使用当前平台生效版本
+  const configuredMinAppVersion =
+    rawMinAppVersion !== undefined && resolvedMinAppVersion === undefined
+      ? rawMinAppVersion
+      : resolvedMinAppVersion
   const minApp = configuredMinAppVersion === null ||
     configuredMinAppVersion === undefined ||
     configuredMinAppVersion === ''

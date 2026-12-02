@@ -80,6 +80,7 @@ function inferFormatFromPath(filePath: string, fallback: string): ImageOutputFor
 }
 
 export class HybridImageDriver implements ImageDomainDriver {
+  readonly #platform: NodeJS.Platform
   readonly #commonLibs: CommonLibsManager
   readonly #processRunner: GuardedProcessRunner
   readonly #workerHost: UntrustedWorkerHost
@@ -89,6 +90,7 @@ export class HybridImageDriver implements ImageDomainDriver {
   #mediaToolkitReady = false
 
   constructor(options: HybridImageDriverOptions) {
+    this.#platform = options.platform
     this.#commonLibs = options.commonLibs
     this.#processRunner = options.processRunner
     this.#workerHost = options.workerHost
@@ -103,8 +105,10 @@ export class HybridImageDriver implements ImageDomainDriver {
         : DEFAULT_WIN32_MEDIA_TRANSCODE_REL)
   }
 
-  getStaticToolIds(_primitiveId: ImagePrimitiveId): readonly string[] {
-    return []
+  getStaticToolIds(primitiveId: ImagePrimitiveId): readonly string[] {
+    if (primitiveId !== 'image.process') return []
+    if (this.#platform !== 'win32' && this.#platform !== 'darwin') return []
+    return [this.#mediaToolId]
   }
 
   getOptionalExtensions(primitiveId: ImagePrimitiveId): readonly string[] {

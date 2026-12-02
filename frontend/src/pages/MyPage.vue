@@ -19,6 +19,7 @@ import { useUserStore, cloudSync, onAuthRequired } from '@edition'
 import { useRouter } from 'vue-router'
 import { useToast } from '@/composables/useToast'
 import { usePluginInstall } from '@/composables/usePluginInstall'
+import { usePluginUpdate } from '@/composables/usePluginUpdate'
 import { useUIStore } from '@/stores/ui'
 import PluginCard3D from '@/components/PluginCard3D.vue'
 import PluginTile from '@/components/PluginTile.vue'
@@ -54,6 +55,7 @@ const { t } = useAppI18n()
 // Stores
 const pluginsStore = usePluginsStore()
 const { installWithFeedback } = usePluginInstall()
+const { hasUsableUpdate, isUpdatingPlugin, updateWithFeedback } = usePluginUpdate()
 const userStore = useUserStore()
 const uiStore = useUIStore()
 const router = useRouter()
@@ -362,12 +364,6 @@ const recentPlugins = computed(() => {
   }
   return list
 })
-
-// 与 PluginCard3D 一致：updateMap 对每个插件都有记录，只有 hasUpdate 且兼容时才算可更新
-function hasUsableUpdate(id) {
-  const info = updateMap.value?.[id]
-  return Boolean(info?.hasUpdate && !info?.incompatible)
-}
 
 // 插件启动快捷键：{ [pluginId]: 'Alt+V' }，与设置页 / 快捷键弹窗同源（触发器列表）
 const launchHotkeys = ref({})
@@ -727,7 +723,7 @@ function showPluginMenu(plugin, event, meta = null) {
     const viewportH = window.innerHeight || 768
     menuPosition.value = {
       x: Math.max(8, Math.min(viewportW - 180, Math.round(meta.anchorRect.right - 152))),
-      y: Math.max(8, Math.min(viewportH - 210, Math.round(meta.anchorRect.bottom + 6)))
+      y: Math.max(8, Math.min(viewportH - 248, Math.round(meta.anchorRect.bottom + 6)))
     }
   } else {
     menuPosition.value = { x: event?.clientX ?? 0, y: event?.clientY ?? 0 }
@@ -801,6 +797,11 @@ async function openApp(id) {
 // 一键静默安装插件（支持并发互斥与自动进舞台）
 function handleDownload(id) {
   return installWithFeedback(getPluginId(id))
+}
+
+// 一键更新已安装插件（卡片直达更新按钮与右键/动作菜单共用）
+function handleUpdatePlugin(pluginOrId) {
+  return updateWithFeedback(pluginOrId)
 }
 
 // 插件更新完成回调（保留兼容性，实际由 handlePluginInstalled 处理）
@@ -1079,7 +1080,7 @@ function openCardActionMenu(plugin) {
   const hasRect = Boolean(rect && (rect.width > 0 || rect.height > 0 || rect.left !== 0 || rect.top !== 0))
   menuPosition.value = {
     x: Math.max(8, Math.min(viewportW - 200, hasRect ? Math.round(rect.left + 12) : 160)),
-    y: Math.max(8, Math.min(viewportH - 220, hasRect ? Math.round(rect.bottom + 6) : 240))
+    y: Math.max(8, Math.min(viewportH - 248, hasRect ? Math.round(rect.bottom + 6) : 240))
   }
   showMenu.value = true
 }
@@ -1113,6 +1114,27 @@ const contextMenuItems = computed(() => {
         hideMenu()
       }
     })
+    if (hasUsableUpdate(pid)) {
+      if (isUpdatingPlugin(pid)) {
+        items.push({
+          key: 'updating',
+          label: t('myPage.menu.updating'),
+          disabled: true,
+          style: 'opacity: 0.6; cursor: not-allowed;'
+        })
+      } else {
+        items.push({
+          key: 'update',
+          label: t('common.update'),
+          accent: true,
+          disabled: false,
+          action: () => {
+            handleUpdatePlugin(pid)
+            hideMenu()
+          }
+        })
+      }
+    }
   } else if (pluginsStore.isRevoked(pid)) {
     items.push({
       key: 'revoked',
@@ -1662,9 +1684,11 @@ onUnmounted(() => {
                   :revoked="pluginsStore.isRevoked(getPluginId(plugin))"
                   :revokedText="pluginsStore.getRevokedKind(getPluginId(plugin)) === 'platform' ? t('market.card.platformUnsupported') : t('market.card.revoked')"
                   :hasUpdate="hasUsableUpdate(getPluginId(plugin))"
+                  :updating="isUpdatingPlugin(getPluginId(plugin))"
                   :hotkey="launchHotkeys[getPluginId(plugin)] || ''"
                   :installed="installedSet.has(getPluginId(plugin))"
                   @open="onTileOpen"
+                  @update="handleUpdatePlugin"
                   @menu="showPluginMenu"
                 />
               </div>
@@ -1788,6 +1812,7 @@ onUnmounted(() => {
             :class="{
               disabled: item.disabled,
               danger: item.danger,
+              accent: item.accent,
               'is-selected': !item.disabled && menuFocusedActionIndex === idx
             }"
             :style="item.style"
@@ -2086,6 +2111,16 @@ onUnmounted(() => {
 
 .menu-item.is-selected {
   background-color: var(--rc-surface-active);
+}
+
+.menu-item.accent {
+  color: var(--rc-accent-text);
+  font-weight: 500;
+}
+
+.menu-item.accent:hover,
+.menu-item.accent.is-selected {
+  background-color: var(--rc-accent-subtle);
 }
 
 .menu-item.danger {

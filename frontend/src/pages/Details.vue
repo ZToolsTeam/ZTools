@@ -509,6 +509,10 @@ const downloadPlugin = () => installWithFeedback(pluginId.value, async () => {
 })
 
 const updatePlugin = async () => {
+  if (updateInfo.value?.incompatible) {
+    toastError(updateInfo.value.incompatReason || t('pluginsStore.versionIncompatible'))
+    return
+  }
   confirmDialog({
     title: t('details.updateConfirmTitle'),
     content: t('details.updateConfirmContent'),

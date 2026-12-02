@@ -13,7 +13,7 @@ import {
   normalizeCategoryIds,
   sortCategories
 } from '../utils/pluginCategories'
-import { getPluginPlatforms } from '../utils/platform'
+import { getPluginPlatforms, resolvePlatformMinAppVersion } from '../utils/platform'
 import { checkCompat, fetchVersions } from '../composables/useVersionCompat'
 import {
   loadV2StaticCatalogList,
@@ -164,8 +164,8 @@ export async function getDownloadSign(pluginId) {
   // 已下架的条目在这里直接抛出 PLUGIN_REVOKED
   // 安装前重新读取目录，不能把列表缓存或离线快照当作仍可安装的依据。
   const entry = await findInV2StaticCatalog(pluginId, { forceRefresh: true })
-  const info = buildCatalogDownloadInfo(entry)
-  if (!info) throw createNotInCatalogError(pluginId, t('pluginApi.notInCatalogOrMissingDownload'))
+  const baseInfo = buildCatalogDownloadInfo(entry)
+  if (!baseInfo) throw createNotInCatalogError(pluginId, t('pluginApi.notInCatalogOrMissingDownload'))
   const platform = await resolveUpdatePlatform()
   const platforms = getPluginPlatforms(entry)
   if (platforms && !platforms.includes(platform)) {
@@ -173,12 +173,21 @@ export async function getDownloadSign(pluginId) {
     error.code = 'PLUGIN_PLATFORM_UNSUPPORTED'
     throw error
   }
+  const effectiveMinAppVersion = resolvePlatformMinAppVersion(entry, platform)
+  const info = buildCatalogDownloadInfo(entry, platform)
   const versions = await fetchVersions()
-  const compatible = checkCompat(entry, versions.appVersion, versions.webVersion)
+  const compatible = checkCompat(entry, versions.appVersion, versions.webVersion, platform)
   if (!compatible.compatible) {
-    throw normalizePluginVersionError({ message: compatible.reason, errors: {
-      minAppVersion: entry.minAppVersion, currentAppVersion: versions.appVersion
-    } })
+    throw normalizePluginVersionError({
+      message: compatible.reason,
+      errors: {
+        minAppVersion: effectiveMinAppVersion ?? entry.minAppVersion,
+        currentAppVersion: versions.appVersion
+      }
+    })
   }
-  return info
+  return {
+    ...info,
+    ...(effectiveMinAppVersion ? { minAppVersion: effectiveMinAppVersion } : {})
+  }
 }

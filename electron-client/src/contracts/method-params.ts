@@ -461,6 +461,7 @@ export interface PluginInstallParams extends PluginKeyParams {
   version: string
   checksum?: string
   fileSize: number
+  minAppVersion?: string
   revoked?: boolean
   revoked_reason?: string
 }
@@ -1805,7 +1806,7 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       return
     case 'plugin_install':
     case 'plugin_update': {
-      rejectUnknownKeys(params, ['pluginId', 'url', 'version', 'checksum', 'fileSize'])
+      rejectUnknownKeys(params, ['pluginId', 'url', 'version', 'checksum', 'fileSize', 'minAppVersion'])
       requirePluginIdentifier(params, 'pluginId')
       requireHttpUrl(params, 'url')
       const version = requireString(params, 'version', { min: 1, max: 64 })
@@ -1815,6 +1816,10 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       optionalString(params, 'checksum', 128)
       if (typeof params.checksum === 'string' && params.checksum !== '' && !/^(?:sha256:)?[a-f0-9]{64}$/i.test(params.checksum)) {
         throw new ZToolsError(errorCodes.invalidRequest, 'checksum must be a valid SHA-256 hash')
+      }
+      optionalString(params, 'minAppVersion', 64)
+      if (typeof params.minAppVersion === 'string' && params.minAppVersion !== '' && !/^\d+(?:\.\d+){1,3}$/.test(params.minAppVersion)) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'minAppVersion must be a valid 2-to-4-part numeric version')
       }
       requireInteger(params, 'fileSize', { min: 0, max: 100 * 1024 * 1024 })
       return

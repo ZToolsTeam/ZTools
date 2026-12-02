@@ -41,14 +41,106 @@ export function updateMemo(items, id, updates) {
 export function deleteMemo(items, id) {
     return items.filter(item => item.id !== id);
 }
+export const TAG_FILTER_ALL = '__all__';
+export const TAG_FILTER_PINNED = '__pinned__';
 /**
- * 按标题、正文、标签检索；置顶便签排在最前，其余按最近更新倒序
+ * 解析空格、中英文逗号、顿号或分号分隔的多标签，去除前导 # 并去重
  */
-export function filterMemos(items, query) {
+export function parseMemoTags(rawTag) {
+    if (!rawTag || typeof rawTag !== 'string')
+        return [];
+    const seen = new Set();
+    const result = [];
+    for (const part of rawTag.split(/[\s,，、;；]+/)) {
+        const cleaned = part.replace(/^#+/, '').trim();
+        if (cleaned && !seen.has(cleaned)) {
+            seen.add(cleaned);
+            result.push(cleaned);
+        }
+    }
+    return result;
+}
+/**
+ * 从已有便签动态聚合所有标签（按出现频次降序，同频按字典序）
+ */
+export function extractAllTags(items) {
+    const counts = new Map();
+    for (const item of items) {
+        for (const tag of parseMemoTags(item.tag)) {
+            counts.set(tag, (counts.get(tag) ?? 0) + 1);
+        }
+    }
+    return [...counts.entries()]
+        .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])))
+        .map(([tag]) => tag);
+}
+/**
+ * 从剪贴板文本提取首行作为标题（去除 Markdown 标题前缀并限制长度），全文作为正文
+ */
+export function buildClipboardMemoDraft(clipText) {
+    const normalized = clipText.replace(/\r\n/g, '\n').trim();
+    if (!normalized)
+        return null;
+    const firstLine = normalized
+        .split('\n')
+        .map(line => line.trim())
+        .find(line => line.length > 0) ?? '';
+    const cleanFirstLine = firstLine.replace(/^#+\s*/, '').trim();
+    const title = cleanFirstLine.length > 48 ? `${cleanFirstLine.slice(0, 48)}…` : (cleanFirstLine || t('untitledMemo'));
+    return { title, content: normalized };
+}
+/**
+ * 计算正文真实字数与行数
+ */
+export function countMemoStats(content) {
+    const trimmed = content.trim();
+    if (!trimmed)
+        return { chars: 0, lines: 0 };
+    return {
+        chars: trimmed.replace(/\s+/g, '').length,
+        lines: trimmed.split(/\r?\n/).length
+    };
+}
+/**
+ * 构建导出的 .md 文件安全文件名
+ */
+export function buildMemoExportFilename(title) {
+    const base = (title || '')
+        .trim()
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .replace(/\s+/g, ' ')
+        .slice(0, 60)
+        .trim();
+    return `${base || 'memo'}.md`;
+}
+/**
+ * 生成标准 Markdown 导出文本
+ */
+export function formatMemoMarkdown(memo) {
+    const tags = parseMemoTags(memo.tag);
+    const lines = [`# ${memo.title || t('untitledMemo')}`];
+    if (tags.length > 0) {
+        lines.push('', `> ${tags.map(tag => `#${tag}`).join(' ')}`);
+    }
+    if (memo.content.trim()) {
+        lines.push('', memo.content.trim());
+    }
+    lines.push('');
+    return lines.join('\n');
+}
+/**
+ * 按标题、正文、标签与顶栏标签筛选；置顶便签排在最前，其余按最近更新倒序
+ */
+export function filterMemos(items, query, selectedTag = TAG_FILTER_ALL) {
     const q = (query || '').trim().toLowerCase();
+    const byTag = selectedTag === TAG_FILTER_PINNED
+        ? items.filter(m => Boolean(m.pinned))
+        : selectedTag && selectedTag !== TAG_FILTER_ALL
+            ? items.filter(m => parseMemoTags(m.tag).includes(selectedTag))
+            : items;
     const list = q
-        ? items.filter(m => m.title.toLowerCase().includes(q) || m.content.toLowerCase().includes(q) || m.tag.toLowerCase().includes(q))
-        : items;
+        ? byTag.filter(m => m.title.toLowerCase().includes(q) || m.content.toLowerCase().includes(q) || m.tag.toLowerCase().includes(q))
+        : byTag;
     return [...list].sort((a, b) => {
         const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
         if (pinDiff !== 0)

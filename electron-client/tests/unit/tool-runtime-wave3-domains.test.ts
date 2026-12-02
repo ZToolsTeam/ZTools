@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -32,6 +33,7 @@ import type {
   MediaDomainDriver,
   ResolvedMediaTranscodeJob
 } from '../../src/main/tool-runtime/domains/media/driver.js'
+import { COMMONLIBS_CATALOG_DOMAIN_PREFIX } from '../../src/main/tool-runtime/core/commonlibs-trust.js'
 import { ToolRuntimeRegistry } from '../../src/main/tool-runtime/registry.js'
 
 /**
@@ -1283,6 +1285,260 @@ test('PDF 隔离 Worker 回归（F2）：模拟 Electron utilityProcess（isNode
     assert.equal(decoded2.height, 120)
   } finally {
     await registry.stop()
+    await fs.rm(tempRoot, { recursive: true, force: true })
+  }
+})
+
+test('archive / document / image 域静态 CommonLibs 引用映射与跨平台隔离及防 GC 误清', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-wave3-static-refs-'))
+  const installedManifests: readonly Record<string, unknown>[] = [
+    {
+      id: 'archive-manager',
+      requiredCapabilities: ['archive.list', 'archive.extract', 'archive.create']
+    },
+    {
+      id: 'pdf',
+      requiredCapabilities: ['document.pdf.inspect', 'document.pdf.transform', 'document.pdf.render']
+    },
+    {
+      id: 'invoice-assistant',
+      requiredCapabilities: ['document.pdf.inspect', 'document.pdf.transform', 'archive.list', 'archive.extract']
+    },
+    {
+      id: 'batch-image',
+      requiredCapabilities: ['image.inspect', 'image.process', 'document.pdf.transform']
+    },
+    {
+      id: 'image-editor',
+      requiredCapabilities: ['image.inspect', 'image.process']
+    },
+    // 对照插件：仅使用隔离 worker 能力，不应误触发 qpdf 或 media-toolkit 静态引用
+    {
+      id: 'pdf-viewer-only',
+      requiredCapabilities: ['document.pdf.inspect', 'document.pdf.render']
+    },
+    {
+      id: 'image-inspector-only',
+      requiredCapabilities: ['image.inspect']
+    },
+    // 异常边界：缺失 id 或无 requiredCapabilities 应静默跳过不抛错
+    { requiredCapabilities: ['archive.list'] },
+    { id: 'empty-plugin', requiredCapabilities: [] }
+  ]
+
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const jwk = publicKey.export({ format: 'jwk' }) as { x: string; y: string }
+  const testKeyId = 'ztools-commonlibs-test-static-ref'
+  const publicKeyHex = Buffer.concat([
+    Buffer.from(jwk.x, 'base64url'),
+    Buffer.from(jwk.y, 'base64url')
+  ]).toString('hex')
+  const testTrustBundle = {
+    publicKeys: [
+      {
+        keyId: testKeyId,
+        publicKeyHex,
+        usages: ['commonlibs'] as const
+      }
+    ],
+    revocations: {
+      schemaVersion: 1 as const,
+      revokedKeyIds: [],
+      revokedToolIds: [],
+      revokedArchiveSha256: [],
+      revokedFileSha256: [],
+      minToolVersions: {}
+    }
+  }
+
+  const signAndInstallStubTool = async (
+    commonLibsDir: string,
+    tool: { toolId: string; toolName: string; version: string; abiMajor: number; execRel: string; body: string }
+  ) => {
+    const toolDir = path.join(commonLibsDir, tool.toolId)
+    const execPath = path.join(toolDir, ...tool.execRel.split('/'))
+    await fs.mkdir(path.dirname(execPath), { recursive: true })
+    const content = Buffer.from(tool.body, 'utf8')
+    await fs.writeFile(execPath, content)
+    const fileSha = crypto.createHash('sha256').update(content).digest('hex')
+    const catalogObj = {
+      schemaVersion: 1,
+      catalogType: 'public',
+      keyId: testKeyId,
+      generatedAt: '2026-12-01T00:00:00.000Z',
+      tools: [
+        {
+          toolId: tool.toolId,
+          toolName: tool.toolName,
+          version: tool.version,
+          abiMajor: tool.abiMajor,
+          minClientVersion: '1.3.0.0',
+          packages: {
+            'win32-x64': {
+              url: `https://cdn.ztools.cn/commonlibs-v2/archives/${tool.toolName}/${tool.toolId}-win32-x64.zip`,
+              size: content.length,
+              archiveSha256: fileSha,
+              executables: [tool.execRel],
+              files: [{ path: tool.execRel, size: content.length, sha256: fileSha }]
+            }
+          }
+        }
+      ],
+      revocations: {
+        revokedKeyIds: [],
+        revokedToolIds: [],
+        revokedArchiveSha256: [],
+        revokedFileSha256: [],
+        minToolVersions: {}
+      }
+    }
+    const catalogBytes = Buffer.from(JSON.stringify(catalogObj, null, 2) + '\n', 'utf8')
+    const sig = crypto.sign('sha256', Buffer.concat([COMMONLIBS_CATALOG_DOMAIN_PREFIX, catalogBytes]), {
+      key: privateKey,
+      dsaEncoding: 'ieee-p1363'
+    })
+    await fs.writeFile(path.join(toolDir, '.ztools-commonlib-trust.json'), catalogBytes)
+    await fs.writeFile(
+      path.join(toolDir, '.ztools-commonlib-trust.sig'),
+      `v1:${testKeyId}:${sig.toString('hex')}\n`,
+      'utf8'
+    )
+  }
+
+  const winDataRoot = path.join(tempRoot, 'win-data')
+  const macDataRoot = path.join(tempRoot, 'mac-data')
+  const linuxDataRoot = path.join(tempRoot, 'linux-data')
+
+  const winRegistry = new ToolRuntimeRegistry({
+    dataRoot: winDataRoot,
+    platform: 'win32',
+    trustBundle: testTrustBundle,
+    listInstalledManifests: async () => installedManifests
+  })
+  const macRegistry = new ToolRuntimeRegistry({
+    dataRoot: macDataRoot,
+    platform: 'darwin',
+    trustBundle: testTrustBundle,
+    listInstalledManifests: async () => installedManifests
+  })
+  const linuxRegistry = new ToolRuntimeRegistry({
+    dataRoot: linuxDataRoot,
+    platform: 'linux',
+    trustBundle: testTrustBundle,
+    listInstalledManifests: async () => installedManifests
+  })
+
+  try {
+    // 1. Windows 静态引用精确核对
+    const winRefs = winRegistry.resolveStaticCommonLibReferences(installedManifests)
+    const winArchiveRef = winRefs.get('archive-7z-24.9.0')
+    assert.ok(winArchiveRef, 'Windows 下 archive-7z-24.9.0 应被静态引用')
+    assert.deepEqual([...winArchiveRef.plugins].sort(), ['archive-manager', 'invoice-assistant'])
+    assert.deepEqual([...winArchiveRef.capabilities].sort(), ['archive.create', 'archive.extract', 'archive.list'])
+
+    const winQpdfRef = winRefs.get('qpdf-11.9.1')
+    assert.ok(winQpdfRef, 'Windows 下 qpdf-11.9.1 应被静态引用')
+    assert.deepEqual([...winQpdfRef.plugins].sort(), ['batch-image', 'invoice-assistant', 'pdf'])
+    assert.deepEqual([...winQpdfRef.capabilities].sort(), ['document.pdf.transform'])
+    assert.equal(winQpdfRef.plugins.has('pdf-viewer-only'), false, '仅 inspect/render 不应误引用 qpdf')
+
+    const winMediaRef = winRefs.get('media-toolkit-7.1.0')
+    assert.ok(winMediaRef, 'Windows 下 image.process 应静态引用 media-toolkit-7.1.0')
+    assert.deepEqual([...winMediaRef.plugins].sort(), ['batch-image', 'image-editor'])
+    assert.deepEqual([...winMediaRef.capabilities].sort(), ['image.process'])
+    assert.equal(winMediaRef.plugins.has('image-inspector-only'), false, '仅 image.inspect 不应误引用 media-toolkit')
+
+    // 2. macOS 静态引用精确核对（image.process 指向 darwin-media-toolkit-7.1.0）
+    const macRefs = macRegistry.resolveStaticCommonLibReferences(installedManifests)
+    assert.deepEqual([...(macRefs.get('archive-7z-24.9.0')?.plugins ?? [])].sort(), [
+      'archive-manager',
+      'invoice-assistant'
+    ])
+    assert.deepEqual([...(macRefs.get('qpdf-11.9.1')?.plugins ?? [])].sort(), [
+      'batch-image',
+      'invoice-assistant',
+      'pdf'
+    ])
+    assert.deepEqual([...(macRefs.get('darwin-media-toolkit-7.1.0')?.plugins ?? [])].sort(), [
+      'batch-image',
+      'image-editor'
+    ])
+    assert.equal(macRefs.has('media-toolkit-7.1.0'), false, 'macOS 下不应静态引用 Windows media-toolkit')
+
+    // 3. 非支持平台（linux）不产生任何静态工具引用
+    const linuxRefs = linuxRegistry.resolveStaticCommonLibReferences(installedManifests)
+    assert.equal(linuxRefs.size, 0, '非支持平台下 archive/document/image 不应产生静态工具引用')
+
+    // 4. 真实离线验签落盘 + listCommonLibs + cleanCommonLibs 防 GC 误删闭环
+    const commonLibsDir = path.join(winDataRoot, 'CommonLibs')
+    await signAndInstallStubTool(commonLibsDir, {
+      toolId: 'archive-7z-24.9.0',
+      toolName: 'archive-7z',
+      version: '24.9.0',
+      abiMajor: 24,
+      execRel: 'bin/7zz.exe',
+      body: 'stub-7zz'
+    })
+    await signAndInstallStubTool(commonLibsDir, {
+      toolId: 'qpdf-11.9.1',
+      toolName: 'qpdf',
+      version: '11.9.1',
+      abiMajor: 11,
+      execRel: 'bin/qpdf.exe',
+      body: 'stub-qpdf'
+    })
+    await fs.writeFile(
+      path.join(commonLibsDir, '.commonlibs-state.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        tools: {
+          'archive-7z-24.9.0': {
+            toolId: 'archive-7z-24.9.0',
+            toolName: 'archive-7z',
+            version: '24.9.0',
+            platformArch: 'win32-x64',
+            sizeBytes: 8,
+            installedAt: '2026-01-01T00:00:00.000Z',
+            unreferencedSince: '2026-01-01T00:00:00.000Z'
+          },
+          'qpdf-11.9.1': {
+            toolId: 'qpdf-11.9.1',
+            toolName: 'qpdf',
+            version: '11.9.1',
+            platformArch: 'win32-x64',
+            sizeBytes: 9,
+            installedAt: '2026-01-01T00:00:00.000Z',
+            unreferencedSince: '2026-01-01T00:00:00.000Z'
+          }
+        }
+      }),
+      'utf8'
+    )
+
+    const inventory = await winRegistry.listCommonLibs()
+    const item7z = inventory.items.find((item) => item.toolId === 'archive-7z-24.9.0')
+    const itemQpdf = inventory.items.find((item) => item.toolId === 'qpdf-11.9.1')
+    assert.ok(item7z && itemQpdf, 'listCommonLibs 应返回已落盘的两个工具')
+    assert.equal(item7z.status, 'ready')
+    assert.equal(item7z.canManualClean, false)
+    assert.deepEqual([...item7z.referencedByPlugins].sort(), ['archive-manager', 'invoice-assistant'])
+    assert.equal(itemQpdf.status, 'ready')
+    assert.equal(itemQpdf.canManualClean, false)
+    assert.deepEqual([...itemQpdf.referencedByPlugins].sort(), ['batch-image', 'invoice-assistant', 'pdf'])
+
+    // 即使超过 30 天，GC 与手动清理也绝不删除仍在静态引用中的工具目录
+    const gcRes = await winRegistry.cleanCommonLibs({ runGc: true })
+    assert.equal(gcRes.removedToolIds.includes('archive-7z-24.9.0'), false)
+    assert.equal(gcRes.removedToolIds.includes('qpdf-11.9.1'), false)
+    const manualRes = await winRegistry.cleanCommonLibs({ toolId: 'archive-7z-24.9.0' })
+    assert.deepEqual(manualRes.removedToolIds, [], '手动清理被静态引用的工具不得删除目录')
+    assert.deepEqual(manualRes.skippedToolIds, ['archive-7z-24.9.0'], '手动清理被静态引用的工具应归入 skippedToolIds')
+    assert.ok(await fs.stat(path.join(commonLibsDir, 'archive-7z-24.9.0', 'bin', '7zz.exe')))
+    assert.ok(await fs.stat(path.join(commonLibsDir, 'qpdf-11.9.1', 'bin', 'qpdf.exe')))
+  } finally {
+    await winRegistry.stop()
+    await macRegistry.stop()
+    await linuxRegistry.stop()
     await fs.rm(tempRoot, { recursive: true, force: true })
   }
 })

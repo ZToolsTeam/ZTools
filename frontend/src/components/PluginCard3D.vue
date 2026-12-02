@@ -6,6 +6,8 @@ import { RouterLink } from 'vue-router'
 import { ROUTES } from '@/router/routes'
 import { downloadPluginUpdate } from '@/api/apiserver'
 import { usePluginsStore } from '@/stores/plugins'
+import { useToast } from '@/composables/useToast'
+import { resolveErrorMessage } from '@/utils/errorMessage'
 import { isCommunityPluginItem, isOfficialPluginItem } from '@/utils/storeCatalogManager'
 import { isOfficialPlugin } from '@/utils/officialPlugins'
 import { isBundledPlugin } from '@/utils/bundledPlugins'
@@ -37,6 +39,7 @@ const emit = defineEmits([
 ])
 
 const pluginsStore = usePluginsStore()
+const { toastError } = useToast()
 const isDownloading = computed(() => props.downloading)
 const isBundled = computed(() => isBundledPlugin(props.plugin?.pluginId || props.plugin?.id))
 
@@ -122,6 +125,10 @@ const handleActionClick = (e) => {
 const handleUpdate = async (e) => {
   e?.stopPropagation()
   e?.preventDefault()
+  if (isIncompatible.value) {
+    toastError(incompatReason.value || t('market.card.upgradeRequired'))
+    return
+  }
   if (!hasUpdate.value || !currentUpdateInfo.value || isUpdating.value) return
   const pluginId = props.plugin.pluginId
   // 通过 store 标记下载中并上报用户发起插件更新，安装完成事件会自动清除状态
@@ -133,6 +140,7 @@ const handleUpdate = async (e) => {
   } catch (error) {
     console.error('插件更新失败:', error)
     pluginsStore.endDownload(pluginId)
+    toastError(t('details.updateFailed', { reason: resolveErrorMessage(error, 'common.unknownError') }))
   }
 }
 

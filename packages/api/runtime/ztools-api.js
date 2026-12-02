@@ -6222,12 +6222,14 @@
        * @returns {Promise<any>}
        */
       async install(pluginId, url, info = {}) {
+        const minAppVersion = typeof info?.minAppVersion === 'string' ? info.minAppVersion.trim() : ''
         return await this.transport.call('plugin_install', {
           pluginId,
           url,
           version: info.version || '',
           checksum: info.checksum || '',
-          fileSize: info.fileSize || info.file_size || 0
+          fileSize: info.fileSize || info.file_size || 0,
+          ...(minAppVersion ? { minAppVersion } : {})
         })
       }
 
@@ -8315,12 +8317,14 @@
       async downloadPlugin(id, info) {
         // 后端返回 download_url，Delphi 端读取 url，需要做字段映射
         const url = info.download_url || info.downloadUrl || info.url || ''
+        const minAppVersion = typeof info?.minAppVersion === 'string' ? info.minAppVersion.trim() : ''
         const r = await this.transport.call('plugin_update', {
           pluginId: id,
           url,
           version: info.version || '',
           checksum: info.checksum || '',
-          fileSize: info.fileSize || info.file_size || 0
+          fileSize: info.fileSize || info.file_size || 0,
+          ...(minAppVersion ? { minAppVersion } : {})
         })
         return r && r.success === true
       }

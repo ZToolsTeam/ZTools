@@ -41,7 +41,11 @@
     "requireAdmin": { "type": "boolean", "default": false },
     "commonLibs": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
     "minAppVersion": { "type": "string", "pattern": "^\\d+(?:\\.\\d+){1,3}$" },
-    "minClientVersion": { "type": "string", "pattern": "^\\d+(?:\\.\\d+){1,3}$" },
+    "optionalHostApis": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[a-z][a-z0-9_]{1,63}$" }
+    },
     "requiredCapabilities": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
     "permissions": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
     "targets": {
@@ -162,7 +166,7 @@
             "requireAdmin",
             "commonLibs",
             "minAppVersion",
-            "minClientVersion",
+            "optionalHostApis",
             "requiredCapabilities",
             "permissions",
             "targets",

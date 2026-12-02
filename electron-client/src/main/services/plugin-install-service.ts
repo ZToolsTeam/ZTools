@@ -221,7 +221,12 @@ function requireNotAborted(signal: AbortSignal): void {
 }
 
 function operationError(error: unknown): { code: string; message: string } {
-  if (error instanceof ZToolsError) return { code: error.code, message: error.message }
+  if (error instanceof ZToolsError) {
+    const code = typeof error.details?.errorCode === 'string' && error.details.errorCode !== ''
+      ? error.details.errorCode
+      : error.code
+    return { code, message: error.message }
+  }
   if (error instanceof Error && error.name === 'AbortError') {
     return { code: errorCodes.callerDestroyed, message: 'Plugin operation cancelled' }
   }
@@ -306,6 +311,7 @@ export class PluginInstallService implements PluginDirectoryProvider {
   readonly #rename: typeof fs.rename
   readonly #preparePluginReplace: PluginInstallServiceOptions['preparePluginReplace']
   readonly #runtimeTarget: PluginRuntimeIdentity
+  readonly #appVersion: string
   readonly #userAgent: string
   readonly #hostMaximumSdkContractVersion: SdkApiLane
   readonly #referenceRuntimeReady: () => boolean
@@ -350,7 +356,8 @@ export class PluginInstallService implements PluginDirectoryProvider {
       runtime: 'electron',
       arch: process.arch
     }
-    const appVersion = (options.appVersion ?? '').trim().replace(/^v/i, '') || '0.0.0'
+    this.#appVersion = (options.appVersion ?? '').trim().replace(/^v/i, '')
+    const userAgentVersion = this.#appVersion || '0.0.0'
     const { platform, arch } = resolveNormalizedRuntimePlatformAndArch({
       platform: this.#runtimeTarget.platform,
       processArch: this.#runtimeTarget.arch,
@@ -358,7 +365,7 @@ export class PluginInstallService implements PluginDirectoryProvider {
       processorArchitecture: process.env.PROCESSOR_ARCHITECTURE,
       processorArchitew6432: process.env.PROCESSOR_ARCHITEW6432
     })
-    this.#userAgent = `ZTools-Electron/${appVersion} (${platform}; ${arch})`
+    this.#userAgent = `ZTools-Electron/${userAgentVersion} (${platform}; ${arch})`
     this.#pluginState = options.state ?? new PluginStateService(dataRoot)
     this.#analytics = options.analytics
     this.#allowDevDrafts = options.allowDevDrafts === true
@@ -668,6 +675,13 @@ export class PluginInstallService implements PluginDirectoryProvider {
     if (!VERSION_PATTERN.test(params.version)) {
       throw new ZToolsError(errorCodes.invalidRequest, 'Invalid version format')
     }
+    if (
+      params.minAppVersion !== undefined &&
+      params.minAppVersion !== '' &&
+      (typeof params.minAppVersion !== 'string' || !/^\d+(?:\.\d+){1,3}$/.test(params.minAppVersion))
+    ) {
+      throw new ZToolsError(errorCodes.invalidRequest, 'Invalid minAppVersion format')
+    }
     const key = params.pluginId.toLowerCase()
     if (this.#pluginLocks.has(key) || this.#pluginReaders.has(key)) {
       throw new ZToolsError(errorCodes.pluginBusy, 'Plugin is busy with another operation')
@@ -850,7 +864,7 @@ export class PluginInstallService implements PluginDirectoryProvider {
       await verifyArchiveSha256(archive, params.checksum, signal)
       await this.#extractArchive(archive, staging, PLUGIN_EXPANDED_LIMIT, signal)
       const { manifest, sha256: manifestSha256 } = await this.#readManifestSnapshot(staging, params.pluginId)
-      const resolvedTarget = await this.#assertRuntimeTarget(manifest, staging, signal, true)
+      const resolvedTarget = await this.#assertRuntimeTarget(manifest, staging, signal, true, params.minAppVersion)
       if (manifest.version !== params.version) {
         throw new ZToolsError(errorCodes.pluginPackageInvalid, 'Plugin package version does not match authorized version')
       }
@@ -877,7 +891,7 @@ export class PluginInstallService implements PluginDirectoryProvider {
         )
       }
       requireNotAborted(signal)
-      await this.#assertRuntimeTarget(manifest, staging, signal, true)
+      await this.#assertRuntimeTarget(manifest, staging, signal, true, params.minAppVersion)
       requireNotAborted(signal)
       this.#progress(params.pluginId, 95, 'commit')
       if (await exists(target)) {
@@ -897,7 +911,7 @@ export class PluginInstallService implements PluginDirectoryProvider {
         if (finalManifest.sha256 !== manifestSha256) {
           throw new ZToolsError(errorCodes.pluginIntegrity, 'plugin.json bytes changed during installation')
         }
-        const finalResolvedTarget = await this.#assertRuntimeTarget(finalManifest.manifest, staging, signal, true)
+        const finalResolvedTarget = await this.#assertRuntimeTarget(finalManifest.manifest, staging, signal, true, params.minAppVersion)
         this.#assertWindowsNativeTrust(finalManifest.manifest, finalResolvedTarget, staging, signal)
         if ((await this.#readManifestSnapshot(staging, params.pluginId)).sha256 !== manifestSha256) {
           throw new ZToolsError(errorCodes.pluginIntegrity, 'plugin.json bytes changed during installation verification')
@@ -1439,10 +1453,18 @@ export class PluginInstallService implements PluginDirectoryProvider {
     } }
   }
 
-  async #assertRuntimeTarget(manifest: PluginManifest, root: string, signal?: AbortSignal, verifyContents = false): Promise<ResolvedPluginRuntimeTarget> {
+  async #assertRuntimeTarget(
+    manifest: PluginManifest,
+    root: string,
+    signal?: AbortSignal,
+    verifyContents = false,
+    catalogMinAppVersion?: string
+  ): Promise<ResolvedPluginRuntimeTarget> {
     if (signal) requireNotAborted(signal)
     const resolved = resolvePluginRuntimeTarget(manifest, this.#runtimeTarget, {
       sdkContractVersion: this.#hostMaximumSdkContractVersion,
+      appVersion: this.#appVersion,
+      ...(catalogMinAppVersion !== undefined && catalogMinAppVersion !== '' ? { catalogMinAppVersion } : {}),
       ...(this.#macNativeCatalogLookup ? { macNativeCatalogLookup: this.#macNativeCatalogLookup } : {})
     })
     if (resolved.target?.minSdkContractVersion === 2 && !this.#isReferenceRuntimeReady()) {

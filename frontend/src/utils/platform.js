@@ -40,6 +40,58 @@ export function isWindows() {
   return false
 }
 
+const ARCH_ALIASES = Object.freeze({
+  x64: 'x64',
+  amd64: 'x64',
+  x86_64: 'x64',
+  arm64: 'arm64',
+  aarch64: 'arm64',
+  ia32: 'ia32',
+  x86: 'ia32',
+  universal: 'universal'
+})
+
+function normalizeArch(raw) {
+  if (typeof raw !== 'string') return undefined
+  const key = raw.trim().toLowerCase()
+  return key && Object.hasOwn(ARCH_ALIASES, key) ? ARCH_ALIASES[key] : undefined
+}
+
+/**
+ * 获取当前宿主平台标准名（'windows' | 'macos'）
+ * @returns {'windows' | 'macos'}
+ */
+export function getCurrentPlatform() {
+  return isMacOS() ? 'macos' : 'windows'
+}
+
+/**
+ * 尽力获取当前宿主架构（'x64' | 'arm64' | 'ia32' | 'universal'），无法推断时返回 undefined
+ * @returns {string | undefined}
+ */
+export function getCurrentArch() {
+  if (typeof globalThis !== 'undefined' && globalThis.__ZTOOLS_ARCH_OVERRIDE__) {
+    const overridden = normalizeArch(String(globalThis.__ZTOOLS_ARCH_OVERRIDE__))
+    if (overridden) return overridden
+  }
+  if (typeof window !== 'undefined' && window.ztools) {
+    const hostArch =
+      normalizeArch(window.ztools.arch) ||
+      normalizeArch(window.ztools.sys?.arch) ||
+      normalizeArch(window.ztools.platform?.arch)
+    if (hostArch) return hostArch
+  }
+  if (typeof navigator !== 'undefined' && navigator.userAgentData?.architecture) {
+    const rawArch = String(navigator.userAgentData.architecture).trim().toLowerCase()
+    const bitness = String(navigator.userAgentData.bitness || '').trim()
+    if (rawArch === 'arm') return bitness === '32' ? undefined : 'arm64'
+    if (rawArch === 'x86') return bitness === '32' ? 'ia32' : 'x64'
+    const normalized = normalizeArch(rawArch)
+    if (normalized) return normalized
+  }
+  return undefined
+}
+
 /**
  * Windows-exclusive plugins that must be hidden on macOS (Tier 4).
  */
@@ -112,6 +164,87 @@ export function getPluginPlatforms(plugin) {
   }
   if (!declared) return null
   return PLATFORM_ORDER.filter((p) => found.has(p))
+}
+
+/**
+ * 按平台与架构优先级筛选当前平台的 electron target：
+ * 精确匹配 currentArch > 'universal' > 'any' > 首个匹配项
+ */
+function selectPlatformElectronTarget(plugin, currentPlatform, currentArch) {
+  if (!plugin || typeof plugin !== 'object' || !Array.isArray(plugin.targets)) {
+    return null
+  }
+  const normalizedInputPlatform =
+    typeof currentPlatform === 'string' && currentPlatform.trim()
+      ? PLATFORM_ALIASES[currentPlatform.trim().toLowerCase()]
+      : undefined
+  const plat = normalizedInputPlatform || getCurrentPlatform()
+  const arch = normalizeArch(currentArch) || getCurrentArch()
+
+  const candidates = plugin.targets.filter((target) => {
+    if (!target || typeof target !== 'object' || target.runtime !== 'electron') return false
+    const targetPlatform = PLATFORM_ALIASES[String(target.platform || '').trim().toLowerCase()]
+    return targetPlatform === plat
+  })
+  if (candidates.length === 0) return null
+  if (candidates.length === 1) return candidates[0]
+
+  if (arch) {
+    const exactMatch = candidates.find((target) => normalizeArch(target.arch) === arch)
+    if (exactMatch) return exactMatch
+  }
+  const universalMatch = candidates.find((target) => String(target.arch || '').trim().toLowerCase() === 'universal')
+  if (universalMatch) return universalMatch
+  const anyMatch = candidates.find((target) => String(target.arch || '').trim().toLowerCase() === 'any')
+  if (anyMatch) return anyMatch
+  return candidates[0]
+}
+
+/**
+ * 解析当前平台生效的最低客户端版本号：
+ * 优先取匹配的 electron target 声明的 minAppVersion，否则回退顶层 plugin.minAppVersion，无值返回 undefined。
+ * @param {object} plugin
+ * @param {'windows'|'macos'|string} [currentPlatform]
+ * @param {string} [currentArch]
+ * @returns {string | undefined}
+ */
+export function resolvePlatformMinAppVersion(plugin, currentPlatform, currentArch) {
+  if (!plugin || typeof plugin !== 'object') return undefined
+  const matchedTarget = selectPlatformElectronTarget(plugin, currentPlatform, currentArch)
+  if (matchedTarget && typeof matchedTarget.minAppVersion === 'string') {
+    const trimmed = matchedTarget.minAppVersion.trim()
+    if (trimmed !== '') return trimmed
+  }
+  if (typeof plugin.minAppVersion === 'string') {
+    const trimmed = plugin.minAppVersion.trim()
+    if (trimmed !== '') return trimmed
+  }
+  return undefined
+}
+
+/**
+ * 解析当前平台原始最低客户端版本值（保留空白或非字符串损坏值，供 checkCompat 执行 Fail-Closed 校验）。
+ * @param {object} plugin
+ * @param {'windows'|'macos'|string} [currentPlatform]
+ * @param {string} [currentArch]
+ * @returns {unknown}
+ */
+export function resolveRawPlatformMinAppVersion(plugin, currentPlatform, currentArch) {
+  if (!plugin || typeof plugin !== 'object') return undefined
+  const matchedTarget = selectPlatformElectronTarget(plugin, currentPlatform, currentArch)
+  if (matchedTarget && Object.hasOwn(matchedTarget, 'minAppVersion')) {
+    const rawTarget = matchedTarget.minAppVersion
+    if (rawTarget !== undefined && rawTarget !== null && rawTarget !== '') {
+      return rawTarget
+    }
+  }
+  if (Object.hasOwn(plugin, 'minAppVersion')) {
+    const rawTop = plugin.minAppVersion
+    if (rawTop !== undefined && rawTop !== null && rawTop !== '') {
+      return rawTop
+    }
+  }
+  return undefined
 }
 
 /**

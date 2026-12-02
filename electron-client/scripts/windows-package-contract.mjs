@@ -265,7 +265,91 @@ export function getWindowsPortableZipFileName(artifactVersion) {
   return `ZTools-${artifactVersion}-${WINDOWS_TARGET.artifactDirectory}-portable.zip`
 }
 
-export function createWindowsPackagerOptions({ clientRoot, outputRoot, applicationIcon }) {
+const FOUR_PART_VERSION_REGEX = /^\d+\.\d+\.\d+\.\d+$/
+const VERSION_COMPONENT_REGEX = /^(?:0|[1-9][0-9]*)$/
+
+/** 校验 Windows / macOS 四段纯数字客户端版本号（每段 0..65535，无前导零） */
+export function validateWindowsReleaseVersion(version, label = 'ZTOOLS_RELEASE_VERSION') {
+  if (typeof version !== 'string' || !FOUR_PART_VERSION_REGEX.test(version)) {
+    throw new Error(`${label} 必须为四段纯数字版本号 (X.Y.Z.W): ${String(version)}`)
+  }
+  for (const component of version.split('.')) {
+    if (!VERSION_COMPONENT_REGEX.test(component) || Number(component) > 65535) {
+      throw new Error(`${label} 版本段无效（必须为 0..65535 且无前导零）: ${version}`)
+    }
+  }
+  return version
+}
+
+/**
+ * 解析 Windows 构建期生效版本号：
+ * 优先级为 CLI `--version <ver>` > 环境变量 `ZTOOLS_RELEASE_VERSION` > `fallbackVersion`（electron-client/package.json）。
+ * 显式传入 CLI 或环境变量时强制执行四段纯数字强校验，非法即 Fail-Fast。
+ */
+export function resolveWindowsReleaseVersion({
+  argv = [],
+  env = process.env,
+  fallbackVersion,
+  knownFlags = []
+} = {}) {
+  const allowedFlags = new Set(knownFlags)
+  let cliVersion
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index]
+    if (arg === '--version') {
+      if (cliVersion !== undefined) {
+        throw new Error('--version 只能指定一次')
+      }
+      if (index + 1 >= argv.length || argv[index + 1].startsWith('--')) {
+        throw new Error('--version 缺少版本号参数')
+      }
+      cliVersion = argv[index + 1].trim()
+      index += 1
+      continue
+    }
+    if (arg.startsWith('--version=')) {
+      if (cliVersion !== undefined) {
+        throw new Error('--version 只能指定一次')
+      }
+      cliVersion = arg.slice('--version='.length).trim()
+      continue
+    }
+    if (allowedFlags.has(arg)) {
+      continue
+    }
+    throw new Error(`不支持的参数: ${arg}`)
+  }
+
+  if (cliVersion !== undefined) {
+    return validateWindowsReleaseVersion(cliVersion, '--version')
+  }
+
+  const envVersion = env?.ZTOOLS_RELEASE_VERSION
+  if (envVersion !== undefined && String(envVersion).trim() !== '') {
+    return validateWindowsReleaseVersion(String(envVersion).trim(), 'ZTOOLS_RELEASE_VERSION')
+  }
+
+  return fallbackVersion
+}
+
+/**
+ * beforeAsar 钩子：仅在打包 staging 目录内改写 package.json 的 version，
+ * 绝不修改源码树中的 electron-client/package.json。
+ */
+export function rewritePackagedWindowsAppVersion(appPackageVersion) {
+  const validated = validateWindowsReleaseVersion(appPackageVersion, 'Windows appVersion')
+  return async ({ buildPath }) => {
+    const packageJsonPath = path.join(buildPath, 'package.json')
+    const packaged = JSON.parse((await fs.promises.readFile(packageJsonPath, 'utf8')).replace(/^\uFEFF/, ''))
+    packaged.version = validated
+    await fs.promises.writeFile(packageJsonPath, `${JSON.stringify(packaged, null, 2)}\n`, 'utf8')
+  }
+}
+
+export function createWindowsPackagerOptions({ clientRoot, outputRoot, applicationIcon, appVersion }) {
+  const validatedAppVersion = appVersion !== undefined && appVersion !== ''
+    ? validateWindowsReleaseVersion(appVersion, 'Windows appVersion')
+    : undefined
   return {
     dir: clientRoot,
     name: 'ZTools',
@@ -274,6 +358,13 @@ export function createWindowsPackagerOptions({ clientRoot, outputRoot, applicati
     arch: WINDOWS_TARGET.arch,
     electronVersion: WINDOWS_ELECTRON_VERSION,
     icon: applicationIcon,
+    ...(validatedAppVersion !== undefined
+      ? {
+          appVersion: validatedAppVersion,
+          buildVersion: validatedAppVersion,
+          beforeAsar: [rewritePackagedWindowsAppVersion(validatedAppVersion)]
+        }
+      : {}),
     // onnxruntime-web 的工作线程要从真实文件加载 wasm 运行时，@napi-rs/canvas 需将 .node 与同目录 icudtl.dat 一并解到 asar 外
     asar: { unpack: '**/{.**,**}/**/*.node', unpackDir: `{**/node_modules/exiftool-vendored.*,${ONNXRUNTIME_WEB_UNPACK_DIR},${NAPI_RS_CANVAS_UNPACK_DIR}}` },
     afterPrune: [pruneOnnxRuntimeDependencies],

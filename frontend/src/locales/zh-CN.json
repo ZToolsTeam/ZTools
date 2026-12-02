@@ -267,6 +267,7 @@
     "openFailed": "打开失败",
     "openFailedWithReason": "打开失败: {reason}",
     "actionOpenPlugin": "打开插件",
+    "actionUpdatePlugin": "更新插件",
     "actionInstallPlugin": "安装插件",
     "actionViewDetails": "查看插件详情",
     "actionUninstallPlugin": "卸载插件",
@@ -385,11 +386,13 @@
       "platformUnsupported": "不支持当前系统（禁止启动）",
       "revoked": "已下架（禁止启动）",
       "installing": "安装中...",
+      "updating": "更新中...",
       "viewDetails": "查看详情",
       "pinTop": "固定到最前"
     },
     "tile": {
       "hasUpdate": "可更新",
+      "updating": "更新中",
       "doubleTap": "双击 {key}",
       "uninstalledHint": "未安装 · 点击查看详情",
       "clickToOpen": "点击立即打开",

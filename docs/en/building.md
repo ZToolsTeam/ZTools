@@ -46,6 +46,20 @@ npm --prefix electron-client run build
 
 This compiles the main process, UI layer, and preload scripts. On macOS with Xcode Command Line Tools installed, it also builds the audio, Vision OCR / font glyph, and path-access helpers (reusing cached binaries when unchanged). Output goes to `electron-client/out/`, with UI assets under `electron-client/out/assets/web/`.
 
+## Versioning & Build-Time Injection
+
+The root [`release-versions.json`](../../release-versions.json) tracks independent release versions for Windows and macOS (four-part numeric versions with the fourth segment `<= 999`):
+
+```json
+{
+  "windows": "1.3.0.3",
+  "macos": "1.3.0.3"
+}
+```
+
+- Build and packaging scripts read `release-versions.json[currentPlatform]` by default—no need to edit individual `package.json` files;
+- To override the version for a local build, pass `ZTOOLS_RELEASE_VERSION=<X.Y.Z.W>` in the environment or pass `--version` / `--app-version` to the packaging script (for example, `ZTOOLS_RELEASE_VERSION=1.3.1.0 npm --prefix electron-client run build`).
+
 Windows native helpers are built separately:
 
 ```bash
@@ -69,11 +83,13 @@ Must be run on macOS. First build a universal `.app` bundle (Apple Silicon + Int
 npm --prefix electron-client run package:app:darwin:universal -- \
   --app-bundle-id com.example.ztools \
   --minimum-os 13.0 \
-  --short-version 1.1.8 \
-  --build-version 1.1.8
+  --short-version 1.3.0 \
+  --build-version 1.3.3 \
+  --app-version 1.3.0.3
 ```
 
-- All four flags are required: `--short-version` takes three numeric segments; `--build-version` takes one to three. Use your own reverse-DNS bundle ID for local builds.
+- `--app-bundle-id`, `--minimum-os`, `--short-version` (three numeric segments), and `--build-version` (one to three numeric segments) are required. Use your own reverse-DNS bundle ID for local builds.
+- `--app-version` (or the `ZTOOLS_RELEASE_VERSION` environment variable) optionally overrides the four-part app version; when omitted, it defaults to `release-versions.json.macos`.
 - Output is written to `electron-client/artifacts/<version>/darwin-universal/ZTools-darwin-universal/ZTools.app`. The script aborts if the output directory already exists; move or remove it before rebuilding.
 
 For local testing, ad-hoc sign the app and build a DMG:

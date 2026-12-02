@@ -56,6 +56,9 @@ export type ZToolsErrorCode = (typeof errorCodes)[keyof typeof errorCodes]
 
 export interface ZToolsErrorDetails {
   hostCode?: string
+  errorCode?: string
+  minAppVersion?: string
+  currentAppVersion?: string | null
   path?: string
   fields?: string[]
   /** 可选的主进程多语言词典键，供错误本地化出口按当前 locale 解析 */
@@ -63,10 +66,10 @@ export interface ZToolsErrorDetails {
   /** 可选的脱敏插值参数，仅允许非敏感字符串或有限数字 */
   i18nParams?: Readonly<Record<string, string | number>>
   /**
-   * 允许原样返回给调用方的结构化补充信息（例如结束进程超时时仍在运行的 pid）。
+   * 允许原样返回给调用方的结构化补充信息（例如结束进程超时时仍在运行的 pid 或插件版本门槛信息）。
    * 只能放可公开的非敏感数据；其余 details 字段只进日志，不出现在 IPC 响应里。
    */
-  public?: Readonly<Record<string, string | number | boolean | readonly number[]>>
+  public?: Readonly<Record<string, string | number | boolean | null | readonly number[]>>
 }
 
 export class ZToolsError extends Error {

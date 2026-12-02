@@ -87,8 +87,10 @@ export class HybridDocumentDriver implements DocumentDomainDriver {
       options.qpdfRelPath ?? (this.#platform === 'win32' ? DEFAULT_WIN32_QPDF_REL : DEFAULT_DARWIN_QPDF_REL)
   }
 
-  getStaticToolIds(_primitiveId: DocumentPrimitiveId): readonly string[] {
-    return []
+  getStaticToolIds(primitiveId: DocumentPrimitiveId): readonly string[] {
+    if (primitiveId !== 'document.pdf.transform') return []
+    if (this.#platform !== 'win32' && this.#platform !== 'darwin') return []
+    return [this.#qpdfToolId]
   }
 
   getOptionalExtensions(primitiveId: DocumentPrimitiveId): readonly string[] {

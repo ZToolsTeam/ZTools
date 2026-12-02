@@ -1,6 +1,37 @@
 import { List, Form, ActionPanel, Action, Icon, Clipboard, useState, useEffect, useRef, useNavigation, useLocale, showToast, Toast, LocalStorage, confirmAlert } from '@ztools/declarative-ui';
 import { t } from './i18n.js';
-import { createMemo, applyMemoMutation, isWritableMemoStore, filterMemos, sanitizeStoredMemos, readLegacyMemos, readLegacyNotes, formatListDate, MEMOS_STORAGE_KEY } from './logic.js';
+import { createMemo, applyMemoMutation, isWritableMemoStore, filterMemos, extractAllTags, parseMemoTags, buildClipboardMemoDraft, countMemoStats, buildMemoExportFilename, formatMemoMarkdown, sanitizeStoredMemos, readLegacyMemos, readLegacyNotes, formatListDate, MEMOS_STORAGE_KEY, TAG_FILTER_ALL, TAG_FILTER_PINNED } from './logic.js';
+let hostSeq = 0;
+async function callHostMethod(method, params) {
+    const root = globalThis;
+    const fn = root.window?.__ztoolsElectron?.transport?.methods?.[method] ?? root.__ztoolsElectron?.transport?.methods?.[method];
+    if (typeof fn !== 'function')
+        throw new Error(t('exportHostUnsupported'));
+    const reply = await fn({ messageId: `memo_${Date.now()}_${++hostSeq}`, params });
+    if (!reply || reply.success !== true) {
+        throw new Error(t('exportFailedTitle'));
+    }
+    return reply.data;
+}
+export async function exportMemoToMarkdown(memo, transport = {
+    showSaveDialog: (params) => callHostMethod('window_show_save_dialog', params),
+    writeFile: (params) => callHostMethod('filesystem_write_file', params)
+}) {
+    const picked = await transport.showSaveDialog({
+        title: t('exportDialogTitle'),
+        defaultName: buildMemoExportFilename(memo.title),
+        filters: t('exportDialogFilter')
+    });
+    if (!picked || picked.canceled || !picked.filePath) {
+        return { status: 'canceled' };
+    }
+    await transport.writeFile({
+        path: picked.filePath,
+        content: formatMemoMarkdown(memo),
+        encoding: 'utf8'
+    });
+    return { status: 'saved', filePath: picked.filePath };
+}
 function requireAtomicStorage() {
     if (typeof LocalStorage.updateItem !== 'function' || typeof LocalStorage.compareAndSet !== 'function') {
         throw new Error(t('atomicStorageRequired'));
@@ -48,6 +79,7 @@ export function MemoForm({ memo, initialTitle = '', onSave }) {
 export default function MemoCommand() {
     useLocale();
     const [searchText, setSearchText] = useState('');
+    const [selectedTag, setSelectedTag] = useState(TAG_FILTER_ALL);
     const [memos, setMemos] = useState([]);
     const [loading, setLoading] = useState(true);
     const [loadError, setLoadError] = useState(undefined);
@@ -269,32 +301,96 @@ export default function MemoCommand() {
         }
         await showToast(Toast.Style.Success, successTitle);
     };
-    const filtered = filterMemos(memos, searchText);
+    // 从当前剪贴板一键新建便签；空剪贴板或读取失败如实提示
+    const createFromClipboard = async () => {
+        let clipText;
+        try {
+            clipText = await Clipboard.readText();
+        }
+        catch (err) {
+            await showToast(Toast.Style.Failure, t('clipboardReadFailedTitle'), err instanceof Error ? err.message : String(err));
+            return;
+        }
+        const draft = buildClipboardMemoDraft(clipText ?? '');
+        if (!draft) {
+            await showToast(Toast.Style.Failure, t('clipboardReadFailedTitle'), t('clipboardEmptyError'));
+            return;
+        }
+        const initialTag = selectedTag !== TAG_FILTER_ALL && selectedTag !== TAG_FILTER_PINNED ? selectedTag : '';
+        const ok = await commit({ type: 'create', item: createMemo([], draft.title, draft.content, initialTag)[0] });
+        if (ok)
+            await showToast(Toast.Style.Success, t('createdFromClipboardToast'));
+    };
+    // 导出单条便签为 .md 文件
+    const exportMemoMarkdown = async (memo) => {
+        try {
+            const res = await exportMemoToMarkdown(memo);
+            if (res.status === 'saved') {
+                await showToast(Toast.Style.Success, t('exportSuccessToast'), res.filePath);
+            }
+        }
+        catch (err) {
+            await showToast(Toast.Style.Failure, t('exportFailedTitle'), err instanceof Error ? err.message : String(err));
+        }
+    };
+    const allTags = extractAllTags(memos);
+    const effectiveTag = selectedTag === TAG_FILTER_ALL || selectedTag === TAG_FILTER_PINNED || allTags.includes(selectedTag)
+        ? selectedTag
+        : TAG_FILTER_ALL;
+    const filtered = filterMemos(memos, searchText, effectiveTag);
     const query = searchText.trim();
     const globalActions = ActionPanel({ title: t('panelMemoTitle') }, [
         Action({ title: t('newMemoAction'), icon: Icon.Plus, shortcut: { modifiers: ['ctrl'], key: 'n' }, onAction: () => openCreate(query) })
     ]);
     const items = filtered.length > 0
-        ? filtered.map((item) => List.Item({
-            id: item.id,
-            title: item.title,
-            subtitle: item.tag || undefined,
-            icon: item.pinned ? Icon.Pin : Icon.Document,
-            accessories: [
-                ...(item.pinned ? [{ tag: t('pinnedTag') }] : []),
-                ...(item.updateTime > 0 ? [{ text: formatListDate(item.updateTime) }] : [])
-            ],
-            detail: List.Item.Detail({ markdown: item.content || t('emptyContentMarkdown') }),
-            actions: ActionPanel({ title: item.title }, [
-                Action({ title: t('copyContentAction'), icon: Icon.Clipboard, onAction: () => copyText(item.content, t('noContentError'), t('copiedContentToast')) }),
-                Action({ title: t('pasteContentAction'), icon: Icon.ArrowRight, shortcut: { modifiers: ['ctrl'], key: 'return' }, onAction: () => pasteText(item.content, t('noContentError'), t('pastedContentToast')) }),
-                Action({ title: item.pinned ? t('unpinMemoAction') : t('pinMemoAction'), icon: Icon.Pin, shortcut: { modifiers: ['ctrl'], key: 'p' }, onAction: () => togglePin(item) }),
-                Action({ title: t('editMemoAction'), icon: Icon.Pencil, shortcut: { modifiers: ['ctrl'], key: 'e' }, onAction: () => openEdit(item) }),
-                // 「新建便签」只放在 List 级：客户端会以「全局操作」附在每条便签的动作后面，这里不再重复
-                Action({ title: t('copyTitleAction'), icon: Icon.Clipboard, onAction: () => copyText(item.title, t('noTitleError'), t('copiedTitleToast')) }),
-                Action({ title: t('deleteMemoAction'), icon: Icon.Trash, style: Action.Style.Destructive, shortcut: { modifiers: ['ctrl'], key: 'backspace' }, onAction: () => remove(item) })
-            ])
-        }))
+        ? filtered.map((item) => {
+            const tags = parseMemoTags(item.tag);
+            const stats = countMemoStats(item.content);
+            const metadataChildren = [
+                ...(tags.length > 0
+                    ? [
+                        List.Item.Detail.Metadata.TagList({
+                            title: t('metaTagsTitle'),
+                            children: tags.map((tag) => List.Item.Detail.Metadata.TagList.Item({ key: tag, text: `#${tag}` }))
+                        })
+                    ]
+                    : []),
+                List.Item.Detail.Metadata.Label({
+                    title: t('metaStatsTitle'),
+                    text: t('metaStatsValue', { chars: stats.chars, lines: stats.lines })
+                }),
+                ...(item.updateTime > 0
+                    ? [List.Item.Detail.Metadata.Label({ title: t('metaUpdatedTitle'), text: formatListDate(item.updateTime) })]
+                    : []),
+                ...(item.createTime > 0
+                    ? [List.Item.Detail.Metadata.Label({ title: t('metaCreatedTitle'), text: formatListDate(item.createTime) })]
+                    : [])
+            ];
+            return List.Item({
+                id: item.id,
+                title: item.title,
+                subtitle: item.tag || undefined,
+                icon: item.pinned ? Icon.Pin : Icon.Document,
+                accessories: [
+                    ...(item.pinned ? [{ tag: t('pinnedTag') }] : []),
+                    ...(item.updateTime > 0 ? [{ text: formatListDate(item.updateTime) }] : [])
+                ],
+                detail: List.Item.Detail({
+                    markdown: item.content || t('emptyContentMarkdown'),
+                    metadata: List.Item.Detail.Metadata({}, metadataChildren)
+                }),
+                actions: ActionPanel({ title: item.title }, [
+                    Action({ title: t('copyContentAction'), icon: Icon.Clipboard, onAction: () => copyText(item.content, t('noContentError'), t('copiedContentToast')) }),
+                    Action({ title: t('pasteContentAction'), icon: Icon.ArrowRight, shortcut: { modifiers: ['ctrl'], key: 'return' }, onAction: () => pasteText(item.content, t('noContentError'), t('pastedContentToast')) }),
+                    Action({ title: item.pinned ? t('unpinMemoAction') : t('pinMemoAction'), icon: Icon.Pin, shortcut: { modifiers: ['ctrl'], key: 'p' }, onAction: () => togglePin(item) }),
+                    Action({ title: t('editMemoAction'), icon: Icon.Pencil, shortcut: { modifiers: ['ctrl'], key: 'e' }, onAction: () => openEdit(item) }),
+                    Action({ title: t('exportMarkdownAction'), icon: Icon.Download, shortcut: { modifiers: ['cmd', 'shift'], key: 'm' }, onAction: () => exportMemoMarkdown(item) }),
+                    // 「新建便签」只放在 List 级：客户端会以「全局操作」附在每条便签的动作后面，这里不再重复
+                    Action({ title: t('copyTitleAction'), icon: Icon.Clipboard, onAction: () => copyText(item.title, t('noTitleError'), t('copiedTitleToast')) }),
+                    Action({ title: t('deleteMemoAction'), icon: Icon.Trash, style: Action.Style.Destructive, shortcut: { modifiers: ['ctrl'], key: 'backspace' }, onAction: () => remove(item) })
+                ])
+            });
+        })
         : [
             List.Item({
                 id: 'empty',
@@ -305,12 +401,22 @@ export default function MemoCommand() {
                 // 不传 actions：客户端回退到 List 级动作，避免同名动作在动作面板里出现两次
             })
         ];
+    const tagDropdownItems = [
+        List.Dropdown.Item({ value: TAG_FILTER_ALL, title: t('tagFilterAll'), icon: Icon.Tag }),
+        List.Dropdown.Item({ value: TAG_FILTER_PINNED, title: t('tagFilterPinned'), icon: Icon.Pin }),
+        ...allTags.map((tag) => List.Dropdown.Item({ value: tag, title: t('tagFilterPrefix', { tag }), icon: Icon.Tag }))
+    ];
     return List({
         isLoading: loading,
         isShowingDetail: filtered.length > 0,
         searchBarPlaceholder: t('searchPlaceholder'),
         searchText,
         onSearchTextChange: setSearchText,
+        searchBarAccessory: List.Dropdown({
+            tooltip: t('tagDropdownTooltip'),
+            value: effectiveTag,
+            onChange: setSelectedTag
+        }, tagDropdownItems),
         filterBar: {
             actions: [
                 {
@@ -320,6 +426,13 @@ export default function MemoCommand() {
                     icon: Icon.Plus,
                     style: 'primary',
                     onAction: () => openCreate(query)
+                },
+                {
+                    id: 'create-from-clipboard',
+                    label: t('createFromClipboardAction'),
+                    title: t('createFromClipboardAction'),
+                    icon: Icon.Clipboard,
+                    onAction: createFromClipboard
                 }
             ]
         },

@@ -191,6 +191,34 @@ describe('Store Catalog & Plugin Item Validator (Beyond Happy Path)', () => {
       assert.ok(res.errors.some((e) => e.includes('screenshots[0]')))
       assert.equal(validateCatalogPluginItem({ id: 'bad-root', name: '测试', version: '1.0.0', i18n: ['en-US'] }).valid, false)
     })
+
+    it('支持校验目录条目 targets[].minAppVersion 与 targets[].optionalHostApis，拒绝非法格式', () => {
+      const validItem = {
+        id: 'platform-versioned-tool',
+        name: '分平台版本工具',
+        version: '1.0.0',
+        minAppVersion: '1.3.0.2',
+        targets: [
+          { id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any', minAppVersion: '1.3.0.4', optionalHostApis: ['image_ocr'] },
+          { id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any', minAppVersion: '1.3.0.2' }
+        ]
+      }
+      assert.equal(validateCatalogPluginItem(validItem).valid, true)
+
+      const badVer = validateCatalogPluginItem({
+        ...validItem,
+        targets: [{ id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any', minAppVersion: 'v1.3.0' }]
+      })
+      assert.equal(badVer.valid, false)
+      assert.ok(badVer.errors.some((e) => e.includes('targets[0].minAppVersion')))
+
+      const badOpt = validateCatalogPluginItem({
+        ...validItem,
+        targets: [{ id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any', optionalHostApis: ['BadName', 'image_ocr', 'image_ocr'] }]
+      })
+      assert.equal(badOpt.valid, false)
+      assert.ok(badOpt.errors.some((e) => e.includes('targets[0].optionalHostApis')))
+    })
   })
 
   describe('validateStoreCatalog', () => {
@@ -303,7 +331,8 @@ describe('Store Catalog & Plugin Item Validator (Beyond Happy Path)', () => {
       const schema = JSON.parse(fs.readFileSync(new URL('../plugin.schema.json', import.meta.url), 'utf8'))
       assert.deepEqual([...schema.properties.permissions.items.enum].sort(), [...PERMISSIONS].sort())
       assert.deepEqual([...schema.properties.requiredCapabilities.items.enum].sort(), [...TOOL_CAPABILITY_IDS].sort())
-      assert.ok(schema.properties.minClientVersion)
+      assert.ok(schema.properties.minAppVersion)
+      assert.equal(schema.properties.minClientVersion, undefined)
       assert.ok(HIGH_RISK_PERMISSIONS.has('process'))
     })
 
@@ -498,6 +527,65 @@ describe('Store Catalog & Plugin Item Validator (Beyond Happy Path)', () => {
       })
       assert.equal(missingTop.valid, false)
       assert.ok(missingTop.errors.some((e) => e.includes('top-level features is not defined')))
+    })
+
+    it('支持声明顶层 optionalHostApis 与 target 级 minAppVersion / optionalHostApis，并拒绝非法值与重复项', () => {
+      const schema = JSON.parse(fs.readFileSync(new URL('../plugin.schema.json', import.meta.url), 'utf8'))
+      assert.equal(schema.properties.optionalHostApis.uniqueItems, true)
+      assert.equal(schema.properties.targets.items.properties.minAppVersion.type, 'string')
+      assert.equal(schema.properties.targets.items.properties.optionalHostApis.uniqueItems, true)
+
+      const base = {
+        id: 'optional-api-demo',
+        name: '可选接口演示',
+        version: '1.0.0',
+        description: '验证分平台门槛与可选降级声明',
+        author: 'Plugin Dev',
+        category: ['开发工具'],
+        entry: 'dist/index.js',
+        icon: 'icon.svg',
+        permissions: [],
+        optionalHostApis: ['image_ocr'],
+        targets: [
+          {
+            id: 'windows-electron-any',
+            platform: 'windows',
+            runtime: 'electron',
+            arch: 'any',
+            minAppVersion: '1.3.0.4',
+            optionalHostApis: ['tool_image']
+          },
+          {
+            id: 'macos-electron-any',
+            platform: 'macos',
+            runtime: 'electron',
+            arch: 'any',
+            minAppVersion: '1.3.0.2'
+          }
+        ],
+        nativeComponents: []
+      }
+      const ok = validatePluginManifest(base)
+      assert.equal(ok.valid, true, ok.errors.join('; '))
+
+      const badTopOpt = validatePluginManifest({ ...base, optionalHostApis: ['image_ocr', 'image_ocr', 'UpperCase'] })
+      assert.equal(badTopOpt.valid, false)
+      assert.ok(badTopOpt.errors.some((e) => e.includes('Duplicate optionalHostApis')))
+      assert.ok(badTopOpt.errors.some((e) => e.includes('invalid host API name')))
+
+      const badTargetMin = validatePluginManifest({
+        ...base,
+        targets: [{ ...base.targets[0], minAppVersion: '1.3.0-beta.1' }]
+      })
+      assert.equal(badTargetMin.valid, false)
+      assert.ok(badTargetMin.errors.some((e) => e.includes('targets[0].minAppVersion')))
+
+      const badTargetOpt = validatePluginManifest({
+        ...base,
+        targets: [{ ...base.targets[0], optionalHostApis: 'not-array' }]
+      })
+      assert.equal(badTargetOpt.valid, false)
+      assert.ok(badTargetOpt.errors.some((e) => e.includes('targets[0].optionalHostApis must be an array')))
     })
   })
 

@@ -12,7 +12,7 @@ import { t } from '@/i18n'
  */
 
 import { V2_CATALOG_CDN_URL } from '../utils/declarativePluginLoader'
-import { getPluginPlatforms, isMacOS } from '../utils/platform'
+import { getPluginPlatforms, isMacOS, resolvePlatformMinAppVersion } from '../utils/platform'
 import { compareNumericVersions } from '../utils/version'
 import {
   getBundledPluginEntry,
@@ -232,9 +232,11 @@ export async function findInV2StaticCatalog(pluginId, options) {
 
 /**
  * 由静态索引条目生成下载信息；已下架的插件直接抛出 PLUGIN_REVOKED
+ * @param {object} entry - 静态索引条目
+ * @param {'windows'|'macos'} [platform] - 可选目标平台，用于解析分平台 minAppVersion
  * @returns {object|null} 不存在的条目返回 null，未发布或安装包无效时抛错
  */
-export function buildCatalogDownloadInfo(entry) {
+export function buildCatalogDownloadInfo(entry, platform) {
   if (!entry) return null
   if (entry.revoked) {
     const reason = getLocalizedPluginField(entry, 'revokedReason') || t('pluginCatalog.revokedDefaultReason')
@@ -252,6 +254,7 @@ export function buildCatalogDownloadInfo(entry) {
     err.code = 'PLUGIN_INVALID_PACKAGE'
     throw err
   }
+  const minAppVersion = resolvePlatformMinAppVersion(entry, platform)
   return {
     id: entry.id,
     pluginId: entry.pluginId,
@@ -260,7 +263,8 @@ export function buildCatalogDownloadInfo(entry) {
     sha256: entry.sha256,
     checksum: entry.checksum,
     size: entry.size,
-    ...(entry.minAppVersion ? { minAppVersion: entry.minAppVersion } : {})
+    ...(minAppVersion ? { minAppVersion } : {}),
+    ...(Array.isArray(entry.targets) ? { targets: entry.targets } : {})
   }
 }
 
@@ -385,7 +389,9 @@ export function buildCatalogUpdateInfo(entry, currentVersion, platform) {
     source: 'static-catalog'
   }
   // minZToolsVersion 是插件 API 版本，不是客户端版本，这里不当作客户端最低版本
-  if (entry.minAppVersion) info.minAppVersion = entry.minAppVersion
+  const minAppVersion = resolvePlatformMinAppVersion(entry, platform)
+  if (minAppVersion) info.minAppVersion = minAppVersion
+  if (Array.isArray(entry.targets)) info.targets = entry.targets
   return info
 }
 

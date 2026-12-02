@@ -3,8 +3,15 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { compareAppVersion, resolvePluginMinAppVersion, HOST_API_REQUIREMENTS } from '../src/host-requirements.js'
-import { validateCatalogPluginItem, validatePluginManifest } from '../src/validator.js'
+import {
+  compareAppVersion,
+  resolvePluginMinAppVersion,
+  resolvePluginTargetMinAppVersions,
+  formatTargetMinAppVersionsSummary,
+  HOST_API_REQUIREMENTS,
+  CAPABILITY_MIN_APP_VERSIONS
+} from '../src/host-requirements.js'
+import { validateCatalogPluginItem, validatePluginManifest, TOOL_CAPABILITY_IDS } from '../src/validator.js'
 
 const tmpDirs = new Set()
 
@@ -50,7 +57,9 @@ describe('最低客户端版本（minAppVersion）', () => {
   it('运行代码用到登记的宿主接口时自动要求对应客户端版本', () => {
     const dir = makePlugin({ 'dist/volume-ipc.js': "callHostTransport('system_list_volumes', {})" })
     const result = resolvePluginMinAppVersion(dir, {})
-    assert.deepEqual(result, { minAppVersion: '1.1.8.3', apis: ['system_list_volumes'] })
+    assert.equal(result.minAppVersion, '1.1.8.3')
+    assert.deepEqual(result.apis, ['system_list_volumes'])
+    assert.deepEqual(result.unsupported, [])
   })
 
   it('只看运行代码：src/ 与测试里出现接口名不算', () => {
@@ -60,7 +69,10 @@ describe('最低客户端版本（minAppVersion）', () => {
       'tests/a.test.mjs': "'clipboard_history_restore'",
       'dist/b.test.js': "'filesystem_move_file_no_replace'"
     })
-    assert.deepEqual(resolvePluginMinAppVersion(dir, {}), { minAppVersion: undefined, apis: [] })
+    const result = resolvePluginMinAppVersion(dir, {})
+    assert.equal(result.minAppVersion, undefined)
+    assert.deepEqual(result.apis, [])
+    assert.deepEqual(result.unsupported, [])
   })
 
   it('plugin.json 手写的版本更高时以手写为准，更低时以接口要求为准', () => {
@@ -69,8 +81,21 @@ describe('最低客户端版本（minAppVersion）', () => {
     assert.equal(resolvePluginMinAppVersion(dir, { minAppVersion: '1.1.0.0' }).minAppVersion, '1.1.8.3')
   })
 
-  it('登记表的版本号格式都合法', () => {
-    for (const item of HOST_API_REQUIREMENTS) assert.notEqual(compareAppVersion(item.minAppVersion, '1.0.0.0'), null, item.api)
+  it('登记表的分平台版本号与 CAPABILITY_MIN_APP_VERSIONS 映射格式都合法', () => {
+    assert.equal(HOST_API_REQUIREMENTS.length, 36)
+    for (const item of HOST_API_REQUIREMENTS) {
+      assert.equal(typeof item.minAppVersion, 'object', item.api)
+      for (const platform of ['windows', 'macos']) {
+        const ver = item.minAppVersion[platform]
+        assert.ok(ver === null || compareAppVersion(ver, '1.0.0.0') !== null, `${item.api}.${platform}`)
+      }
+    }
+    assert.deepEqual(Object.keys(CAPABILITY_MIN_APP_VERSIONS).sort(), [...TOOL_CAPABILITY_IDS].sort())
+    for (const [cap, map] of Object.entries(CAPABILITY_MIN_APP_VERSIONS)) {
+      for (const platform of ['windows', 'macos']) {
+        assert.ok(map[platform] === null || compareAppVersion(map[platform], '1.0.0.0') !== null, `${cap}.${platform}`)
+      }
+    }
   })
 
   it('依赖 1.1.8.5 新宿主能力的安装包要求 1.1.8.5（v1.1.8.4 安装包不带这些接口），且不被旧清单要求降级', (t) => {
@@ -95,7 +120,7 @@ describe('最低客户端版本（minAppVersion）', () => {
     assert.equal(resolvePluginMinAppVersion(dir).minAppVersion, undefined)
   })
 
-  it('依赖 1.3.0.0 薄原语接口或声明 requiredCapabilities 时自动要求 1.3.0.0，且兼容 minClientVersion', (t) => {
+  it('依赖 1.3.0.0 薄原语接口或声明 requiredCapabilities 时自动要求 1.3.0.0', (t) => {
     const methods = [
       'tool_runtime_capabilities',
       'tool_runtime_ensure',
@@ -122,9 +147,67 @@ describe('最低客户端版本（minAppVersion）', () => {
       '1.3.0.0'
     )
     assert.equal(
-      resolvePluginMinAppVersion(capDir, { minAppVersion: '1.2.0.0', minClientVersion: '1.3.1.0' }).minAppVersion,
+      resolvePluginMinAppVersion(capDir, { minAppVersion: '1.3.1.0', requiredCapabilities: ['download.stream'] }).minAppVersion,
       '1.3.1.0'
     )
+  })
+
+  it('依赖 1.3.0.2 / 1.3.0.4 新增宿主接口与薄原语时自动要求对应版本，且不被旧清单降级', (t) => {
+    const methods1302 = [
+      'network_adapter',
+      'context_menu',
+      'browser_history_query',
+      'browser_history_cancel',
+      'tool_media_capture_sources',
+      'tool_media_capture_start',
+      'tool_media_capture_stop',
+      'tool_media_capture_status'
+    ]
+    for (const method of methods1302) {
+      const dir = makePlugin({ 'dist/logic.js': `transport.call('${method}', {})` })
+      t.after(() => removeTempDir(dir))
+      assert.equal(resolvePluginMinAppVersion(dir).minAppVersion, '1.3.0.2', method)
+      assert.equal(
+        resolvePluginMinAppVersion(dir, { minAppVersion: '1.3.0.0' }).minAppVersion,
+        '1.3.0.2',
+        method
+      )
+      assert.equal(
+        resolvePluginMinAppVersion(dir, { minAppVersion: '1.3.0.5' }).minAppVersion,
+        '1.3.0.5',
+        method
+      )
+    }
+    const methods1304 = [
+      'tool_archive_list',
+      'tool_archive_extract',
+      'tool_archive_create',
+      'tool_document_pdf_inspect',
+      'tool_document_pdf_transform',
+      'tool_document_pdf_render',
+      'tool_image_inspect',
+      'tool_image_process'
+    ]
+    for (const method of methods1304) {
+      const dir = makePlugin({ 'dist/logic.js': `transport.call('${method}', {})` })
+      t.after(() => removeTempDir(dir))
+      assert.equal(resolvePluginMinAppVersion(dir).minAppVersion, '1.3.0.4', method)
+      assert.equal(
+        resolvePluginMinAppVersion(dir, { minAppVersion: '1.3.0.3' }).minAppVersion,
+        '1.3.0.4',
+        method
+      )
+      assert.equal(
+        resolvePluginMinAppVersion(dir, { minAppVersion: '1.3.0.5' }).minAppVersion,
+        '1.3.0.5',
+        method
+      )
+    }
+    const nonMatchingDir = makePlugin({
+      'dist/index.js': "'my_network_adapter_v2'; 'context_menu_item'; 'browser_history_clear'; 'tool_archive_unknown'"
+    })
+    t.after(() => removeTempDir(nonMatchingDir))
+    assert.equal(resolvePluginMinAppVersion(nonMatchingDir).minAppVersion, undefined)
   })
 
   it('清单与目录条目里的 minAppVersion 格式不对时报错', () => {
@@ -133,5 +216,109 @@ describe('最低客户端版本（minAppVersion）', () => {
     const item = { id: 'demo-tool', name: 'Demo', version: '1.0.0' }
     assert.equal(validateCatalogPluginItem({ ...item, minAppVersion: '1.1.8.3' }).valid, true)
     assert.equal(validateCatalogPluginItem({ ...item, minAppVersion: 1 }).valid, false)
+  })
+
+  it('分平台推断：双端异构版本各自回填、顶层取双端最小值；仅单端有门槛时顶层不误拦无门槛端', () => {
+    const dir = makePlugin({ 'dist/logic.js': "call('custom_cross_api', {})" })
+    const customReqs = [
+      { api: 'custom_cross_api', minAppVersion: { windows: '1.3.1.0', macos: '1.3.0.4' }, pattern: /\bcustom_cross_api\b/ }
+    ]
+    const dualTargets = [
+      { id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any' },
+      { id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any' }
+    ]
+
+    const res = resolvePluginTargetMinAppVersions(dir, { targets: dualTargets }, { requirements: customReqs })
+    assert.equal(res.targets.windows.minAppVersion, '1.3.1.0')
+    assert.equal(res.targets.macos.minAppVersion, '1.3.0.4')
+    assert.equal(res.minAppVersion, '1.3.0.4', '双端均有门槛时顶层兼容兜底应取最小值')
+    assert.deepEqual(res.unsupported, [])
+    assert.equal(formatTargetMinAppVersionsSummary(res), 'Win ≥ 1.3.1.0 / Mac ≥ 1.3.0.4')
+
+    // 仅 Windows 有 target.minAppVersion、macOS 无门槛且未命中 API：顶层 minAppVersion 应为 undefined，避免旧客户端误拒 macOS
+    const plainDir = makePlugin({ 'dist/index.js': 'export default 1' })
+    const oneSide = resolvePluginTargetMinAppVersions(plainDir, {
+      targets: [
+        { id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any', minAppVersion: '1.3.1.0' },
+        { id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any' }
+      ]
+    })
+    assert.equal(oneSide.targets.windows.minAppVersion, '1.3.1.0')
+    assert.equal(oneSide.targets.macos.minAppVersion, undefined)
+    assert.equal(oneSide.minAppVersion, undefined)
+    assert.equal(formatTargetMinAppVersionsSummary(oneSide), 'Win ≥ 1.3.1.0 / Mac -')
+  })
+
+  it('分平台推断：某平台暂未实现（null）时记入 unsupported；通过顶层或 target 级 optionalHostApis 可显式降级放行', () => {
+    const dir = makePlugin({ 'dist/logic.js': "call('win_only_host_api', {})" })
+    const customReqs = [
+      { api: 'win_only_host_api', minAppVersion: { windows: '1.3.2.0', macos: null }, pattern: /\bwin_only_host_api\b/ }
+    ]
+    const dualTargets = [
+      { id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any' },
+      { id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any' }
+    ]
+
+    // 1. 未声明降级：macOS target 命中 null -> 阻断
+    const blocked = resolvePluginTargetMinAppVersions(dir, { targets: dualTargets }, { requirements: customReqs })
+    assert.equal(blocked.targets.windows.minAppVersion, '1.3.2.0')
+    assert.equal(blocked.targets.macos.minAppVersion, undefined)
+    assert.deepEqual(blocked.unsupported, [
+      { platform: 'macos', targetId: 'macos-electron-any', api: 'win_only_host_api' }
+    ])
+
+    // 2. 在 macOS target 声明 optionalHostApis 降级：不再阻断，且不抬高 macOS 门槛
+    const macDegraded = resolvePluginTargetMinAppVersions(
+      dir,
+      {
+        targets: [
+          dualTargets[0],
+          { ...dualTargets[1], optionalHostApis: ['win_only_host_api'] }
+        ]
+      },
+      { requirements: customReqs }
+    )
+    assert.deepEqual(macDegraded.unsupported, [])
+    assert.equal(macDegraded.targets.windows.minAppVersion, '1.3.2.0')
+    assert.equal(macDegraded.targets.macos.minAppVersion, undefined)
+
+    // 3. 在顶层声明 optionalHostApis 降级：双端均不抬高门槛也不阻断
+    const topDegraded = resolvePluginTargetMinAppVersions(
+      dir,
+      { optionalHostApis: ['win_only_host_api'], targets: dualTargets },
+      { requirements: customReqs }
+    )
+    assert.deepEqual(topDegraded.unsupported, [])
+    assert.equal(topDegraded.targets.windows.minAppVersion, undefined)
+    assert.equal(topDegraded.targets.macos.minAppVersion, undefined)
+    assert.equal(formatTargetMinAppVersionsSummary(topDegraded), '-')
+  })
+
+  it('分平台推断：requiredCapabilities 按 13 项映射表精准提升各端版本并阻断 null 平台能力', () => {
+    const dir = makePlugin({ 'dist/index.js': 'export default {}' })
+    const dualTargets = [
+      { id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any' },
+      { id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any' }
+    ]
+
+    const cap1302 = resolvePluginTargetMinAppVersions(dir, { targets: dualTargets, requiredCapabilities: ['media.capture'] })
+    assert.equal(cap1302.targets.windows.minAppVersion, '1.3.0.2')
+    assert.equal(cap1302.targets.macos.minAppVersion, '1.3.0.2')
+    assert.equal(cap1302.minAppVersion, '1.3.0.2')
+    assert.equal(formatTargetMinAppVersionsSummary(cap1302), '≥ 1.3.0.2')
+
+    const cap1304 = resolvePluginTargetMinAppVersions(dir, { targets: dualTargets, requiredCapabilities: ['archive.extract'] })
+    assert.equal(cap1304.targets.windows.minAppVersion, '1.3.0.4')
+    assert.equal(cap1304.targets.macos.minAppVersion, '1.3.0.4')
+    assert.equal(cap1304.minAppVersion, '1.3.0.4')
+
+    const blockedCap = resolvePluginTargetMinAppVersions(
+      dir,
+      { targets: dualTargets, requiredCapabilities: ['media.capture'] },
+      { capabilityVersions: { 'media.capture': { windows: '1.3.0.2', macos: null } } }
+    )
+    assert.equal(blockedCap.unsupported.length, 1)
+    assert.equal(blockedCap.unsupported[0].platform, 'macos')
+    assert.equal(blockedCap.unsupported[0].api, 'media.capture')
   })
 })

@@ -115,6 +115,23 @@ describe('checkCompat', () => {
     expect(result.compatible).toBe(false)
     expect(result.reason).toContain('App')
   })
+
+  it('双端版本号分叉时 checkCompat 按当前平台 target.minAppVersion 校验并在提示中显示当前平台门槛', () => {
+    const bifurcated = {
+      minAppVersion: '1.2.0.0',
+      targets: [
+        { id: 'win-x64', platform: 'windows', runtime: 'electron', arch: 'x64', minAppVersion: '1.5.0.0' },
+        { id: 'mac-universal', platform: 'macos', runtime: 'electron', arch: 'universal', minAppVersion: '1.3.2.0' }
+      ]
+    }
+    const winRes = checkCompat(bifurcated, '1.4.0.0', '1.0.0', 'windows')
+    expect(winRes.compatible).toBe(false)
+    expect(winRes.reason).toContain('1.5.0.0')
+    expect(winRes.reason).not.toContain('1.3.2.0')
+
+    const macRes = checkCompat(bifurcated, '1.4.0.0', '1.0.0', 'macos')
+    expect(macRes.compatible).toBe(true)
+  })
 })
 
 describe('fetchVersions', () => {

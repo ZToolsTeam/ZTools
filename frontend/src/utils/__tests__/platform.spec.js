@@ -1,6 +1,18 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
-import { isPluginSupportedOnCurrentPlatform, WINDOWS_EXCLUSIVE_PLUGIN_IDS, UNAVAILABLE_PLUGIN_IDS, shortcutKeys, shortcutLabel, isSymbolKey, getPluginPlatforms, getPluginPlatformLabel } from '@/utils/platform'
+import {
+  isPluginSupportedOnCurrentPlatform,
+  WINDOWS_EXCLUSIVE_PLUGIN_IDS,
+  UNAVAILABLE_PLUGIN_IDS,
+  shortcutKeys,
+  shortcutLabel,
+  isSymbolKey,
+  getPluginPlatforms,
+  getPluginPlatformLabel,
+  getCurrentPlatform,
+  getCurrentArch,
+  resolvePlatformMinAppVersion
+} from '@/utils/platform'
 import { getBundledPluginEntries } from '@/utils/bundledPlugins'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -287,5 +299,70 @@ describe('插件平台声明（plugin.json 的 targets）', () => {
         expect(isPluginSupportedOnCurrentPlatform({ pluginId: entry.pluginId }), `${os}:${entry.pluginId}（无声明对象）`).toBe(expected)
       }
     }
+  })
+})
+
+describe('分平台最低客户端版本解析（getCurrentPlatform / getCurrentArch / resolvePlatformMinAppVersion）', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    delete globalThis.__ZTOOLS_ARCH_OVERRIDE__
+    delete window.ztools
+  })
+
+  it('getCurrentPlatform 与 getCurrentArch 按宿主环境准确推断', () => {
+    asPlatform('mac')
+    expect(getCurrentPlatform()).toBe('macos')
+    vi.restoreAllMocks()
+    asPlatform('win')
+    expect(getCurrentPlatform()).toBe('windows')
+
+    window.ztools = { sys: { arch: 'arm64' } }
+    expect(getCurrentArch()).toBe('arm64')
+    globalThis.__ZTOOLS_ARCH_OVERRIDE__ = 'x86_64'
+    expect(getCurrentArch()).toBe('x64')
+  })
+
+  it('双端版本号分叉时按当前平台 target 解析，多架构按精确 arch > universal > any > 首个匹配', () => {
+    const plugin = {
+      minAppVersion: '1.2.0.0',
+      targets: [
+        { id: 'win-any', platform: 'windows', runtime: 'electron', arch: 'any', minAppVersion: '1.4.0.0' },
+        { id: 'win-x64', platform: 'windows', runtime: 'electron', arch: 'x64', minAppVersion: '1.5.0.0' },
+        { id: 'mac-any', platform: 'macos', runtime: 'electron', arch: 'any', minAppVersion: '1.3.1.0' },
+        { id: 'mac-universal', platform: 'macos', runtime: 'electron', arch: 'universal', minAppVersion: '1.3.2.0' },
+        { id: 'mac-arm64', platform: 'macos', runtime: 'electron', arch: 'arm64', minAppVersion: '1.3.5.0' }
+      ]
+    }
+
+    expect(resolvePlatformMinAppVersion(plugin, 'windows', 'x64')).toBe('1.5.0.0')
+    expect(resolvePlatformMinAppVersion(plugin, 'windows', 'ia32')).toBe('1.4.0.0')
+    expect(resolvePlatformMinAppVersion(plugin, 'macos', 'arm64')).toBe('1.3.5.0')
+    expect(resolvePlatformMinAppVersion(plugin, 'macos', 'x64')).toBe('1.3.2.0')
+  })
+
+  it('命中 target 未声明 minAppVersion 时回退顶层 plugin.minAppVersion，非法/缺失返回 undefined', () => {
+    const legacy = {
+      minAppVersion: '1.3.0.0',
+      targets: [
+        { id: 'win-x64', platform: 'windows', runtime: 'electron', arch: 'x64', minAppVersion: '1.5.0.0' },
+        { id: 'mac-any', platform: 'macos', runtime: 'electron', arch: 'any' }
+      ]
+    }
+    expect(resolvePlatformMinAppVersion(legacy, 'windows')).toBe('1.5.0.0')
+    expect(resolvePlatformMinAppVersion(legacy, 'macos')).toBe('1.3.0.0')
+    expect(resolvePlatformMinAppVersion(null)).toBeUndefined()
+    expect(resolvePlatformMinAppVersion({})).toBeUndefined()
+  })
+
+  it('frontend/scripts/generate-version.cjs 优先注入 ZTOOLS_RELEASE_VERSION 且不改写 package.json，非法格式 Fail-Fast', async () => {
+    const { resolveReleaseVersion } = await import('../../../scripts/generate-version.cjs')
+    const pkgPath = path.resolve(__dirname, '../../../package.json')
+    const originalPkg = fs.readFileSync(pkgPath, 'utf8')
+    const pkgVersion = JSON.parse(originalPkg).version
+
+    expect(resolveReleaseVersion({ env: { ZTOOLS_RELEASE_VERSION: '1.4.5.0' }, packageJsonPath: pkgPath })).toBe('1.4.5.0')
+    expect(resolveReleaseVersion({ env: {}, packageJsonPath: pkgPath })).toBe(pkgVersion)
+    expect(() => resolveReleaseVersion({ env: { ZTOOLS_RELEASE_VERSION: 'not-a-version' }, packageJsonPath: pkgPath })).toThrow(/ZTOOLS_RELEASE_VERSION 格式非法/)
+    expect(fs.readFileSync(pkgPath, 'utf8')).toBe(originalPkg)
   })
 })

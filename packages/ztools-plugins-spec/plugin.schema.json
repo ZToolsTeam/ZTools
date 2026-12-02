@@ -183,10 +183,14 @@
       "pattern": "^\\d+(\\.\\d+){1,3}$",
       "description": "运行插件所需的最低客户端版本（如 1.1.8.3）；发布时还会按插件用到的宿主接口自动提高"
     },
-    "minClientVersion": {
-      "type": "string",
-      "pattern": "^\\d+(\\.\\d+){1,3}$",
-      "description": "运行插件所需的最低客户端版本别名（与 minAppVersion 同语义，两者同时存在时取更高版本）"
+    "optionalHostApis": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{1,63}$"
+      },
+      "description": "插件已内置降级逻辑的可选宿主接口列表（命中时不抬高最低客户端版本，也不因某平台未实现而阻断发布）"
     },
     "requiredCapabilities": {
       "type": "array",
@@ -314,7 +318,21 @@
           "runtime": { "type": "string", "enum": ["electron", "legacy-delphi"] },
           "arch": { "type": "string", "enum": ["any", "ia32", "x64", "arm64", "universal"] },
           "abi": { "type": "string" },
-          "minSdkContractVersion": { "type": "integer", "minimum": 1 }
+          "minSdkContractVersion": { "type": "integer", "minimum": 1 },
+          "minAppVersion": {
+            "type": "string",
+            "pattern": "^\\d+(?:\\.\\d+){1,3}$",
+            "description": "该平台目标所需的最低客户端版本（如 1.3.0.4）"
+          },
+          "optionalHostApis": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]{1,63}$"
+            },
+            "description": "该平台目标可降级的可选宿主接口列表"
+          }
         },
         "additionalProperties": false
       },

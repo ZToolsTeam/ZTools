@@ -69,7 +69,71 @@ async function callHostMethod(method, params) {
     return raw;
 }
 /**
- * 读取本地文件真实字节计算哈希摘要（或调用宿主 filesearch_sha256），绝不将路径字符串当文本计算
+ * 打开宿主系统文件选择对话框选择本地文件，用户取消时返回 null
+ */
+export async function pickFileForHash(title) {
+    const data = await callHostMethod("window_show_open_dialog", {
+        ...(title ? { title } : {}),
+        properties: ["openFile"]
+    });
+    if (typeof data === "string") {
+        const trimmed = data.trim();
+        return trimmed || null;
+    }
+    if (!isRecord(data))
+        return null;
+    if (data.canceled === true)
+        return null;
+    if (typeof data.filePath === "string" && data.filePath.trim()) {
+        return data.filePath.trim();
+    }
+    if (Array.isArray(data.filePaths)) {
+        const first = data.filePaths.find((p) => typeof p === "string" && p.trim().length > 0);
+        return first ? first.trim() : null;
+    }
+    return null;
+}
+const CHECKSUM_HEX_LENGTHS = new Set([32, 40, 64, 128]);
+/**
+ * 识别剪贴板中的十六进制校验值（支持可选算法前缀如 sha256: / md5=）并与文件哈希结果自动比对。
+ * 非合法十六进制哈希串时返回 null。
+ */
+export function matchClipboardChecksum(fileHash, clipboardText) {
+    const trimmed = (clipboardText ?? "").trim();
+    if (!trimmed)
+        return null;
+    const cleaned = trimmed
+        .replace(/^(?:md5|sha-?1|sha-?256|sha-?512)\s*[:=]\s*/i, "")
+        .trim();
+    if (!/^[0-9a-f]+$/i.test(cleaned) || !CHECKSUM_HEX_LENGTHS.has(cleaned.length)) {
+        return null;
+    }
+    const normalized = cleaned.toLowerCase();
+    const candidates = [
+        { algo: "SHA-256", id: "file-sha256", value: fileHash.sha256 },
+        { algo: "MD5", id: "file-md5-lower", value: fileHash.md5 },
+        { algo: "SHA-1", id: "file-sha1", value: fileHash.sha1 },
+        { algo: "SHA-512", id: "file-sha512", value: fileHash.sha512 }
+    ];
+    for (const c of candidates) {
+        if (c.value && c.value.toLowerCase() === normalized) {
+            return {
+                normalized,
+                length: normalized.length,
+                isMatch: true,
+                matchedAlgorithm: c.algo,
+                matchedItemId: c.id
+            };
+        }
+    }
+    return {
+        normalized,
+        length: normalized.length,
+        isMatch: false
+    };
+}
+/**
+ * 读取本地文件真实字节计算哈希摘要（优先流式 filesystem_hash_file，回退 filesystem_read_file / filesearch_sha256），绝不将路径字符串当文本计算
  */
 export async function calculateFileHash(filePath) {
     const s = cryptoLogicStrings();
@@ -79,6 +143,40 @@ export async function calculateFileHash(filePath) {
     }
     const fileName = normalizedPath.split(/[\\/]/).filter(Boolean).pop() || normalizedPath;
     let readError;
+    try {
+        const streamData = await callHostMethod("filesystem_hash_file", {
+            path: normalizedPath,
+            algorithms: ["md5", "sha1", "sha256", "sha512"]
+        });
+        if (isRecord(streamData) && typeof streamData.sha256 === "string" && /^[0-9a-f]{64}$/i.test(streamData.sha256.trim())) {
+            const md5 = typeof streamData.md5 === "string" && /^[0-9a-f]{32}$/i.test(streamData.md5.trim())
+                ? streamData.md5.trim().toLowerCase()
+                : undefined;
+            const sha1 = typeof streamData.sha1 === "string" && /^[0-9a-f]{40}$/i.test(streamData.sha1.trim())
+                ? streamData.sha1.trim().toLowerCase()
+                : undefined;
+            const sha512 = typeof streamData.sha512 === "string" && /^[0-9a-f]{128}$/i.test(streamData.sha512.trim())
+                ? streamData.sha512.trim().toLowerCase()
+                : undefined;
+            const byteLength = typeof streamData.byteLength === "number"
+                ? streamData.byteLength
+                : typeof streamData.size === "number"
+                    ? streamData.size
+                    : undefined;
+            return {
+                fileName,
+                filePath: normalizedPath,
+                ...(typeof byteLength === "number" ? { byteLength } : {}),
+                ...(md5 ? { md5, md5Upper: md5.toUpperCase() } : {}),
+                ...(sha1 ? { sha1 } : {}),
+                sha256: streamData.sha256.trim().toLowerCase(),
+                ...(sha512 ? { sha512 } : {})
+            };
+        }
+    }
+    catch {
+        // 旧宿主尚未提供 filesystem_hash_file 时静默回退到 filesystem_read_file
+    }
     try {
         const data = await callHostMethod("filesystem_read_file", {
             path: normalizedPath,

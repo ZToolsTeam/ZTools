@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { errorCodes, toPublicError } from '../../src/contracts/errors.js'
+import { errorCodes, toPublicError, ZToolsError } from '../../src/contracts/errors.js'
 import { SDK_HOST_MAXIMUM_CONTRACT_VERSION } from '../../src/contracts/protocol-versions.js'
 import {
+  comparePluginAppVersions,
   resolvePluginRuntimeTarget,
   type PluginRuntimeTargetResolverOptions,
   type PluginRuntimeIdentity
@@ -490,5 +491,99 @@ test('rejects selected macOS native components and unbound common libraries unti
       macArm64
     ).target?.id,
     'mac-js'
+  )
+})
+
+test('comparePluginAppVersions 严格支持 2~4 段纯数字按 4 段补 0 比较，非法格式返回 null', () => {
+  assert.equal(comparePluginAppVersions('1.4', '1.4.0.0'), 0)
+  assert.equal(comparePluginAppVersions('1.4.0', '1.4.0.0'), 0)
+  assert.equal(comparePluginAppVersions('1.4.0.1', '1.4.0'), 1)
+  assert.equal(comparePluginAppVersions('1.3.9.9', '1.4.0.0'), -1)
+  for (const invalid of ['', ' ', '1', '1.2.3.4.5', 'v1.4.0', '1.4.0-beta', '1..2', null, undefined, 140]) {
+    assert.equal(comparePluginAppVersions(invalid, '1.4.0.0'), null, `invalid left: ${String(invalid)}`)
+    assert.equal(comparePluginAppVersions('1.4.0.0', invalid), null, `invalid right: ${String(invalid)}`)
+  }
+})
+
+test('双端分叉版本门槛与 optionalHostApis 校验：Windows 与 macOS 按各自 target 门禁独立判定', () => {
+  const pkgManifest = manifest([
+    {
+      ...target('win-x64', 'windows', 'x64'),
+      minAppVersion: '1.5.0.0',
+      optionalHostApis: ['system.searchFiles', 'window.popout']
+    },
+    {
+      ...target('mac-universal', 'macos', 'universal'),
+      minAppVersion: '1.3.2.0',
+      optionalHostApis: ['system.searchFiles']
+    }
+  ])
+
+  // 同一客户端版本 1.4.0.0：macOS 满足 >= 1.3.2.0 放行，Windows 不满足 >= 1.5.0.0 拦截
+  const macResolved = resolvePluginRuntimeTarget(pkgManifest, macArm64, {
+    sdkContractVersion: SDK_HOST_MAXIMUM_CONTRACT_VERSION,
+    appVersion: '1.4.0.0'
+  })
+  assert.equal(macResolved.target?.id, 'mac-universal')
+
+  assert.throws(
+    () => resolvePluginRuntimeTarget(pkgManifest, windowsX64, {
+      sdkContractVersion: SDK_HOST_MAXIMUM_CONTRACT_VERSION,
+      appVersion: '1.4.0.0'
+    }),
+    (error: unknown) => {
+      if (!(error instanceof ZToolsError)) return false
+      return (
+        error.code === errorCodes.notSupported &&
+        error.details?.errorCode === 'PLUGIN_VERSION_INCOMPATIBLE' &&
+        error.details?.minAppVersion === '1.5.0.0' &&
+        error.details?.currentAppVersion === '1.4.0.0' &&
+        /1\.5\.0\.0/.test(error.message)
+      )
+    }
+  )
+
+  // 目录侧 catalogMinAppVersion 高于 target.minAppVersion 时取较大值拦截
+  assert.throws(
+    () => resolvePluginRuntimeTarget(pkgManifest, macArm64, {
+      sdkContractVersion: SDK_HOST_MAXIMUM_CONTRACT_VERSION,
+      appVersion: '1.4.0.0',
+      catalogMinAppVersion: '1.4.5.0'
+    }),
+    (error: unknown) =>
+      error instanceof ZToolsError &&
+      error.details?.errorCode === 'PLUGIN_VERSION_INCOMPATIBLE' &&
+      error.details?.minAppVersion === '1.4.5.0'
+  )
+
+  // 非法 target.minAppVersion 与 optionalHostApis 必须 Fail-Closed 抛 PLUGIN_PACKAGE_INVALID
+  for (const badMin of ['', '1', '1.2.3.4.5', '1.3.0-rc1', 123, null]) {
+    assert.throws(
+      () => resolvePluginRuntimeTarget(
+        manifest([{ ...target('mac-any', 'macos', 'any'), minAppVersion: badMin }]),
+        macArm64
+      ),
+      (error: unknown) => error instanceof ZToolsError && error.code === errorCodes.pluginPackageInvalid
+    )
+  }
+  for (const badApis of ['not-array', [''], ['   '], [123], ['bad\u0000api']]) {
+    assert.throws(
+      () => resolvePluginRuntimeTarget(
+        manifest([{ ...target('mac-any', 'macos', 'any'), optionalHostApis: badApis }]),
+        macArm64
+      ),
+      (error: unknown) => error instanceof ZToolsError && error.code === errorCodes.pluginPackageInvalid
+    )
+  }
+  // 当前 appVersion 缺失或损坏时遇到非 1.0.0 门槛必须 Fail-Closed 拒绝
+  assert.throws(
+    () => resolvePluginRuntimeTarget(pkgManifest, macArm64, {
+      sdkContractVersion: SDK_HOST_MAXIMUM_CONTRACT_VERSION,
+      appVersion: ''
+    }),
+    (error: unknown) =>
+      error instanceof ZToolsError &&
+      error.details?.errorCode === 'PLUGIN_VERSION_INCOMPATIBLE' &&
+      error.details?.currentAppVersion === null
   )
 })

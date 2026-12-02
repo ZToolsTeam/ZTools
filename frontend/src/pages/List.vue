@@ -14,6 +14,7 @@ import { useCategoriesStore } from '@/stores/categories'
 import { auth, onAuthRequired, pluginRatings, track } from '@edition'
 import { useToast } from '@/composables/useToast'
 import { usePluginInstall } from '@/composables/usePluginInstall'
+import { usePluginUpdate } from '@/composables/usePluginUpdate'
 import { useVersionCompat } from '@/composables/useVersionCompat'
 import { useUIStore } from '@/stores/ui'
 import { useVisualGridNav } from '@/composables/useVisualGridNav'
@@ -37,6 +38,7 @@ const nav = useNavStore()
 const uiStore = useUIStore()
 const pluginsStore = usePluginsStore()
 const { installWithFeedback } = usePluginInstall()
+const { hasUsableUpdate, isUpdatingPlugin, updateWithFeedback } = usePluginUpdate()
 const categoriesStore = useCategoriesStore()
 const route = useRoute()
 const router = useRouter()
@@ -624,6 +626,18 @@ const activePluginActions = computed(() => {
         onAction: () => openApp(pid)
       }
     })
+    if (hasUsableUpdate(pid) && !isUpdatingPlugin(pid)) {
+      actions.push({
+        type: 'Action',
+        props: {
+          title: t('market.actionUpdatePlugin'),
+          icon: 'arrow-clockwise',
+          onAction: () => {
+            void updateWithFeedback(pid)
+          }
+        }
+      })
+    }
   } else if (!isInstalled && !isRevoked) {
     actions.push({
       type: 'Action',

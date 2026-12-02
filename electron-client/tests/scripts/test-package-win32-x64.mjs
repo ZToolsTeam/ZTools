@@ -11,7 +11,10 @@ import {
   getWindowsInstallerFileName,
   getWindowsPortableZipFileName,
   resolveWindowsNativeSidecarSources,
+  resolveWindowsReleaseVersion,
+  rewritePackagedWindowsAppVersion,
   stageWindowsNativeSidecars,
+  validateWindowsReleaseVersion,
   verifyWindowsNativeNodeBindings,
   verifyWindowsNativeSidecars,
   verifyWindowsPathAccessBrokerDependency,
@@ -475,4 +478,105 @@ test('校验 Windows 双 x64 原生 .node 白名单、icudtl.dat 非空存在性
   } finally {
     fs.rmSync(temporaryRoot, { recursive: true, force: true })
   }
+})
+
+test('Windows 构建期版本注入：支持 CLI / 环境变量覆盖并仅改写 staging 内 package.json，绝不修改源码 tree', async () => {
+  // 1. 优先级：CLI --version > ZTOOLS_RELEASE_VERSION > fallbackVersion
+  assert.equal(
+    resolveWindowsReleaseVersion({
+      argv: ['--version', '1.4.2.0'],
+      env: { ZTOOLS_RELEASE_VERSION: '1.3.9.0' },
+      fallbackVersion: '1.3.0.3'
+    }),
+    '1.4.2.0'
+  )
+  assert.equal(
+    resolveWindowsReleaseVersion({
+      argv: ['--version=1.4.2.1', '--force'],
+      env: { ZTOOLS_RELEASE_VERSION: '1.3.9.0' },
+      fallbackVersion: '1.3.0.3',
+      knownFlags: ['--force']
+    }),
+    '1.4.2.1'
+  )
+  assert.equal(
+    resolveWindowsReleaseVersion({
+      argv: [],
+      env: { ZTOOLS_RELEASE_VERSION: '1.3.9.0' },
+      fallbackVersion: '1.3.0.3'
+    }),
+    '1.3.9.0'
+  )
+  assert.equal(
+    resolveWindowsReleaseVersion({
+      argv: [],
+      env: {},
+      fallbackVersion: '1.3.0.3'
+    }),
+    '1.3.0.3'
+  )
+
+  // 2. 非法四段版本与重复/缺失参数必须 Fail-Fast
+  for (const invalid of ['1.4.0', '1.4.0.0.1', '01.4.0.0', '1.4.65536.0', '1.4.0-beta', '']) {
+    assert.throws(() => validateWindowsReleaseVersion(invalid), /四段纯数字|版本段无效/)
+  }
+  assert.throws(
+    () => resolveWindowsReleaseVersion({ argv: ['--version', '1.4.0'], env: {}, fallbackVersion: '1.3.0.3' }),
+    /四段纯数字/
+  )
+  assert.throws(
+    () => resolveWindowsReleaseVersion({ argv: ['--version', '1.4.0.0', '--version=1.4.0.1'], env: {}, fallbackVersion: '1.3.0.3' }),
+    /只能指定一次/
+  )
+  assert.throws(
+    () => resolveWindowsReleaseVersion({ argv: ['--version'], env: {}, fallbackVersion: '1.3.0.3' }),
+    /缺少版本号参数/
+  )
+  assert.throws(
+    () => resolveWindowsReleaseVersion({ argv: [], env: { ZTOOLS_RELEASE_VERSION: 'bad' }, fallbackVersion: '1.3.0.3' }),
+    /四段纯数字/
+  )
+
+  // 3. 覆盖版本传入 createWindowsPackagerOptions 时透传 appVersion/buildVersion 与 beforeAsar 钩子，
+  //    仅改写 staging 目录 package.json，不改动源码目录 package.json
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-win-ver-inject-'))
+  try {
+    const sourceRoot = path.join(tempRoot, 'source')
+    const stagingRoot = path.join(tempRoot, 'staging')
+    fs.mkdirSync(sourceRoot, { recursive: true })
+    fs.mkdirSync(stagingRoot, { recursive: true })
+    const sourcePkgPath = path.join(sourceRoot, 'package.json')
+    const stagingPkgPath = path.join(stagingRoot, 'package.json')
+    const originalSourcePkg = `${JSON.stringify({ name: 'ztools-electron-client', version: '1.3.0.3' }, null, 2)}\n`
+    fs.writeFileSync(sourcePkgPath, originalSourcePkg, 'utf8')
+    fs.writeFileSync(stagingPkgPath, originalSourcePkg, 'utf8')
+
+    const options = createWindowsPackagerOptions({
+      clientRoot: sourceRoot,
+      outputRoot: path.join(tempRoot, 'artifacts', '1.5.0.0', 'windows-x64'),
+      applicationIcon: path.join(sourceRoot, 'LOGO.ico'),
+      appVersion: '1.5.0.0'
+    })
+    assert.equal(options.appVersion, '1.5.0.0')
+    assert.equal(options.buildVersion, '1.5.0.0')
+    assert.equal(Array.isArray(options.beforeAsar), true)
+    assert.equal(options.beforeAsar.length, 1)
+
+    await options.beforeAsar[0]({ buildPath: stagingRoot })
+    assert.equal(JSON.parse(fs.readFileSync(stagingPkgPath, 'utf8')).version, '1.5.0.0')
+    assert.equal(fs.readFileSync(sourcePkgPath, 'utf8'), originalSourcePkg, '源码树 package.json 必须保持原样')
+
+    // 单独测试 rewritePackagedWindowsAppVersion 拒绝非法版本
+    assert.throws(() => rewritePackagedWindowsAppVersion('1.5.0'), /四段纯数字/)
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true })
+  }
+
+  // 4. 静态核验 CMake 与构建脚本中的显式版本注入优先契约
+  const serviceCmake = fs.readFileSync(new URL('../../native/ZToolsService/CMakeLists.txt', import.meta.url), 'utf8')
+  assert.match(serviceCmake, /if\(DEFINED ZTOOLS_PRODUCT_VERSION AND NOT "\$\{ZTOOLS_PRODUCT_VERSION\}" STREQUAL ""\)/)
+  const installerCmake = fs.readFileSync(new URL('../../../installer/cmake/product-version.cmake', import.meta.url), 'utf8')
+  const explicitIdx = installerCmake.indexOf('if(DEFINED ZTOOLS_DEPLOYMENT_VERSION')
+  const fallbackIdx = installerCmake.indexOf('elseif(EXISTS "${ZTOOLS_PARENT_PACKAGE_JSON}")')
+  assert.ok(explicitIdx >= 0 && fallbackIdx > explicitIdx, 'installer product-version.cmake 必须优先使用显式 ZTOOLS_DEPLOYMENT_VERSION')
 })

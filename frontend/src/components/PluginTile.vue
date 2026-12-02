@@ -1,7 +1,7 @@
 <script setup>
-import { DownloadIcon, EllipsisIcon, PinIcon } from '@lucide/vue'
+import { DownloadIcon, EllipsisIcon, PinIcon, RotateCwIcon } from '@lucide/vue'
 import { computed } from 'vue'
-import { RcSquircle, RcTag } from '@/components/base'
+import { RcButton, RcSquircle, RcTag } from '@/components/base'
 import ShortcutKeys from '@/components/base/ShortcutKeys.vue'
 import { usePluginIcon } from '@/composables/usePluginIcon'
 import { useAppI18n } from '@/i18n'
@@ -11,8 +11,8 @@ const { t } = useAppI18n()
 
 /**
  * 工作台「已安装 / 收藏」横向紧凑启动卡（方案 A）：
- * 左侧图标，名称独占首行，状态与简介在第二行；右侧显示快捷键和更多操作。
- * 点击卡片即打开（未安装收藏项进入详情页），悬停或聚焦右侧按钮可呼出快捷操作菜单。
+ * 左侧图标，名称独占首行，状态与简介在第二行；右侧显示更新按钮（有可用更新时）、快捷键和更多操作。
+ * 点击卡片即打开（未安装收藏项进入详情页），有更新时可直接点击更新按钮，悬停或聚焦右侧按钮可呼出快捷操作菜单。
  */
 const props = defineProps({
   plugin: { type: Object, required: true },
@@ -22,21 +22,25 @@ const props = defineProps({
   /** 禁用时的标签文字（官方下架为「已下架」，新版本不支持当前系统时为「不支持当前系统」） */
   revokedText: { type: String, default: '' },
   hasUpdate: { type: Boolean, default: false },
+  updating: { type: Boolean, default: false },
   installed: { type: Boolean, default: true },
   /** 插件启动快捷键（触发器中保存的写法，如 'Alt+V'、'CommandOrControl+Shift+J'、'DoubleCtrl'） */
   hotkey: { type: String, default: '' }
 })
 
-const emit = defineEmits(['open', 'menu'])
+const emit = defineEmits(['open', 'menu', 'update'])
 
 const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed } = usePluginIcon(() => props.plugin)
 
 const pluginName = computed(() => getLocalizedPluginName(props.plugin) || props.plugin?.pluginId || '')
 const pluginDesc = computed(() => getLocalizedPluginDescription(props.plugin))
 
+// 已安装、未禁用且存在兼容更新时，直接在卡片右侧展示更新按钮
+const canUpdate = computed(() => props.installed && props.hasUpdate && !props.revoked)
+
+// 副标题状态仅保留禁用/下架告警，避免与右侧更新按钮重复回显
 const badgeStatus = computed(() => {
   if (props.revoked) return { text: props.revokedText || t('market.card.revoked'), tone: 'error' }
-  if (props.hasUpdate) return { text: t('myPage.tile.hasUpdate'), tone: 'accent' }
   return null
 })
 
@@ -63,7 +67,8 @@ const title = computed(() => {
   return desc ? `${name}\n${desc}` : name
 })
 
-function onTileOpen() {
+function onTileOpen(event) {
+  if (event?.target?.closest?.('button')) return
   emit('open', props.plugin)
 }
 
@@ -74,6 +79,13 @@ function onContextMenu(event) {
 function onMoreClick(event) {
   const rect = event.currentTarget?.getBoundingClientRect?.()
   emit('menu', props.plugin, event, { anchorRect: rect || null, source: 'button' })
+}
+
+function onUpdateClick(event) {
+  event?.stopPropagation?.()
+  event?.preventDefault?.()
+  if (!canUpdate.value || props.updating) return
+  emit('update', props.plugin)
 }
 </script>
 
@@ -115,8 +127,25 @@ function onMoreClick(event) {
       </span>
     </span>
 
-    <span class="tile-side">
-      <span v-if="!badgeStatus" class="tile-meta">
+    <span class="tile-side" :class="{ 'has-update-action': canUpdate }">
+      <RcButton
+        v-if="canUpdate"
+        class="tile-update-btn"
+        variant="soft"
+        size="xs"
+        :icon="RotateCwIcon"
+        :loading="updating"
+        :disabled="updating"
+        :title="updating ? t('myPage.tile.updating') : t('common.update')"
+        :aria-label="updating ? t('myPage.tile.updating') : t('common.update')"
+        @click="onUpdateClick"
+        @keydown.enter.stop
+        @keydown.space.stop
+      >
+        {{ updating ? t('myPage.tile.updating') : t('common.update') }}
+      </RcButton>
+
+      <span v-else-if="!badgeStatus" class="tile-meta">
         <span
           v-if="!installed"
           class="tile-uninstalled-badge"
@@ -286,6 +315,21 @@ function onMoreClick(event) {
   justify-content: flex-end;
 }
 
+.tile-side.has-update-action {
+  gap: 4px;
+}
+
+.tile-update-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.tile-update-btn :deep(svg) {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
 .tile-meta {
   display: inline-flex;
   align-items: center;
@@ -331,6 +375,21 @@ function onMoreClick(event) {
     background-color var(--rc-dur) ease,
     border-color var(--rc-dur) ease,
     color var(--rc-dur) ease;
+}
+
+/* 有更新按钮时与「···」并排占位，避免悬停时「···」遮挡更新按钮或触发简介跳动 */
+.tile-side.has-update-action .tile-more-btn {
+  position: static;
+  transform: none;
+  background: transparent;
+  opacity: 0.55;
+  pointer-events: auto;
+}
+
+.plugin-tile:hover .tile-side.has-update-action .tile-more-btn,
+.tile-side.has-update-action .tile-more-btn:focus-visible {
+  background: var(--rc-kbd-bg);
+  opacity: 1;
 }
 
 .plugin-tile:hover .tile-meta,

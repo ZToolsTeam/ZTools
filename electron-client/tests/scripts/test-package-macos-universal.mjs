@@ -17,7 +17,9 @@ import {
   macApplicationIconPath,
   main,
   prepareMacosCanvasUniversal,
+  resolveEffectiveMacAppVersion,
   stageMacUniversal,
+  validateMacAppVersion,
   verifyPackagedIcon,
   writeMacLocalizationResources
 } from '../../scripts/package-macos-universal.mjs'
@@ -888,6 +890,153 @@ test('writeMacLocalizationResources 生成 en.lproj 与 zh-Hans.lproj 且含 CFB
     assert.throws(() => writeMacLocalizationResources(fs, path.join(root, 'Missing.app')))
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('macOS 构建期版本注入：--app-version 与 ZTOOLS_RELEASE_VERSION 覆盖输出目录、app.asar 与 bundle 元数据且不改动源码 package.json', async () => {
+  // 1. 版本号解析与强校验
+  assert.equal(
+    resolveEffectiveMacAppVersion({
+      appVersion: '1.4.2.0',
+      env: { ZTOOLS_RELEASE_VERSION: '1.3.9.0' },
+      sourcePackage
+    }),
+    '1.4.2.0'
+  )
+  assert.equal(
+    resolveEffectiveMacAppVersion({
+      env: { ZTOOLS_RELEASE_VERSION: '1.3.9.0' },
+      sourcePackage
+    }),
+    '1.3.9.0'
+  )
+  assert.equal(
+    resolveEffectiveMacAppVersion({
+      env: {},
+      sourcePackage
+    }),
+    sourcePackage.version
+  )
+  for (const invalid of ['1.4.2', '01.4.2.0', '1.4.65536.0', '1.4.2.0-beta']) {
+    assert.throws(() => validateMacAppVersion(invalid), /INVALID_MAC_APP_VERSION/)
+  }
+
+  // CLI 非法与重复参数 Fail-Fast
+  const errors = []
+  assert.equal(
+    await main(
+      ['--app-bundle-id', 'org.example.ztools', '--minimum-os', '12.0', '--short-version', '1.4.2', '--build-version', '1420', '--app-version', '1.4.2'],
+      { platform: 'darwin', stderr: (msg) => errors.push(msg) }
+    ),
+    1
+  )
+  assert.match(errors[0], /INVALID_MAC_APP_VERSION/)
+
+  const dupErrors = []
+  assert.equal(
+    await main(
+      ['--app-bundle-id', 'org.example.ztools', '--minimum-os', '12.0', '--short-version', '1.4.2', '--build-version', '1420', '--app-version', '1.4.2.0', '--app-version=1.4.2.1'],
+      { platform: 'darwin', stderr: (msg) => dupErrors.push(msg) }
+    ),
+    1
+  )
+  assert.match(dupErrors[0], /DUPLICATE_APP_VERSION/)
+
+  // 2. 完整 stageMacUniversal 覆盖版本流程：不改写源码 package.json，包内 app.asar 与 ztools-bundle-versions.json 均写入新版本
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-mac-ver-inject-'))
+  try {
+    seedIcon(tempRoot)
+    const sourcePkgPath = path.join(tempRoot, 'package.json')
+    const originalSourcePkg = `${JSON.stringify({ ...sourcePackage, name: 'ztools-electron-client' }, null, 2)}\n`
+    fs.writeFileSync(sourcePkgPath, originalSourcePkg, 'utf8')
+
+    let receivedPackagerOptions = null
+    const result = await stageMacUniversal({
+      appBundleId: 'org.example.ztools',
+      minimumOs: '12.0',
+      shortVersion: '1.4.2',
+      buildVersion: '1420',
+      appVersion: '1.4.2.0',
+      env: {},
+      platform: 'darwin',
+      sourceRoot: tempRoot,
+      sourcePackage,
+      build: async () => {},
+      buildNative: fixtureNative,
+      buildPathAccessNative: fixturePathAccess,
+      buildVisionNative: fixtureVision,
+      buildAudioNative: fixtureAudio,
+      buildInputLockNative: fixtureInputLock,
+      buildDnsNative: fixtureDns,
+      buildHotkeysNative: fixtureHotkeys,
+      buildHostsNative: fixtureHosts,
+      buildStartupNative: fixtureStartup,
+      buildDisplayNative: fixtureDisplay,
+      buildNetworkNative: fixtureNetwork,
+      buildIndexerNative: fixtureIndexer,
+      prepareCanvasSlices: async () => null,
+      packageApp: async (options) => {
+        receivedPackagerOptions = options
+        const packageDir = path.join(options.out, 'ZTools-darwin-universal')
+        const bundleDir = path.join(packageDir, 'ZTools.app')
+        const resourcesDir = path.join(bundleDir, 'Contents', 'Resources')
+        fs.mkdirSync(resourcesDir, { recursive: true })
+        packIcon(tempRoot, bundleDir)
+        // 模拟 staging 目录运行 beforeAsar 钩子并生成真实 app.asar
+        const asarBuildDir = path.join(tempRoot, 'asar-staging')
+        fs.mkdirSync(path.join(asarBuildDir, 'resources', 'app'), { recursive: true })
+        fs.writeFileSync(path.join(asarBuildDir, 'package.json'), JSON.stringify({ name: 'ztools', version: options.appVersion }))
+        fs.writeFileSync(
+          path.join(asarBuildDir, 'resources', 'app', 'app-icon.png'),
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])
+        )
+        for (const hook of options.beforeAsar || []) {
+          await hook({ buildPath: asarBuildDir })
+        }
+        await createPackage(asarBuildDir, path.join(resourcesDir, 'app.asar'))
+        for (const rel of [
+          'Contents/Resources/app.asar.unpacked/node_modules/classic-level/prebuilds/darwin-x64+arm64/classic-level.node',
+          CANVAS_UNIVERSAL_ADDON
+        ]) {
+          const target = path.join(bundleDir, ...rel.split('/'))
+          fs.mkdirSync(path.dirname(target), { recursive: true })
+          fs.writeFileSync(target, 'universal-addon-fixture')
+        }
+        return [packageDir]
+      },
+      verifyBundle: () => ({
+        machoFiles: [
+          NETWORK_HELPER_EXECUTABLE,
+          CANVAS_UNIVERSAL_ADDON,
+          'Contents/Resources/native/ZToolsMacClipboard',
+          'Contents/Resources/native/ZToolsPathAccessBroker',
+          'Contents/Resources/native/ZToolsMacVision',
+          'Contents/Resources/native/ZToolsMacAudio',
+          'Contents/Resources/native/ZToolsMacInputLock',
+          'Contents/Resources/native/ZToolsMacDns',
+          'Contents/Resources/native/ZToolsMacHosts',
+          'Contents/Resources/native/ZToolsMacHotkeys',
+          'Contents/Resources/native/ZToolsMacStartup',
+          'Contents/Resources/native/ZToolsMacDisplay',
+          'Contents/Resources/native/ztools-indexer'
+        ]
+      }),
+      stdout: () => {}
+    })
+
+    assert.equal(result.appVersion, '1.4.2.0')
+    assert.equal(result.outputRoot, path.join(tempRoot, 'artifacts', '1.4.2.0', 'darwin-universal'))
+    assert.equal(receivedPackagerOptions.appVersion, '1.4.2')
+    assert.equal(receivedPackagerOptions.buildVersion, '1420')
+    const bundleVersions = JSON.parse(
+      fs.readFileSync(path.join(result.appBundlePath, 'Contents', 'Resources', 'ztools-bundle-versions.json'), 'utf8')
+    )
+    assert.equal(bundleVersions.appVersion, '1.4.2.0')
+    assert.equal(bundleVersions.shortVersion, '1.4.2')
+    assert.equal(bundleVersions.buildVersion, '1420')
+    assert.equal(fs.readFileSync(sourcePkgPath, 'utf8'), originalSourcePkg, '源码树 package.json 必须保持原样')
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true })
   }
 })
 

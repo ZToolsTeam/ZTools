@@ -245,6 +245,44 @@ test('explicit Windows and macOS targets validate as separate declarations', (t)
   assert.match(result.stdout, /OK /)
 })
 
+test('target minAppVersion and optionalHostApis validate format and uniqueness', (t) => {
+  const validDir = withPlugin(t, {
+    optionalHostApis: ['image_ocr'],
+    targets: [
+      { ...windowsElectron, minAppVersion: '1.3.0.4', optionalHostApis: ['tool_image'] },
+      { ...macosElectronUniversal, minAppVersion: '1.3.0.2' }
+    ],
+    nativeComponents: []
+  })
+  const validResult = runValidator(validDir)
+  assert.equal(validResult.status, 0, validResult.stdout + validResult.stderr)
+
+  const invalidVersionDir = withPlugin(t, {
+    targets: [{ ...windowsElectron, minAppVersion: '1.3.0-beta' }],
+    nativeComponents: []
+  })
+  const invalidVersionResult = runValidator(invalidVersionDir, { targetsOnly: true })
+  assert.equal(invalidVersionResult.status, 1)
+  assert.match(invalidVersionResult.stderr, /targets\[0\]\.minAppVersion has invalid format/)
+
+  const dupOptionalDir = withPlugin(t, {
+    targets: [{ ...windowsElectron, optionalHostApis: ['image_ocr', 'image_ocr'] }],
+    nativeComponents: []
+  })
+  const dupOptionalResult = runValidator(dupOptionalDir, { targetsOnly: true })
+  assert.equal(dupOptionalResult.status, 1)
+  assert.match(dupOptionalResult.stderr, /targets\[0\]\.optionalHostApis\[1\] must not contain duplicate items/)
+
+  const badTopOptionalDir = withPlugin(t, {
+    optionalHostApis: ['BadApiName'],
+    targets: [windowsElectron],
+    nativeComponents: []
+  })
+  const badTopOptionalResult = runValidator(badTopOptionalDir)
+  assert.equal(badTopOptionalResult.status, 1)
+  assert.match(badTopOptionalResult.stderr, /optionalHostApis\[0\] has invalid format/)
+})
+
 test('rejects a 32-bit Mac target even when the architecture name is otherwise known', (t) => {
   const pluginDir = withPlugin(t, {
     targets: [{ id: 'macos-electron-ia32', platform: 'macos', runtime: 'electron', arch: 'ia32' }],

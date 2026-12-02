@@ -102,12 +102,51 @@ function validateAppBundleId(value) {
   return value
 }
 
+const FOUR_PART_APP_VERSION_REGEX = /^\d+\.\d+\.\d+\.\d+$/
+const VERSION_COMPONENT_REGEX = /^(?:0|[1-9][0-9]*)$/
+
+export function validateMacAppVersion(version, label = '--app-version') {
+  if (typeof version !== 'string' || !FOUR_PART_APP_VERSION_REGEX.test(version)) {
+    throw new Error(`INVALID_MAC_APP_VERSION: ${label} 必须为四段纯数字版本号 (X.Y.Z.W): ${String(version)}`)
+  }
+  for (const part of version.split('.')) {
+    if (!VERSION_COMPONENT_REGEX.test(part) || Number(part) > 65535) {
+      throw new Error(`INVALID_MAC_APP_VERSION: ${label} 版本段必须为 0..65535 且无前导零: ${version}`)
+    }
+  }
+  return version
+}
+
+export function resolveEffectiveMacAppVersion({ appVersion, env = process.env, sourcePackage }) {
+  if (appVersion !== undefined) {
+    return validateMacAppVersion(typeof appVersion === 'string' ? appVersion.trim() : appVersion, '--app-version')
+  }
+  const envVersion = env?.ZTOOLS_RELEASE_VERSION
+  if (envVersion !== undefined && String(envVersion).trim() !== '') {
+    return validateMacAppVersion(String(envVersion).trim(), 'ZTOOLS_RELEASE_VERSION')
+  }
+  return sourcePackage.version
+}
+
 function parseArguments(argv) {
-  let appBundleId, minimumOs, shortVersion, buildVersion
+  let appBundleId, minimumOs, shortVersion, buildVersion, appVersion
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]
     if (/^--(?:include-native-host(?:=|$)|native(?:-|=|$))/i.test(argument)) {
       throw new Error(MAC_NATIVE_LOAD_PROOF_UNAVAILABLE)
+    }
+    if (argument === '--app-version' || argument.startsWith('--app-version=')) {
+      if (appVersion !== undefined) throw new Error('DUPLICATE_APP_VERSION')
+      if (argument === '--app-version') {
+        if (index + 1 >= argv.length || argv[index + 1].startsWith('--')) {
+          throw new Error('INVALID_MAC_APP_VERSION: --app-version 缺少四段版本号参数')
+        }
+        appVersion = argv[++index]
+      } else {
+        appVersion = argument.slice('--app-version='.length)
+      }
+      appVersion = validateMacAppVersion(appVersion.trim(), '--app-version')
+      continue
     }
     if (argument === '--short-version' || argument.startsWith('--short-version=')) {
       if (shortVersion !== undefined) throw new Error('DUPLICATE_SHORT_VERSION')
@@ -144,7 +183,12 @@ function parseArguments(argv) {
   }
   const validatedBundleId = validateAppBundleId(appBundleId)
   compareOsVersions(minimumOs, minimumOs)
-  return { appBundleId: validatedBundleId, minimumOs, ...validateMacBundleVersions(shortVersion, buildVersion) }
+  return {
+    appBundleId: validatedBundleId,
+    minimumOs,
+    ...(appVersion !== undefined ? { appVersion } : {}),
+    ...validateMacBundleVersions(shortVersion, buildVersion)
+  }
 }
 
 function assertBuildDependencies(sourcePackage) {
@@ -159,12 +203,12 @@ function assertBuildDependencies(sourcePackage) {
   }
 }
 
-function resolveOutputRoot({ sourceRoot, sourcePackage, buildQualifier }) {
+function resolveOutputRoot({ sourceRoot, sourcePackage, appVersion, buildQualifier }) {
   const qualifier = buildQualifier ?? ''
   if (qualifier && !/^[a-z0-9][a-z0-9-]{0,31}$/.test(qualifier)) {
     throw new Error('ZTOOLS_BUILD_QUALIFIER 格式无效')
   }
-  const version = sourcePackage.version
+  const version = appVersion ?? sourcePackage.version
   if (typeof version !== 'string' || !/^[0-9A-Za-z.-]+$/.test(version)) {
     throw new Error('package.json version 格式无效')
   }
@@ -610,6 +654,8 @@ export async function stageMacUniversal({
   minimumOs,
   shortVersion,
   buildVersion,
+  appVersion,
+  env = process.env,
   nativeHostMode = 'disabled',
   includeNativeHost = false,
   nativeCatalog,
@@ -631,7 +677,7 @@ export async function stageMacUniversal({
   platform = process.platform,
   sourceRoot = root,
   sourcePackage = packageJson,
-  buildQualifier = process.env.ZTOOLS_BUILD_QUALIFIER ?? '',
+  buildQualifier = env?.ZTOOLS_BUILD_QUALIFIER ?? '',
   fsApi = fs,
   build = buildElectronApplication,
   prepareCanvasSlices = ensureMacosCanvasSlices,
@@ -651,10 +697,11 @@ export async function stageMacUniversal({
   const validatedBundleId = validateAppBundleId(appBundleId)
   compareOsVersions(minimumOs, minimumOs)
   validateMacBundleVersions(shortVersion, buildVersion)
+  const effectiveAppVersion = resolveEffectiveMacAppVersion({ appVersion, env, sourcePackage })
   assertBuildDependencies(sourcePackage)
   // 在耗时的构建与 Universal 合并之前先确认图标可用
   assertMacApplicationIcon(fsApi, macApplicationIconPath(sourceRoot))
-  const outputRoot = resolveOutputRoot({ sourceRoot, sourcePackage, buildQualifier })
+  const outputRoot = resolveOutputRoot({ sourceRoot, sourcePackage, appVersion: effectiveAppVersion, buildQualifier })
   if (fsApi.existsSync(outputRoot)) {
     throw new Error(`macOS staging 输出目录已存在，请先归档后重试: ${outputRoot}`)
   }
@@ -691,7 +738,7 @@ export async function stageMacUniversal({
       minimumOs,
       shortVersion,
       buildVersion,
-      appPackageVersion: sourcePackage.version,
+      appPackageVersion: effectiveAppVersion,
       canvasSlicePaths
     })
     packagePaths = await packageApp(options)
@@ -784,10 +831,10 @@ export async function stageMacUniversal({
       throw new Error('REQUIRED_MAC_HELPER_MACHO_MISSING')
     }
   }
-  verifyPackagedAppVersion(fsApi, appBundlePath, sourcePackage.version)
+  verifyPackagedAppVersion(fsApi, appBundlePath, effectiveAppVersion)
   writeMacLocalizationResources(fsApi, appBundlePath)
   const runtimeTargetManifestPath = writeRuntimeTargetManifest(fsApi, appBundlePath, {
-    appVersion: sourcePackage.version,
+    appVersion: effectiveAppVersion,
     shortVersion,
     buildVersion,
     nativeHostMode: 'disabled'
@@ -806,6 +853,7 @@ export async function stageMacUniversal({
     audioHelperPath,
     pathAccessHelperPath,
     nativeHostMode: 'disabled',
+    appVersion: effectiveAppVersion,
     minimumOs,
     verification
   }
@@ -815,7 +863,7 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
   const platform = dependencies.platform ?? process.platform
   const stderr = dependencies.stderr ?? console.error
   if (argv.length === 1 && argv[0] === '--help') {
-    (dependencies.stdout ?? console.log)('npm run package:app:darwin:universal -- --app-bundle-id <approved ID> --minimum-os <approved OS> --short-version <approved major.minor.patch> --build-version <approved one-to-three components> (Mac NativeHost/Worker staging is blocked until pre-initializer same-object proof exists)')
+    (dependencies.stdout ?? console.log)('npm run package:app:darwin:universal -- --app-bundle-id <approved ID> --minimum-os <approved OS> --short-version <approved major.minor.patch> --build-version <approved one-to-three components> [--app-version <four-part version>] (Mac NativeHost/Worker staging is blocked until pre-initializer same-object proof exists)')
     return 0
   }
   if (platform !== 'darwin') {
@@ -824,8 +872,16 @@ export async function main(argv = process.argv.slice(2), dependencies = {}) {
   }
 
   try {
-    const { appBundleId, minimumOs, shortVersion, buildVersion } = parseArguments(argv)
-    await stageMacUniversal({ ...dependencies, appBundleId, minimumOs, shortVersion, buildVersion, platform })
+    const { appBundleId, minimumOs, shortVersion, buildVersion, appVersion } = parseArguments(argv)
+    await stageMacUniversal({
+      ...dependencies,
+      appBundleId,
+      minimumOs,
+      shortVersion,
+      buildVersion,
+      ...(appVersion !== undefined ? { appVersion } : {}),
+      platform
+    })
     return 0
   } catch (error) {
     stderr(`macOS Universal staging 失败: ${errorMessage(error)}`)

@@ -1,12 +1,16 @@
 import { List, ActionPanel, Action, Icon, showToast, Toast, Clipboard, useState, useEffect, useLocale, confirmAlert } from "@ztools/declarative-ui";
 import { t } from "./i18n.js";
-import { parseColor, rgbToOklch, generateColorSwatchSvg, getSavedPalette, saveColorToPalette, clearPalette, removeFromPalette, calculateContrast, evaluateRating, splitColorInputs, generateContrastPreviewSvg } from "./converter.js";
+import { parseColor, rgbToOklch, generateColorSwatchSvg, generateColorScale, generateCssScaleVariables, suggestAccessibleColor, pickScreenColor, isScreenRecordingPermissionError, getSavedPalette, saveColorToPalette, clearPalette, removeFromPalette, getColorHistory, saveColorHistory, clearColorHistory, calculateContrast, evaluateRating, splitColorInputs, generateContrastPreviewSvg } from "./converter.js";
 export * from "./converter.js";
 /**
- * 颜色详情面板：真实色块 + 无障碍对比度 + 配色方案
+ * 颜色详情面板：真实色块预览（SVG data URI）+ WCAG 对比度 + 50-950 色阶 + 配色方案 + CSS 变量
  */
 function colorDetailMarkdown(color) {
     const h = color.harmonies;
+    const scale = generateColorScale(color.rgb);
+    const scaleRow1 = scale.slice(0, 6).map((s) => `\`${s.step}\` ${s.hex}`).join(" · ");
+    const scaleRow2 = scale.slice(6).map((s) => `\`${s.step}\` ${s.hex}`).join(" · ");
+    const suggestedWhite = suggestAccessibleColor(color.rgb, { r: 255, g: 255, b: 255 }, 4.5);
     return [
         `![${displayHex(color)}](${generateColorSwatchSvg(color.hex8)})`,
         "",
@@ -16,18 +20,40 @@ function colorDetailMarkdown(color) {
         t("detailBlackContrast", { ratio: color.wcag.contrastOnBlack, rating: color.wcag.blackRating }),
         "",
         t("detailRecommendedText", { color: color.wcag.recommendedText === "white" ? t("colorWhite") : t("colorBlack") }),
+        ...(suggestedWhite
+            ? ["", t("detailSuggestedAA", { hex: suggestedWhite.hex, ratio: suggestedWhite.ratio })]
+            : []),
         "",
         "---",
+        "",
+        t("detailScaleTitle"),
+        "",
+        `- ${scaleRow1}`,
+        `- ${scaleRow2}`,
+        "",
+        "---",
+        "",
+        t("detailHarmonyTitle"),
         "",
         t("harmonyComplementary", { val: h.complementary }),
         t("harmonyAnalogous", { val: h.analogous.join("`, `") }),
         t("harmonyTriadic", { val: h.triadic.join("`, `") }),
-        t("harmonyMonochromatic", { val: h.monochromatic.join("` → `") })
+        t("harmonyMonochromatic", { val: h.monochromatic.join("` → `") }),
+        "",
+        "---",
+        "",
+        t("detailCssVarsTitle"),
+        "",
+        "```css",
+        generateCssScaleVariables(color, scale),
+        "```"
     ].join("\n");
 }
 function usageMarkdown() {
     return [
         t("usageTitle"),
+        "",
+        t("usageBody"),
         "",
         "- `#0A84FF`, `#0A84FF80`, `#abc`",
         "- `rgb(10, 132, 255)`, `hsl(210, 100%, 52%)`, `hsv(...)`",
@@ -47,28 +73,130 @@ function modKey() {
 function displayHex(color) {
     return color.hasAlpha ? color.hex8 : color.hex;
 }
-export function ColorPickerCommand() {
+function parseClipboardColorCandidate(raw) {
+    if (typeof raw !== "string")
+        return null;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.length > 100 || /[\r\n]/.test(trimmed))
+        return null;
+    const parsed = parseColor(trimmed);
+    return parsed.isValid ? trimmed : null;
+}
+function isAbortError(err) {
+    return err instanceof Error && err.name === "AbortError";
+}
+function isUnavailableError(err) {
+    return Boolean(err &&
+        typeof err === "object" &&
+        err.code === "SCREEN_PICKER_UNAVAILABLE");
+}
+function renderColorPickerWorkspace(autoPickOnMount) {
     useLocale();
     const [input, setInput] = useState("");
     const [palette, setPalette] = useState([]);
+    const [history, setHistory] = useState([]);
     const [loaded, setLoaded] = useState(false);
-    useEffect(() => {
-        let cancelled = false;
-        getSavedPalette()
-            .then((items) => { if (!cancelled)
-            setPalette(items); })
-            .catch((err) => showToast(Toast.Style.Failure, t("readPaletteFailed"), errorText(err)))
-            .finally(() => { if (!cancelled)
-            setLoaded(true); });
-        return () => { cancelled = true; };
-    }, []);
-    const trimmed = input.trim();
-    const color = trimmed ? parseColor(trimmed) : null;
-    const valid = Boolean(color && color.isValid);
     const copy = async (value) => {
         await Clipboard.copy(value);
         await showToast(Toast.Style.Success, t("copiedToast", { val: value }));
     };
+    const handlePickScreenColor = async () => {
+        try {
+            const picked = await pickScreenColor();
+            setInput(picked.hex);
+            try {
+                setHistory(await saveColorHistory(picked));
+            }
+            catch (histErr) {
+                await showToast(Toast.Style.Failure, t("readHistoryFailed"), errorText(histErr));
+            }
+            await Clipboard.copy(picked.hex);
+            await showToast(Toast.Style.Success, t("pickSuccessToast", { hex: picked.hex }), t("pickCoordDesc", { x: picked.x, y: picked.y }));
+        }
+        catch (err) {
+            if (isAbortError(err))
+                return;
+            if (isScreenRecordingPermissionError(err)) {
+                await showToast(Toast.Style.Failure, t("pickPermTitle"), t("pickPermMsg"));
+            }
+            else if (isUnavailableError(err)) {
+                await showToast(Toast.Style.Failure, t("pickFailedTitle"), t("pickUnavailableMsg"));
+            }
+            else {
+                await showToast(Toast.Style.Failure, t("pickFailedTitle"), errorText(err));
+            }
+        }
+    };
+    const handleReadClipboard = async () => {
+        try {
+            const text = await Clipboard.readText();
+            if (!text || !text.trim()) {
+                await showToast(Toast.Style.Failure, t("clipboardEmptyToast"));
+                return;
+            }
+            const candidate = parseClipboardColorCandidate(text);
+            if (!candidate) {
+                await showToast(Toast.Style.Failure, t("clipboardInvalidToast"));
+                return;
+            }
+            const parsed = parseColor(candidate);
+            setInput(candidate);
+            await showToast(Toast.Style.Success, t("clipboardLoadedToast", { hex: displayHex(parsed) }));
+        }
+        catch (err) {
+            await showToast(Toast.Style.Failure, t("clipboardReadFailed"), errorText(err));
+        }
+    };
+    useEffect(() => {
+        let cancelled = false;
+        Promise.all([
+            getSavedPalette()
+                .then((items) => {
+                if (!cancelled)
+                    setPalette(items);
+            })
+                .catch((err) => {
+                if (!cancelled)
+                    void showToast(Toast.Style.Failure, t("readPaletteFailed"), errorText(err));
+            }),
+            getColorHistory()
+                .then((items) => {
+                if (!cancelled)
+                    setHistory(items);
+            })
+                .catch((err) => {
+                if (!cancelled)
+                    void showToast(Toast.Style.Failure, t("readHistoryFailed"), errorText(err));
+            })
+        ]).finally(() => {
+            if (!cancelled)
+                setLoaded(true);
+        });
+        if (autoPickOnMount) {
+            void handlePickScreenColor();
+        }
+        else if (typeof Clipboard.readText === "function") {
+            Clipboard.readText()
+                .then((text) => {
+                if (cancelled)
+                    return;
+                const candidate = parseClipboardColorCandidate(text);
+                if (candidate) {
+                    setInput((prev) => (prev.trim() ? prev : candidate));
+                }
+            })
+                .catch((err) => {
+                // 启动时静默探测剪贴板，读取失败不打扰用户
+                void err;
+            });
+        }
+        return () => {
+            cancelled = true;
+        };
+    }, []);
+    const trimmed = input.trim();
+    const color = trimmed ? parseColor(trimmed) : null;
+    const valid = Boolean(color && color.isValid);
     const save = async (c) => {
         try {
             const hex = displayHex(c);
@@ -96,7 +224,7 @@ export function ColorPickerCommand() {
             await showToast(Toast.Style.Failure, t("removeFailed"), errorText(err));
         }
     };
-    const clearAll = async () => {
+    const clearAllPalette = async () => {
         if (palette.length === 0)
             return;
         const ok = await confirmAlert({
@@ -116,9 +244,30 @@ export function ColorPickerCommand() {
             await showToast(Toast.Style.Failure, t("clearFailed"), errorText(err));
         }
     };
+    const clearAllHistory = async () => {
+        if (history.length === 0)
+            return;
+        const ok = await confirmAlert({
+            title: t("clearHistoryConfirmTitle", { count: history.length }),
+            message: t("clearHistoryConfirmMsg"),
+            primaryAction: { title: t("clearHistoryConfirmBtn"), style: "destructive" },
+            dismissAction: { title: t("cancel") }
+        });
+        if (!ok)
+            return;
+        try {
+            await clearColorHistory();
+            setHistory([]);
+            await showToast(Toast.Style.Success, t("clearedHistoryToast"));
+        }
+        catch (err) {
+            await showToast(Toast.Style.Failure, t("clearHistoryFailed"), errorText(err));
+        }
+    };
     const sections = [];
     if (color && valid) {
         const oklch = rgbToOklch(color.rgb);
+        const cssScaleVars = generateCssScaleVariables(color);
         const detail = List.Item.Detail({ markdown: colorDetailMarkdown(color) });
         const formats = [
             ["hex", "HEX", color.hex],
@@ -129,24 +278,30 @@ export function ColorPickerCommand() {
             ["cmyk", "CMYK", color.cssCmyk],
             ["hex8", t("fmtHex8"), color.hex8],
             ["tailwind", t("fmtTailwind"), `bg-[${displayHex(color)}]`],
-            ["css-var", t("fmtCssVar"), color.cssVar]
+            ["css-var", t("fmtCssVar"), color.cssVar],
+            ["css-scale", t("fmtCssScaleVars"), `--color-primary-50..950 (${displayHex(color)})`]
         ];
         sections.push(List.Section({
             title: color.outOfGamut
                 ? t("sectionFormatsOutOfGamut", { hex: displayHex(color) })
                 : t("sectionFormats", { hex: displayHex(color) })
-        }, formats.map(([id, label, value]) => List.Item({
-            id: `fmt-${id}`,
-            title: value,
-            subtitle: label,
-            icon: Icon.Brush,
-            detail,
-            actions: ActionPanel({ title: label }, [
-                Action({ title: t("copyAction"), icon: Icon.CopyClipboard, onAction: () => copy(value) }),
-                Action({ title: t("saveToPaletteAction"), icon: Icon.Star, onAction: () => save(color) }),
-                Action({ title: t("pasteToActiveAction"), icon: Icon.Pencil, onAction: async () => { await Clipboard.paste(value); } })
-            ])
-        }))));
+        }, formats.map(([id, label, value]) => {
+            const copyValue = id === "css-scale" ? cssScaleVars : value;
+            return List.Item({
+                id: `fmt-${id}`,
+                title: value,
+                subtitle: label,
+                icon: Icon.Brush,
+                detail,
+                actions: ActionPanel({ title: label }, [
+                    Action({ title: t("copyAction"), icon: Icon.CopyClipboard, onAction: () => copy(copyValue) }),
+                    Action({ title: t("saveToPaletteAction"), icon: Icon.Star, onAction: () => save(color) }),
+                    Action({ title: t("copyCssScaleAction"), icon: Icon.Code, onAction: () => copy(cssScaleVars) }),
+                    Action({ title: t("pickScreenAction"), icon: Icon.Eye, onAction: handlePickScreenColor }),
+                    Action({ title: t("pasteToActiveAction"), icon: Icon.Pencil, onAction: async () => { await Clipboard.paste(copyValue); } })
+                ])
+            });
+        })));
     }
     else if (trimmed) {
         sections.push(List.Section({ title: t("sectionInvalid") }, [
@@ -155,26 +310,60 @@ export function ColorPickerCommand() {
                 title: t("invalidTitle", { input: trimmed }),
                 subtitle: t("invalidSub"),
                 icon: Icon.ExclamationMark,
-                detail: List.Item.Detail({ markdown: usageMarkdown() })
+                detail: List.Item.Detail({ markdown: usageMarkdown() }),
+                actions: ActionPanel({ title: t("sectionInvalid") }, [
+                    Action({ title: t("pickScreenAction"), icon: Icon.Eye, onAction: handlePickScreenColor }),
+                    Action({ title: t("readClipboardAction"), icon: Icon.CopyClipboard, onAction: handleReadClipboard })
+                ])
             })
         ]));
     }
-    else {
+    else if (history.length === 0 && palette.length === 0) {
         sections.push(List.Section({ title: t("sectionStart") }, [
             List.Item({
                 id: "hint",
                 title: t("hintTitle"),
                 subtitle: t("hintSub"),
                 icon: Icon.Brush,
-                detail: List.Item.Detail({ markdown: usageMarkdown() })
+                detail: List.Item.Detail({ markdown: usageMarkdown() }),
+                actions: ActionPanel({ title: t("sectionStart") }, [
+                    Action({ title: t("pickScreenAction"), icon: Icon.Eye, onAction: handlePickScreenColor }),
+                    Action({ title: t("readClipboardAction"), icon: Icon.CopyClipboard, onAction: handleReadClipboard })
+                ])
             })
         ]));
     }
     const q = trimmed.toLowerCase();
+    const historyMatches = history.filter((item) => !q || valid || item.hex.toLowerCase().includes(q));
+    if (historyMatches.length > 0) {
+        sections.push(List.Section({ title: t("sectionHistoryCount", { count: history.length }) }, historyMatches.map((item, idx) => {
+            const c = parseColor(item.hex);
+            const cssScaleVars = generateCssScaleVariables(c);
+            return List.Item({
+                id: `hist-${idx}-${item.hex.slice(1)}`,
+                title: item.hex,
+                subtitle: t("historyCoordSub", {
+                    rgb: c.hasAlpha ? c.cssRgba : c.cssRgb,
+                    x: item.x,
+                    y: item.y
+                }),
+                icon: Icon.Clock,
+                detail: List.Item.Detail({ markdown: colorDetailMarkdown(c) }),
+                actions: ActionPanel({ title: item.hex }, [
+                    Action({ title: t("copyHexAction"), icon: Icon.CopyClipboard, onAction: () => copy(item.hex) }),
+                    Action({ title: t("viewFormatsAction"), icon: Icon.Eye, onAction: () => setInput(item.hex) }),
+                    Action({ title: t("saveToPaletteAction"), icon: Icon.Star, onAction: () => save(c) }),
+                    Action({ title: t("copyCssScaleAction"), icon: Icon.Code, onAction: () => copy(cssScaleVars) }),
+                    Action({ title: t("clearHistoryAction"), icon: Icon.Trash, onAction: clearAllHistory })
+                ])
+            });
+        })));
+    }
     const paletteMatches = palette.filter((p) => !q || valid || p.hex.toLowerCase().includes(q) || p.name.toLowerCase().includes(q));
     if (paletteMatches.length > 0) {
         sections.push(List.Section({ title: t("sectionPaletteCount", { count: palette.length }) }, paletteMatches.map((item) => {
             const c = parseColor(item.hex);
+            const cssScaleVars = generateCssScaleVariables(c);
             return List.Item({
                 id: item.id,
                 title: item.hex,
@@ -185,8 +374,9 @@ export function ColorPickerCommand() {
                 actions: ActionPanel({ title: item.hex }, [
                     Action({ title: t("copyHexAction"), icon: Icon.CopyClipboard, onAction: () => copy(item.hex) }),
                     Action({ title: t("viewFormatsAction"), icon: Icon.Eye, onAction: () => setInput(item.hex) }),
+                    Action({ title: t("copyCssScaleAction"), icon: Icon.Code, onAction: () => copy(cssScaleVars) }),
                     Action({ title: t("removeFromPaletteAction"), icon: Icon.Trash, onAction: () => remove(item) }),
-                    Action({ title: t("clearPaletteAction"), icon: Icon.Trash, onAction: clearAll })
+                    Action({ title: t("clearPaletteAction"), icon: Icon.Trash, onAction: clearAllPalette })
                 ])
             });
         })));
@@ -203,31 +393,51 @@ export function ColorPickerCommand() {
         ]));
     }
     const barActions = [
-        ...(color && valid
-            ? [{ id: "save-palette", title: t("saveToPaletteAction"), style: "primary", onAction: () => void save(color) }]
-            : []),
-        ...(palette.length > 0
-            ? [{ id: "clear-palette", title: t("clearPaletteAction"), style: "secondary", onAction: () => void clearAll() }]
+        {
+            id: "pick-screen-color",
+            title: t("pickScreenAction"),
+            style: "primary",
+            onAction: () => void handlePickScreenColor()
+        },
+        {
+            id: "read-clipboard",
+            title: t("readClipboardAction"),
+            style: "secondary",
+            onAction: () => void handleReadClipboard()
+        },
+        ...(history.length > 0
+            ? [
+                {
+                    id: "clear-history",
+                    title: t("clearHistoryAction"),
+                    style: "secondary",
+                    onAction: () => void clearAllHistory()
+                }
+            ]
             : [])
     ];
+    const summaryText = color && valid
+        ? `${displayHex(color)} · ${color.hasAlpha ? color.cssRgba : color.cssRgb} · WCAG ${color.wcag.whiteRating}/${color.wcag.blackRating}`
+        : history.length > 0 || palette.length > 0
+            ? t("summaryCounts", { history: history.length, palette: palette.length })
+            : t("summaryEmpty");
     return List({
         navigationTitle: t("navTitle"),
-        // 没有可展示的颜色时不开右侧详情栏，避免整块空白
-        isShowingDetail: valid || paletteMatches.length > 0,
+        isShowingDetail: true,
         searchBarPlaceholder: t("searchPlaceholder"),
         searchText: input,
         onSearchTextChange: (val) => setInput(val),
-        ...(barActions.length > 0
-            ? {
-                filterBar: {
-                    summaryText: color && valid
-                        ? `${displayHex(color)} · ${color.hasAlpha ? color.cssRgba : color.cssRgb} · WCAG ${color.wcag.whiteRating}/${color.wcag.blackRating}`
-                        : t("sectionPaletteCount", { count: palette.length }),
-                    actions: barActions
-                }
-            }
-            : {})
+        filterBar: {
+            summaryText,
+            actions: barActions
+        }
     }, sections);
+}
+export function ColorPickerCommand() {
+    return renderColorPickerWorkspace(false);
+}
+export function PickScreenColorCommand() {
+    return renderColorPickerWorkspace(true);
 }
 function ratingLabel(rating) {
     switch (rating) {
@@ -237,7 +447,7 @@ function ratingLabel(rating) {
         default: return t("ratingFail");
     }
 }
-function contrastMarkdown(fg, bg, ratio) {
+function contrastMarkdown(fg, bg, ratio, suggested) {
     const pass = (ok) => (ok ? t("pass") : t("fail"));
     return [
         `![${displayHex(fg)} / ${displayHex(bg)}](${generateContrastPreviewSvg(fg.hex, bg.hex)})`,
@@ -248,6 +458,7 @@ function contrastMarkdown(fg, bg, ratio) {
         t("contrastBodyAAA", { status: pass(ratio >= 7) }),
         t("contrastLargeAA", { status: pass(ratio >= 3) }),
         t("contrastLargeAAA", { status: pass(ratio >= 4.5) }),
+        ...(suggested ? ["", t("contrastSuggestedMd", { hex: suggested.hex, ratio: suggested.ratio })] : []),
         "",
         ...(fg.hasAlpha || bg.hasAlpha ? [t("contrastAlphaNote"), ""] : []),
         t("contrastColorsNote", { fg: displayHex(fg), bg: displayHex(bg) })
@@ -277,15 +488,25 @@ export function ContrastCheckCommand() {
     const pairItem = (id, fg, bg, title) => {
         const ratio = calculateContrast(fg.rgb, bg.rgb);
         const ratioText = `${ratio}:1`;
+        const suggested = suggestAccessibleColor(fg.rgb, bg.rgb, 4.5);
         return List.Item({
             id,
             title,
             subtitle: t("contrastSub", { ratio: ratioText }),
             icon: Icon.Eye,
             accessories: [{ text: ratingLabel(evaluateRating(ratio)) }],
-            detail: List.Item.Detail({ markdown: contrastMarkdown(fg, bg, ratio) }),
+            detail: List.Item.Detail({ markdown: contrastMarkdown(fg, bg, ratio, suggested) }),
             actions: ActionPanel({ title }, [
                 Action({ title: t("copyContrastAction"), icon: Icon.CopyClipboard, onAction: () => copy(ratioText) }),
+                ...(suggested
+                    ? [
+                        Action({
+                            title: t("copySuggestedAction", { hex: suggested.hex }),
+                            icon: Icon.Checkmark,
+                            onAction: () => copy(suggested.hex)
+                        })
+                    ]
+                    : []),
                 Action({
                     title: t("swapColorsAction"),
                     icon: Icon.ArrowClockwise,
@@ -361,6 +582,7 @@ export function ContrastCheckCommand() {
     }, sections);
 }
 export const commands = {
+    "pick-screen-color": PickScreenColorCommand,
     "convert-color": ColorPickerCommand,
     "contrast-check": ContrastCheckCommand
 };

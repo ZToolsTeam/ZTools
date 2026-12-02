@@ -81,17 +81,30 @@ watch(keyword, (val) => {
     const path = router.resolve(target).fullPath
     pendingFilterRoute = path
     router.replace(target)
-      .catch((err) => console.warn('[Header] 更新插件市场搜索词失败:', err))
-      .finally(() => {
+      .then((failure) => {
+        if (failure && pendingFilterRoute === path) pendingFilterRoute = null
+      })
+      .catch((err) => {
         if (pendingFilterRoute === path) pendingFilterRoute = null
+        console.warn('[Header] 更新插件市场搜索词失败:', err)
+      })
+      .finally(() => {
+        // 等 route.fullPath 的 pre-flush watch 消费完当前防抖路由后再兜底清理，避免微任务竞态误关下拉框
+        nextTick(() => {
+          if (pendingFilterRoute === path) pendingFilterRoute = null
+        })
       })
   }, LIST_FILTER_DEBOUNCE_MS)
 })
 
-// 分类切换、返回历史、空结果恢复和悬浮条入口都以市场 URL 为准；离开当前页时立即收起搜索下拉浮层，避免遮挡目标页内容。
+// 分类切换、返回历史、空结果恢复和悬浮条入口都以市场 URL 为准；仅真正离开当前页/切换视图时收起搜索下拉浮层，同页输入防抖筛选保持下拉展开直到失焦。
 watch(() => route.fullPath, (path) => {
+  if (route.name === ROUTES.LIST.name && pendingFilterRoute && path === pendingFilterRoute) {
+    pendingFilterRoute = null
+    return
+  }
   searchBarRef.value?.closeDropdown?.()
-  if (route.name !== ROUTES.LIST.name || (pendingFilterRoute && path === pendingFilterRoute)) return
+  if (route.name !== ROUTES.LIST.name) return
   clearListFilterTimer()
   const routeKeyword = String(route.query?.q || '')
   if (keyword.value.trim() !== routeKeyword) keyword.value = routeKeyword
