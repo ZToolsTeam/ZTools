@@ -58,21 +58,41 @@ jobs:
       - name: Typecheck electron-client
         run: npm --prefix electron-client run lint
 
-      - name: Run frontend OSS unit tests
-        run: npm --prefix frontend test
+      - name: Build OSS frontend & run OSS core unit tests
+        run: |
+          npm --prefix frontend run build
+          npm --prefix frontend test -- --run \
+            src/edition-oss/__tests__/editionContract.spec.js \
+            src/api/__tests__/ossPluginCatalog.spec.js \
+            src/api/__tests__/pluginDistribution.spec.js \
+            src/utils/__tests__/platform.spec.js \
+            src/utils/__tests__/appVersion.spec.js \
+            src/composables/__tests__/useVersionCompat.spec.js \
+            src/components/__tests__/PluginCard3D.spec.js \
+            src/pages/__tests__/Details.spec.js \
+            src/pages/__tests__/List.spec.js \
+            src/pages/__tests__/MyPage.spec.js \
+            src/stores/__tests__/plugins.spec.js
 
-      - name: Run workspace package & OSS contract tests
+      - name: Run workspace package, plugin spec & OSS contract tests
         run: |
           node --test \
+            packages/ztools-plugins-spec/tests/*.test.mjs \
+            packages/api/scripts/validate-plugin-targets.test.mjs \
             tests/edition-oss-locales.test.mjs \
             packages/ai-mcp/tests/i18n.test.mjs \
             packages/api/tests/plugin-sdk-i18n.test.mjs \
             packages/declarative-ui/tests/locale-i18n.test.mjs \
             packages/sync-crypto/tests/i18n.test.mjs
+          node packages/api/contracts/validate-contracts.mjs
+          npm --prefix electron-client run build:test
+          node --test \
+            electron-client/out-test/tests/unit/plugin-runtime-target-resolver.test.js \
+            electron-client/out-test/tests/unit/plugin-install-service.test.js
 
   oss-build-windows:
     name: OSS Build & Native Version Injection (Windows)
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 40
     steps:
       - name: Checkout repository

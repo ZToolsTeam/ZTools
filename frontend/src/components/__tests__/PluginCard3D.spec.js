@@ -3,6 +3,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 
 import PluginCard3D from '../PluginCard3D.vue'
+import { isOnline } from '@edition'
 
 const apiMocks = vi.hoisted(() => ({
   downloadPluginUpdate: vi.fn()
@@ -46,7 +47,11 @@ describe('PluginCard3D', () => {
         hasUpdate: true,
         version: '1.0.1'
       })
-      expect(reportSpy).toHaveBeenCalledWith('plugin_update', 'plugin-1')
+      if (isOnline) {
+        expect(reportSpy).toHaveBeenCalledWith('plugin_update', 'plugin-1')
+      } else {
+        expect(reportSpy).not.toHaveBeenCalled()
+      }
       expect(wrapper.find('.card-icon-btn.update').attributes('aria-label')).toBe('更新')
       expect(wrapper.text()).not.toContain('更新')
       // 更新完成由 plugin_install_complete 事件异步驱动，不是同步 emit

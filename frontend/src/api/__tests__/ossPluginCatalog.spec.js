@@ -93,7 +93,8 @@ describe('开源版插件市场：只读 CDN 静态插件目录', () => {
       downloadUrl: entry('beta', '2.0.0').downloadUrl,
       sha256: SHA,
       checksum: SHA,
-      size: 1024
+      size: 1024,
+      targets: entry('beta', '2.0.0').targets
     })
 
     expect(await plugins.getCategories()).toEqual([
