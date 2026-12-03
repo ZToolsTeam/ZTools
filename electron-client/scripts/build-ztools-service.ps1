@@ -8,7 +8,16 @@
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-$productVersion = (Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
+# 优先读取构建期注入的 ZTOOLS_RELEASE_VERSION（四段式数字版本号），未设置时回退到 package.json
+$releaseVersionOverride = if ($null -ne $env:ZTOOLS_RELEASE_VERSION) { $env:ZTOOLS_RELEASE_VERSION.Trim() } else { '' }
+if ($releaseVersionOverride) {
+  if ($releaseVersionOverride -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+    throw "ZTOOLS_RELEASE_VERSION 必须为四段式数字版本号（如 1.3.0.4），实际: $releaseVersionOverride"
+  }
+  $productVersion = $releaseVersionOverride
+} else {
+  $productVersion = (Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
+}
 $source = Join-Path $root 'native'
 if (-not $OutputRoot) { $OutputRoot = Join-Path $root 'out\native' }
 $OutputRoot = [IO.Path]::GetFullPath($OutputRoot)
@@ -33,6 +42,7 @@ New-Item -ItemType Directory -Path $serviceOutput -Force | Out-Null
 
 # 发布构建目录严格关闭两项测试开关；测试构建目录统一同时开启两项测试开关，避免两脚本交替覆写 CMakeCache
 & $cmake -S $source -B $build -G 'Visual Studio 17 2022' -A Win32 `
+  "-DZTOOLS_PRODUCT_VERSION=$productVersion" `
   "-DZTOOLS_NATIVE_OUTPUT_DIR=$($nativeHostOutput.Replace('\', '/'))" `
   "-DZTOOLS_SERVICE_OUTPUT_DIR=$($serviceOutput.Replace('\', '/'))" `
   "-DZTOOLS_BUILD_NATIVE_TEST_FIXTURE=$manifestTests" `

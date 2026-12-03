@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import {
   createWindowsApplicationManifest,
   createWindowsPackagerOptions,
@@ -575,6 +577,28 @@ test('Windows 构建期版本注入：支持 CLI / 环境变量覆盖并仅改�
   // 4. 静态核验 CMake 与构建脚本中的显式版本注入优先契约
   const serviceCmake = fs.readFileSync(new URL('../../native/ZToolsService/CMakeLists.txt', import.meta.url), 'utf8')
   assert.match(serviceCmake, /if\(DEFINED ZTOOLS_PRODUCT_VERSION AND NOT "\$\{ZTOOLS_PRODUCT_VERSION\}" STREQUAL ""\)/)
+  const serviceBuildScript = fs.readFileSync(new URL('../../scripts/build-ztools-service.ps1', import.meta.url), 'utf8')
+  assert.match(serviceBuildScript, /\$env:ZTOOLS_RELEASE_VERSION/, 'build-ztools-service.ps1 必须优先读取 ZTOOLS_RELEASE_VERSION')
+  assert.match(serviceBuildScript, /-DZTOOLS_PRODUCT_VERSION=\$productVersion/, 'build-ztools-service.ps1 必须向 CMake 传入 ZTOOLS_PRODUCT_VERSION')
+
+  // 5. 验证 verify-artifacts.mjs 真实读取 ZTOOLS_RELEASE_VERSION（避免签名后误验 package.json 旧版本目录）
+  const verifyScriptPath = fileURLToPath(new URL('../../scripts/verify-artifacts.mjs', import.meta.url))
+  const verifyScriptSource = fs.readFileSync(verifyScriptPath, 'utf8')
+  assert.match(verifyScriptSource, /manifest\.appVersion !== effectiveVersion/, 'verify-artifacts.mjs 必须校验 manifest.appVersion === effectiveVersion')
+  assert.doesNotMatch(verifyScriptSource, /version:\s*packageJson\.version/, 'verify-artifacts.mjs 不得用 packageJson.version 校验 PE 品牌版本')
+  const probeOverride = spawnSync(process.execPath, [verifyScriptPath], {
+    env: { ...process.env, ZTOOLS_RELEASE_VERSION: '9.8.7.6', ZTOOLS_BUILD_QUALIFIER: '' },
+    encoding: 'utf8'
+  })
+  assert.notEqual(probeOverride.status, 0)
+  assert.match(probeOverride.stderr, /artifacts[\\/]9\.8\.7\.6[\\/]windows-x64/, 'verify-artifacts.mjs 必须按 ZTOOLS_RELEASE_VERSION 定位产物目录')
+  const probeInvalid = spawnSync(process.execPath, [verifyScriptPath], {
+    env: { ...process.env, ZTOOLS_RELEASE_VERSION: 'invalid-ver', ZTOOLS_BUILD_QUALIFIER: '' },
+    encoding: 'utf8'
+  })
+  assert.notEqual(probeInvalid.status, 0)
+  assert.match(probeInvalid.stderr, /四段纯数字/, 'verify-artifacts.mjs 遇到非法 ZTOOLS_RELEASE_VERSION 必须 Fail-Fast')
+
   const installerCmake = fs.readFileSync(new URL('../../../installer/cmake/product-version.cmake', import.meta.url), 'utf8')
   const explicitIdx = installerCmake.indexOf('if(DEFINED ZTOOLS_DEPLOYMENT_VERSION')
   const fallbackIdx = installerCmake.indexOf('elseif(EXISTS "${ZTOOLS_PARENT_PACKAGE_JSON}")')
