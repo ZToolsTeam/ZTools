@@ -82,7 +82,7 @@ describe('最低客户端版本（minAppVersion）', () => {
   })
 
   it('登记表的分平台版本号与 CAPABILITY_MIN_APP_VERSIONS 映射格式都合法', () => {
-    assert.equal(HOST_API_REQUIREMENTS.length, 36)
+    assert.equal(HOST_API_REQUIREMENTS.length, 49)
     for (const item of HOST_API_REQUIREMENTS) {
       assert.equal(typeof item.minAppVersion, 'object', item.api)
       for (const platform of ['windows', 'macos']) {
@@ -208,6 +208,54 @@ describe('最低客户端版本（minAppVersion）', () => {
     })
     t.after(() => removeTempDir(nonMatchingDir))
     assert.equal(resolvePluginMinAppVersion(nonMatchingDir).minAppVersion, undefined)
+  })
+
+  it('依赖 1.3.1.0 新增跨平台宿主接口与 Windows 独占回收站原语时自动要求 1.3.1.0 并按平台阻断', (t) => {
+    const dualMethods1310 = [
+      'system_cancel_shutdown',
+      'system_toggle_dark_mode',
+      'shell_open_terminal',
+      'screen_pick_color',
+      'screen_select_region',
+      'screen_capture_region',
+      'screen_pin_image',
+      'screen_close_pinned_images',
+      'hud_show',
+      'clipboard_stack_status',
+      'clipboard_stack_pop_and_paste',
+      'translator_translate_selected',
+      'translator_show_quick_popup',
+      'screenshots_thumbnail'
+    ]
+    for (const method of dualMethods1310) {
+      const dir = makePlugin({ 'dist/logic.js': `transport.call('${method}', {})` })
+      t.after(() => removeTempDir(dir))
+      assert.equal(resolvePluginMinAppVersion(dir).minAppVersion, '1.3.1.0', method)
+      assert.equal(
+        resolvePluginMinAppVersion(dir, { minAppVersion: '1.3.0.4' }).minAppVersion,
+        '1.3.1.0',
+        method
+      )
+    }
+
+    const recycleDir = makePlugin({ 'dist/logic.js': "transport.call('system_list_recycle_bin', {})" })
+    t.after(() => removeTempDir(recycleDir))
+    const winOnly = resolvePluginTargetMinAppVersions(recycleDir, {
+      targets: [{ id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'x64' }]
+    })
+    assert.equal(winOnly.targets.windows.minAppVersion, '1.3.1.0')
+    assert.deepEqual(winOnly.unsupported, [])
+
+    const dualBlocked = resolvePluginTargetMinAppVersions(recycleDir, {
+      targets: [
+        { id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any' },
+        { id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any' }
+      ]
+    })
+    assert.equal(dualBlocked.targets.windows.minAppVersion, '1.3.1.0')
+    assert.deepEqual(dualBlocked.unsupported, [
+      { platform: 'macos', targetId: 'macos-electron-any', api: 'system_recycle_bin' }
+    ])
   })
 
   it('清单与目录条目里的 minAppVersion 格式不对时报错', () => {

@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, nativeTheme, screen, webContents } from 'electron'
 import path from 'node:path'
 import type { CallerIdentity } from '../../contracts/capabilities.js'
+import { normalizeDialogFilters, type DialogFiltersInput } from '../../contracts/dialog-filters.js'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
 import type {
   PopoutHandoffParams,
@@ -128,27 +129,8 @@ export function extractPopoutKey(localUrl: string): string {
   return `route:${parsed.pathname}${hashPath}`
 }
 
-export function parseDialogFilters(value?: string): Electron.FileFilter[] | undefined {
-  if (!value) return undefined
-  const parts = value.split('|').map((item) => item.trim())
-  if (parts.length % 2 !== 0) {
-    throw new ZToolsError(errorCodes.invalidRequest, 'filters must be name/extension pairs')
-  }
-  const filters: Electron.FileFilter[] = []
-  for (let index = 0; index < parts.length; index += 2) {
-    const name = parts[index]
-    const patterns = parts[index + 1]
-    if (!name || !patterns) throw new ZToolsError(errorCodes.invalidRequest, 'filters contain an empty item')
-    const extensions = patterns.split(';').map((pattern) => {
-      const normalized = pattern.trim()
-      if (normalized === '*' || normalized === '*.*') return '*'
-      const match = /^(?:\*\.)?([A-Za-z0-9][A-Za-z0-9+_-]{0,31})$/.exec(normalized)
-      if (!match?.[1]) throw new ZToolsError(errorCodes.invalidRequest, 'Invalid file filter extension')
-      return match[1]
-    })
-    filters.push({ name, extensions: [...new Set(extensions)] })
-  }
-  return filters
+export function parseDialogFilters(value?: DialogFiltersInput): Electron.FileFilter[] | undefined {
+  return normalizeDialogFilters(value)
 }
 
 export function normalizeOpenDialogProperties(
@@ -622,6 +604,20 @@ export class WindowService {
           pluginId: handoff.pluginId, code: error instanceof ZToolsError ? error.code : 'UNKNOWN'
         })
       }
+    } else if (handoff.pluginId) {
+      try {
+        const transfer = await this.files.transferPluginGrants(caller, webContentsId, handoff.pluginId)
+        revokeGrants = transfer.revoke
+        if (transfer.transferred > 0) {
+          console.info('[popout] 自动继承插件路径授权', {
+            pluginId: handoff.pluginId, transferred: transfer.transferred
+          })
+        }
+      } catch (error) {
+        console.warn('[popout] 自动继承插件路径授权失败', {
+          pluginId: handoff.pluginId, code: error instanceof ZToolsError ? error.code : 'UNKNOWN'
+        })
+      }
     }
     return {
       rollback: () => {
@@ -701,7 +697,7 @@ export class WindowService {
       properties
     })
     if (result.canceled) return { canceled: true }
-    const fileUrls = await Promise.all(result.filePaths.map((item) => this.files.grantOpenPath(item, caller)))
+    const fileUrls = await Promise.all(result.filePaths.map((item) => this.files.grantOpenPath(item, caller, { persist: true })))
     if (result.filePaths.length === 1) {
       return {
         canceled: false,
@@ -740,7 +736,7 @@ export class WindowService {
     if (result.canceled) return { canceled: true }
     const folderPath = result.filePaths[0]
     if (!folderPath) throw new ZToolsError(errorCodes.internalError, 'Folder selection dialog did not return a path')
-    await this.files.grantFolder(folderPath, caller)
+    await this.files.grantFolder(folderPath, caller, { persist: true })
     return { canceled: false, folderPath }
   }
 

@@ -1222,7 +1222,7 @@ test('FocusService localizes default categories, HUD messages, Pomodoro notifica
     service.startSession({ mode: 'pomodoro', categoryId: 'cat-work' })
     now += 25 * 60_000
     assert.equal(service.getCurrentSession()?.title, '5 分钟短休息')
-    assert.equal(notifications.at(-1)?.title, '番茄倒数')
+    assert.equal(notifications.at(-1)?.title, '番茄专注与倒数日')
     assert.match(notifications.at(-1)?.body ?? '', /进入 5 分钟休息/)
   } finally {
     service.stop()

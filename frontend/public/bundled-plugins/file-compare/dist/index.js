@@ -64,6 +64,7 @@ export function FileCompareCommand() {
     const [left, setLeft] = usePopoutValue('left', () => emptySide(t('sideLeft')), isSide);
     const [right, setRight] = usePopoutValue('right', () => emptySide(t('sideRight')), isSide);
     const [ignoreWhitespace, setIgnoreWhitespace] = usePopoutValue('ignoreWhitespace', () => false, isFlag);
+    const [searchText, setSearchText] = useState('');
     const { push } = useNavigation();
     const leftName = displaySideName(left, 'sideLeft');
     const rightName = displaySideName(right, 'sideRight');
@@ -228,6 +229,8 @@ export function FileCompareCommand() {
     const reportActions = report
         ? [Action({ title: t('actionCopyReport'), icon: Icon.CopyClipboard, onAction: () => copyText(report, t('copiedReportToast')) })]
         : [];
+    const query = searchText.trim().toLowerCase();
+    const matchesQuery = (...parts) => !query || parts.filter((part) => part !== undefined && part !== '').join(' ').toLowerCase().includes(query);
     let sections;
     if (hasLeft !== hasRight) {
         // 只载入了一侧：主动作沿用已载入一侧的来源补另一侧，次动作换另一种来源，其余收进 ⌘K
@@ -242,70 +245,97 @@ export function FileCompareCommand() {
                 : [sourceActions[0], pickOther, pasteOther];
         const rest = sourceActions.filter((a) => !ordered.includes(a));
         const loadedLines = splitLines(loaded.text).length;
-        sections = loadedLines > MAX_DIFF_LINES
-            ? [List.Section({ title: t('sectionCannotCompare') }, [List.Item({ id: 'error', title: t('fileMaxLinesExceeded', { name: loadedName, max: MAX_DIFF_LINES }), icon: Icon.ExclamationMark, actions: ActionPanel({ title: t('panelActions') }, sourceActions) })])]
-            : [
-                List.Section({ title: t('sectionLoadedSide', { side: hasLeft ? t('sideLeft') : t('sideRight'), name: loadedName, lines: loadedLines }) }, [
-                    List.Item({
-                        id: 'need-other',
-                        title: t('needOtherSideTitle', { side: missingLabel }),
-                        subtitle: t('needOtherSideSubtitle'),
-                        icon: Icon.Document,
-                        actions: ActionPanel({ title: t('panelFillOtherSide') }, [...ordered, ...rest])
-                    })
-                ])
-            ];
+        if (loadedLines > MAX_DIFF_LINES) {
+            const errTitle = t('fileMaxLinesExceeded', { name: loadedName, max: MAX_DIFF_LINES });
+            sections = matchesQuery(errTitle)
+                ? [List.Section({ title: t('sectionCannotCompare') }, [List.Item({ id: 'error', title: errTitle, icon: Icon.ExclamationMark, actions: ActionPanel({ title: t('panelActions') }, sourceActions) })])]
+                : [];
+        }
+        else {
+            const needTitle = t('needOtherSideTitle', { side: missingLabel });
+            const needSub = t('needOtherSideSubtitle');
+            sections = matchesQuery(needTitle, needSub, loadedName)
+                ? [
+                    List.Section({ title: t('sectionLoadedSide', { side: hasLeft ? t('sideLeft') : t('sideRight'), name: loadedName, lines: loadedLines }) }, [
+                        List.Item({
+                            id: 'need-other',
+                            title: needTitle,
+                            subtitle: needSub,
+                            icon: Icon.Document,
+                            actions: ActionPanel({ title: t('panelFillOtherSide') }, [...ordered, ...rest])
+                        })
+                    ])
+                ]
+                : [];
+        }
     }
     else if (!ready) {
-        sections = [
-            List.Section({ title: t('sectionStart') }, [
-                List.Item({ id: 'start-edit', title: t('startEditTitle'), subtitle: t('startEditSubtitle'), icon: Icon.Pencil, actions: ActionPanel({ title: t('sectionStart') }, sourceActions) }),
-                List.Item({ id: 'start-file', title: t('startFileTitle'), subtitle: t('startFileSubtitle'), icon: Icon.Document, actions: ActionPanel({ title: t('sectionStart') }, [sourceActions[3], sourceActions[4], sourceActions[0]]) }),
-                List.Item({ id: 'start-clip', title: t('startClipTitle'), subtitle: t('startClipSubtitle'), icon: Icon.CopyClipboard, actions: ActionPanel({ title: t('sectionStart') }, [sourceActions[1], sourceActions[2], sourceActions[0]]) })
-            ])
-        ];
+        const startCandidates = [
+            { id: 'start-edit', title: t('startEditTitle'), subtitle: t('startEditSubtitle'), icon: Icon.Pencil, actions: ActionPanel({ title: t('sectionStart') }, sourceActions) },
+            { id: 'start-file', title: t('startFileTitle'), subtitle: t('startFileSubtitle'), icon: Icon.Document, actions: ActionPanel({ title: t('sectionStart') }, [sourceActions[3], sourceActions[4], sourceActions[0]]) },
+            { id: 'start-clip', title: t('startClipTitle'), subtitle: t('startClipSubtitle'), icon: Icon.CopyClipboard, actions: ActionPanel({ title: t('sectionStart') }, [sourceActions[1], sourceActions[2], sourceActions[0]]) }
+        ].filter((entry) => matchesQuery(entry.title, entry.subtitle));
+        sections = startCandidates.length > 0
+            ? [List.Section({ title: t('sectionStart') }, startCandidates.map((entry) => List.Item(entry)))]
+            : [];
     }
     else if (error) {
-        sections = [List.Section({ title: t('sectionCannotCompare') }, [List.Item({ id: 'error', title: error, icon: Icon.ExclamationMark, actions: ActionPanel({ title: t('panelActions') }, sourceActions) })])];
+        sections = matchesQuery(error)
+            ? [List.Section({ title: t('sectionCannotCompare') }, [List.Item({ id: 'error', title: error, icon: Icon.ExclamationMark, actions: ActionPanel({ title: t('panelActions') }, sourceActions) })])]
+            : [];
     }
     else if (result && result.identical) {
-        sections = [
-            List.Section({ title: `${leftName} ↔ ${rightName}` }, [
-                List.Item({
-                    id: 'identical',
-                    title: ignoreWhitespace ? t('identicalIgnoreWs') : left.text === right.text ? t('identicalExact') : t('identicalLineEndingOnly'),
-                    subtitle: t('totalLinesSubtitle', { count: result.leftLines }),
-                    icon: Icon.Checkmark,
-                    detail: List.Item.Detail({ markdown: ignoreWhitespace || left.text === right.text ? t('identicalDetailExact') : t('identicalDetailLineEnding') }),
-                    actions: ActionPanel({ title: t('panelActions') }, sourceActions)
-                })
-            ])
-        ];
+        const identicalTitle = ignoreWhitespace ? t('identicalIgnoreWs') : left.text === right.text ? t('identicalExact') : t('identicalLineEndingOnly');
+        const identicalSub = t('totalLinesSubtitle', { count: result.leftLines });
+        sections = matchesQuery(identicalTitle, identicalSub)
+            ? [
+                List.Section({ title: `${leftName} ↔ ${rightName}` }, [
+                    List.Item({
+                        id: 'identical',
+                        title: identicalTitle,
+                        subtitle: identicalSub,
+                        icon: Icon.Checkmark,
+                        detail: List.Item.Detail({ markdown: ignoreWhitespace || left.text === right.text ? t('identicalDetailExact') : t('identicalDetailLineEnding') }),
+                        actions: ActionPanel({ title: t('panelActions') }, sourceActions)
+                    })
+                ])
+            ]
+            : [];
     }
     else if (result) {
-        sections = [
-            List.Section({
-                title: t('diffSummarySection', {
-                    left: leftName,
-                    right: rightName,
-                    approx: result.approximate ? t('approximatePrefix') : '',
-                    removed: result.removed,
-                    added: result.added,
-                    hunks: result.hunks.length
-                })
-            }, result.hunks.map((h, i) => List.Item({
-                id: `hunk-${i}`,
-                title: t('hunkLineTitle', { line: Math.max(h.rightStart, 1) }),
-                subtitle: describeHunk(h),
-                icon: Icon.Document,
-                detail: List.Item.Detail({ markdown: hunkPreviewMarkdown(h) }),
-                actions: ActionPanel({ title: t('panelDiff') }, [
-                    ...reportActions,
-                    Action({ title: t('actionCopyHunk'), icon: Icon.CopyClipboard, onAction: () => copyText(formatHunk(h), t('copiedHunkToast')) }),
-                    ...sourceActions
-                ])
-            })))
-        ];
+        const filteredHunks = result.hunks
+            .map((h, i) => {
+            const lineNum = Math.max(h.rightStart, 1);
+            const title = t('hunkLineTitle', { line: lineNum });
+            const subtitle = describeHunk(h);
+            return { h, i, lineNum, title, subtitle };
+        })
+            .filter(({ h, lineNum, title, subtitle }) => matchesQuery(title, subtitle, lineNum, h.leftStart, h.rightStart, formatHunk(h)));
+        sections = filteredHunks.length > 0
+            ? [
+                List.Section({
+                    title: t('diffSummarySection', {
+                        left: leftName,
+                        right: rightName,
+                        approx: result.approximate ? t('approximatePrefix') : '',
+                        removed: result.removed,
+                        added: result.added,
+                        hunks: result.hunks.length
+                    })
+                }, filteredHunks.map(({ h, i, title, subtitle }) => List.Item({
+                    id: `hunk-${i}`,
+                    title,
+                    subtitle,
+                    icon: Icon.Document,
+                    detail: List.Item.Detail({ markdown: hunkPreviewMarkdown(h) }),
+                    actions: ActionPanel({ title: t('panelDiff') }, [
+                        ...reportActions,
+                        Action({ title: t('actionCopyHunk'), icon: Icon.CopyClipboard, onAction: () => copyText(formatHunk(h), t('copiedHunkToast')) }),
+                        ...sourceActions
+                    ])
+                })))
+            ]
+            : [];
     }
     else {
         sections = [];
@@ -324,6 +354,8 @@ export function FileCompareCommand() {
         ...fileInputProps,
         navigationTitle: t('navTitle'),
         isShowingDetail: Boolean(result && result.hunks.length > 0) || Boolean(result?.identical),
+        searchText,
+        onSearchTextChange: setSearchText,
         searchBarPlaceholder: result && result.hunks.length > 0
             ? t('searchPlaceholderResult', { key: actionPanelKey() })
             : t('searchPlaceholderIdle', { key: actionPanelKey() }),

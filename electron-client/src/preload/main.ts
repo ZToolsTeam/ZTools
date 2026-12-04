@@ -69,6 +69,9 @@ type PreloadMethod =
   | 'system_set_autostart'
   | 'system_get_path'
   | 'system_list_common_folders'
+  | 'system_collect_diagnostic_logs'
+  | 'filesystem_list_persisted_grants'
+  | 'filesystem_clear_persisted_grants'
   | 'system_get_file_icon'
   | 'system_read_current_folder'
   | 'system_read_current_browser_url'
@@ -99,6 +102,8 @@ type PreloadMethod =
   | 'system_get_memory_usage'
   | 'system_list_volumes'
   | 'system_get_disk_usage'
+  | 'system_list_recycle_bin'
+  | 'system_restore_recycle_item'
   | 'system_get_network_stats'
   | 'system_get_battery_status'
   | 'system_reload_hotkeys'
@@ -292,6 +297,7 @@ type PreloadMethod =
   | 'taskbar_hide'
   | 'taskbar_status'
   | 'screenshots_scan'
+  | 'screenshots_thumbnail'
   | 'screenshots_paste_latest'
   | 'screenshots_toggle_pin'
   | 'screenshots_delete'
@@ -425,6 +431,27 @@ type PreloadMethod =
   | 'tool_document_pdf_render'
   | 'tool_image_inspect'
   | 'tool_image_process'
+  | 'screen_pick_color'
+  | 'screen_select_region'
+  | 'screen_capture_region'
+  | 'screen_pin_image'
+  | 'screen_close_pinned_images'
+  | 'hud_show'
+  | 'translator_translate_selected'
+  | 'translator_get_config'
+  | 'translator_set_config'
+  | 'translator_show_quick_popup'
+  | 'clipboard_stack_status'
+  | 'clipboard_stack_toggle_recording'
+  | 'clipboard_stack_list'
+  | 'clipboard_stack_push'
+  | 'clipboard_stack_pop_and_paste'
+  | 'clipboard_stack_remove'
+  | 'clipboard_stack_clear'
+  | 'clipboard_stack_set_order'
+  | 'shell_open_terminal'
+  | 'system_cancel_shutdown'
+  | 'system_toggle_dark_mode'
 
 function nextMessageId(): string {
   sequence = (sequence + 1) % Number.MAX_SAFE_INTEGER
@@ -769,6 +796,9 @@ const bridge = Object.freeze({
       system_set_autostart: (request: unknown) => invokeMethod('system_set_autostart', request),
       system_get_path: (request: unknown) => invokeMethod('system_get_path', request),
       system_list_common_folders: (request: unknown) => invokeMethod('system_list_common_folders', request),
+      system_collect_diagnostic_logs: (request: unknown) => invokeMethod('system_collect_diagnostic_logs', request),
+      filesystem_list_persisted_grants: (request: unknown) => invokeMethod('filesystem_list_persisted_grants', request),
+      filesystem_clear_persisted_grants: (request: unknown) => invokeMethod('filesystem_clear_persisted_grants', request),
       system_get_file_icon: (request: unknown) => invokeMethod('system_get_file_icon', request),
       system_read_current_folder: (request: unknown) => invokeMethod('system_read_current_folder', request),
       system_read_current_browser_url: (request: unknown) => invokeMethod('system_read_current_browser_url', request),
@@ -799,6 +829,8 @@ const bridge = Object.freeze({
       system_get_memory_usage: (request: unknown) => invokeMethod('system_get_memory_usage', request),
       system_list_volumes: (request: unknown) => invokeMethod('system_list_volumes', request),
       system_get_disk_usage: (request: unknown) => invokeMethod('system_get_disk_usage', request),
+      system_list_recycle_bin: (request: unknown) => invokeMethod('system_list_recycle_bin', request),
+      system_restore_recycle_item: (request: unknown) => invokeMethod('system_restore_recycle_item', request),
       system_get_network_stats: (request: unknown) => invokeMethod('system_get_network_stats', request),
       system_get_battery_status: (request: unknown) => invokeMethod('system_get_battery_status', request),
       system_reload_hotkeys: (request: unknown) => invokeMethod('system_reload_hotkeys', request),
@@ -864,6 +896,7 @@ const bridge = Object.freeze({
       taskbar_hide: (request: unknown) => invokeMethod('taskbar_hide', request),
       taskbar_status: (request: unknown) => invokeMethod('taskbar_status', request),
       screenshots_scan: (request: unknown) => invokeMethod('screenshots_scan', request),
+      screenshots_thumbnail: (request: unknown) => invokeMethod('screenshots_thumbnail', request),
       screenshots_paste_latest: (request: unknown) => invokeMethod('screenshots_paste_latest', request),
       screenshots_toggle_pin: (request: unknown) => invokeMethod('screenshots_toggle_pin', request),
       screenshots_delete: (request: unknown) => invokeMethod('screenshots_delete', request),
@@ -996,7 +1029,28 @@ const bridge = Object.freeze({
       tool_document_pdf_transform: (request: unknown) => invokeMethod('tool_document_pdf_transform', request),
       tool_document_pdf_render: (request: unknown) => invokeMethod('tool_document_pdf_render', request),
       tool_image_inspect: (request: unknown) => invokeMethod('tool_image_inspect', request),
-      tool_image_process: (request: unknown) => invokeMethod('tool_image_process', request)
+      tool_image_process: (request: unknown) => invokeMethod('tool_image_process', request),
+      screen_pick_color: (request: unknown) => invokeMethod('screen_pick_color', request),
+      screen_select_region: (request: unknown) => invokeMethod('screen_select_region', request),
+      screen_capture_region: (request: unknown) => invokeMethod('screen_capture_region', request),
+      screen_pin_image: (request: unknown) => invokeMethod('screen_pin_image', request),
+      screen_close_pinned_images: (request: unknown) => invokeMethod('screen_close_pinned_images', request),
+      hud_show: (request: unknown) => invokeMethod('hud_show', request),
+      translator_translate_selected: (request: unknown) => invokeMethod('translator_translate_selected', request),
+      translator_get_config: (request: unknown) => invokeMethod('translator_get_config', request),
+      translator_set_config: (request: unknown) => invokeMethod('translator_set_config', request),
+      translator_show_quick_popup: (request: unknown) => invokeMethod('translator_show_quick_popup', request),
+      clipboard_stack_status: (request: unknown) => invokeMethod('clipboard_stack_status', request),
+      clipboard_stack_toggle_recording: (request: unknown) => invokeMethod('clipboard_stack_toggle_recording', request),
+      clipboard_stack_list: (request: unknown) => invokeMethod('clipboard_stack_list', request),
+      clipboard_stack_push: (request: unknown) => invokeMethod('clipboard_stack_push', request),
+      clipboard_stack_pop_and_paste: (request: unknown) => invokeMethod('clipboard_stack_pop_and_paste', request),
+      clipboard_stack_remove: (request: unknown) => invokeMethod('clipboard_stack_remove', request),
+      clipboard_stack_clear: (request: unknown) => invokeMethod('clipboard_stack_clear', request),
+      clipboard_stack_set_order: (request: unknown) => invokeMethod('clipboard_stack_set_order', request),
+      shell_open_terminal: (request: unknown) => invokeMethod('shell_open_terminal', request),
+      system_cancel_shutdown: (request: unknown) => invokeMethod('system_cancel_shutdown', request),
+      system_toggle_dark_mode: (request: unknown) => invokeMethod('system_toggle_dark_mode', request)
     }, referenceTransport?.methods ?? {})),
     ...(Object.keys(cancellations).length ? { cancellations } : {}),
     setMessageCallback: (callback: unknown) => {
@@ -1052,6 +1106,204 @@ if (regionToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(regionTo
       ipcRenderer.send('ztools:region-selection', { nonce: regionToken, rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } })
     },
     cancel: () => ipcRenderer.send('ztools:region-selection', { nonce: regionToken, cancel: true })
+  }))
+}
+
+// 跨平台全屏放大镜取色遮罩安全通道（独立于 WindowRegistry，靠单次 UUID nonce 校验）
+const colorPickerToken = process.argv.find(value => value.startsWith('--ztools-color-picker='))?.slice('--ztools-color-picker='.length)
+if (colorPickerToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(colorPickerToken)) {
+  contextBridge.exposeInMainWorld('__ztoolsColorPicker', Object.freeze({
+    ready: () => ipcRenderer.send('ztools:color-picker-ready', { nonce: colorPickerToken }),
+    onInit: (callback: (payload: unknown) => void) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        if (!payload || typeof payload !== 'object' || (payload as Record<string, unknown>).nonce !== colorPickerToken) return
+        callback(payload)
+      }
+      ipcRenderer.on('ztools:color-picker-init', listener)
+      return () => ipcRenderer.removeListener('ztools:color-picker-init', listener)
+    },
+    submit: (value: unknown) => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return
+      const picked = value as Record<string, unknown>
+      if (typeof picked.hex !== 'string' || !/^#[0-9A-Fa-f]{6}$/.test(picked.hex)) return
+      if (!['r', 'g', 'b'].every(k => Number.isSafeInteger(picked[k]) && Number(picked[k]) >= 0 && Number(picked[k]) <= 255)) return
+      if (!['x', 'y'].every(k => Number.isSafeInteger(picked[k]) && Math.abs(Number(picked[k])) <= 100000)) return
+      ipcRenderer.send('ztools:color-picker', {
+        nonce: colorPickerToken,
+        picked: {
+          hex: picked.hex.toUpperCase(),
+          r: picked.r,
+          g: picked.g,
+          b: picked.b,
+          x: picked.x,
+          y: picked.y
+        }
+      })
+    },
+    cancel: () => ipcRenderer.send('ztools:color-picker', { nonce: colorPickerToken, cancel: true })
+  }))
+}
+
+// 跨平台全屏冻屏交互式截图遮罩安全通道（独立于 WindowRegistry，靠单次 UUID nonce 校验）
+const screenCaptureToken = process.argv.find(value => value.startsWith('--ztools-screen-capture='))?.slice('--ztools-screen-capture='.length)
+if (screenCaptureToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(screenCaptureToken)) {
+  contextBridge.exposeInMainWorld('__ztoolsScreenCapture', Object.freeze({
+    ready: () => ipcRenderer.send('ztools:screen-capture-ready', { nonce: screenCaptureToken }),
+    onInit: (callback: (payload: unknown) => void) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        if (!payload || typeof payload !== 'object' || (payload as Record<string, unknown>).nonce !== screenCaptureToken) return
+        callback(payload)
+      }
+      ipcRenderer.on('ztools:screen-capture-init', listener)
+      return () => ipcRenderer.removeListener('ztools:screen-capture-init', listener)
+    },
+    onClearSelection: (callback: (payload: unknown) => void) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        if (!payload || typeof payload !== 'object' || (payload as Record<string, unknown>).nonce !== screenCaptureToken) return
+        callback(payload)
+      }
+      ipcRenderer.on('ztools:screen-capture-clear-selection', listener)
+      return () => ipcRenderer.removeListener('ztools:screen-capture-clear-selection', listener)
+    },
+    notifySelectionStarted: () => ipcRenderer.send('ztools:screen-capture-active-display', { nonce: screenCaptureToken }),
+    submit: (payload: unknown) => {
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return Promise.resolve({ ok: false, error: 'Invalid submit payload' })
+      }
+      const record = payload as Record<string, unknown>
+      const rect = record.rect as Record<string, unknown> | undefined
+      if (
+        !rect ||
+        typeof rect !== 'object' ||
+        Array.isArray(rect) ||
+        !['x', 'y', 'width', 'height'].every(k => Number.isSafeInteger(rect[k]) && Number(rect[k]) >= 0 && Number(rect[k]) <= 32768) ||
+        Number(rect.width) < 1 ||
+        Number(rect.height) < 1
+      ) {
+        return Promise.resolve({ ok: false, error: 'Invalid selection rectangle' })
+      }
+      const action = record.action
+      if (action !== 'confirm' && action !== 'copy' && action !== 'save-as' && action !== 'pin' && action !== 'ocr') {
+        return Promise.resolve({ ok: false, error: 'Invalid capture action' })
+      }
+      if (record.annotated !== undefined && typeof record.annotated !== 'boolean') {
+        return Promise.resolve({ ok: false, error: 'Invalid annotated flag' })
+      }
+      let pngBytes: Uint8Array | undefined
+      if (record.pngBytes !== undefined) {
+        if (record.pngBytes instanceof Uint8Array) {
+          pngBytes = record.pngBytes
+        } else if (ArrayBuffer.isView(record.pngBytes) && (record.pngBytes as Uint8Array).BYTES_PER_ELEMENT === 1) {
+          pngBytes = new Uint8Array(record.pngBytes.buffer, record.pngBytes.byteOffset, record.pngBytes.byteLength)
+        } else {
+          return Promise.resolve({ ok: false, error: 'Invalid pngBytes payload' })
+        }
+      }
+      return ipcRenderer.invoke('ztools:screen-capture-submit', {
+        nonce: screenCaptureToken,
+        rect: {
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.height
+        },
+        action,
+        annotated: record.annotated === true,
+        ...(pngBytes ? { pngBytes } : {})
+      })
+    },
+    cancel: () => ipcRenderer.send('ztools:screen-capture-cancel', { nonce: screenCaptureToken })
+  }))
+}
+
+// 跨平台贴图置顶窗（Pin to Screen）安全通道（独立于 WindowRegistry，靠单次 UUID nonce 校验）
+const pinnedImageToken = process.argv.find(value => value.startsWith('--ztools-pinned-image='))?.slice('--ztools-pinned-image='.length)
+if (pinnedImageToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(pinnedImageToken)) {
+  contextBridge.exposeInMainWorld('__ztoolsPinnedImage', Object.freeze({
+    ready: () => ipcRenderer.send('ztools:pinned-image-ready', { nonce: pinnedImageToken }),
+    onInit: (callback: (payload: unknown) => void) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        if (!payload || typeof payload !== 'object' || (payload as Record<string, unknown>).nonce !== pinnedImageToken) return
+        callback(payload)
+      }
+      ipcRenderer.on('ztools:pinned-image-init', listener)
+      return () => ipcRenderer.removeListener('ztools:pinned-image-init', listener)
+    },
+    moveBy: (dx: unknown, dy: unknown) => {
+      if (
+        typeof dx !== 'number' ||
+        typeof dy !== 'number' ||
+        !Number.isFinite(dx) ||
+        !Number.isFinite(dy) ||
+        Math.abs(dx) > 10000 ||
+        Math.abs(dy) > 10000
+      ) {
+        return
+      }
+      ipcRenderer.send('ztools:pinned-image-action', { nonce: pinnedImageToken, type: 'move-by', dx, dy })
+    },
+    setScale: (scale: unknown) => {
+      if (typeof scale !== 'number' || !Number.isFinite(scale) || scale <= 0) return
+      ipcRenderer.send('ztools:pinned-image-action', { nonce: pinnedImageToken, type: 'set-scale', scale })
+    },
+    setOpacity: (opacity: unknown) => {
+      if (typeof opacity !== 'number' || !Number.isFinite(opacity)) return
+      ipcRenderer.send('ztools:pinned-image-action', { nonce: pinnedImageToken, type: 'set-opacity', opacity })
+    },
+    copy: () => ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'copy' }),
+    saveAs: () => ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'save-as' }),
+    ocr: () => ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'ocr' }),
+    close: () => ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'close' }),
+    closeAll: () => ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'close-all' })
+  }))
+}
+
+// 轻量划词译文浮窗安全通道
+const translatePopupToken = process.argv.find(value => value.startsWith('--ztools-translate-popup='))?.slice('--ztools-translate-popup='.length)
+if (translatePopupToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(translatePopupToken)) {
+  contextBridge.exposeInMainWorld('__ztoolsTranslatePopup', Object.freeze({
+    ready: () => ipcRenderer.send('ztools:translate-popup-action', { nonce: translatePopupToken, action: 'ready' }),
+    onUpdate: (callback: (payload: unknown) => void) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        if (!payload || typeof payload !== 'object' || (payload as Record<string, unknown>).nonce !== translatePopupToken) return
+        callback(payload)
+      }
+      ipcRenderer.on('ztools:translate-popup-update', listener)
+      return () => ipcRenderer.removeListener('ztools:translate-popup-update', listener)
+    },
+    copy: (text: unknown) => {
+      if (typeof text !== 'string' || !text.trim()) return
+      ipcRenderer.send('ztools:translate-popup-action', { nonce: translatePopupToken, action: 'copy', text })
+    },
+    openFull: (text: unknown) => {
+      ipcRenderer.send('ztools:translate-popup-action', {
+        nonce: translatePopupToken,
+        action: 'open-full',
+        text: typeof text === 'string' ? text : ''
+      })
+    },
+    close: () => ipcRenderer.send('ztools:translate-popup-action', { nonce: translatePopupToken, action: 'close' })
+  }))
+}
+
+// 系统级独立 HUD 浮窗安全通道
+const hudOverlayToken = process.argv.find(value => value.startsWith('--ztools-hud-overlay='))?.slice('--ztools-hud-overlay='.length)
+if (hudOverlayToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(hudOverlayToken)) {
+  contextBridge.exposeInMainWorld('__ztoolsHudOverlay', Object.freeze({
+    onMessage: (callback: (payload: unknown) => void) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        if (!payload || typeof payload !== 'object' || (payload as Record<string, unknown>).nonce !== hudOverlayToken) return
+        callback(payload)
+      }
+      ipcRenderer.on('ztools:hud-overlay-message', listener)
+      return () => ipcRenderer.removeListener('ztools:hud-overlay-message', listener)
+    }
   }))
 }
 // Old plugin packages call these V8 bindings directly and require synchronous results.

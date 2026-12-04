@@ -6,15 +6,18 @@
  * - 换插件 / 卸载时 release：holder 有宽限期并等在途调用结束，卸载过程中插件的保存调用仍带令牌；
  * - 官方内置示例（宿主代码本体，没有 session）不走会话，保持宿主身份。
  */
-import { onBeforeUnmount, watch } from 'vue'
+import { onBeforeUnmount, toRaw, watch } from 'vue'
+import { activatePluginSessionMount, deactivatePluginSessionMount } from '../pluginSession.js'
 
 export function useDeclarativePluginSession(pluginRef, options = {}) {
   let currentHolder = null
   let releaseCurrent = null
   let generation = 0
   let removeInvalidationListener = null
+  let mountId = 0
 
   function releaseHeld() {
+    deactivatePluginSessionMount(mountId)
     removeInvalidationListener?.()
     removeInvalidationListener = null
     const release = releaseCurrent
@@ -25,7 +28,7 @@ export function useDeclarativePluginSession(pluginRef, options = {}) {
   }
 
   function hold(plugin) {
-    const holder = plugin?.session
+    const holder = plugin?.session ? toRaw(plugin.session) : null
     if (holder === currentHolder) return
     releaseHeld()
     if (!holder || typeof holder.acquire !== 'function') return
@@ -39,6 +42,7 @@ export function useDeclarativePluginSession(pluginRef, options = {}) {
       remove?.()
       return
     }
+    mountId = activatePluginSessionMount(holder, mountId)
     removeInvalidationListener = remove || null
     const myGeneration = generation
     let releasedEarly = false

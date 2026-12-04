@@ -309,7 +309,10 @@ describe('内置插件与可见性', () => {
       expect(isPluginVisible(id)).toBe(true)
       expect(isPluginVisible({ pluginId: id, author: 'ZTools Team' })).toBe(true)
     }
-    for (const id of ['process-monitor', 'screen-color-picker', 'cleaner', 'shredder']) expect(isPluginVisible(id)).toBe(true)
+    for (const id of ['process-monitor', 'ocr', 'cleaner', 'shredder']) expect(isPluginVisible(id)).toBe(true)
+    // 已合并下架的 screen-color-picker 与 flow-guard 隐藏且映射到对应替代插件
+    expect(isPluginVisible('screen-color-picker')).toBe(false)
+    expect(isPluginVisible('flow-guard')).toBe(false)
     // 只存在于旧示例实现里的插件继续隐藏
     expect(isPluginVisible('clipboard-history')).toBe(false)
     // 草稿与已下架（plugin.json 写了 draft 或 revoked）一律隐藏，且与插件市场分发两份名单不能重叠
@@ -606,7 +609,7 @@ describe('重复插件只保留一个', () => {
 
   it('[集成] 旧插件重定向自动携带对应的默认子命令 featureCode，且显式传入的 featureCode 优先', () => {
     expect(resolveBundledReplacement('dictionary')).toBe('translator')
-    expect(resolveBundledReplacementFeature('dictionary')).toBe('translate-dict')
+    expect(resolveBundledReplacementFeature('dictionary')).toBe('translate-standard')
     expect(resolveBundledReplacementFeature('dictionary', 'translate-business')).toBe('translate-business')
     expect(resolveBundledReplacement('batch-text-convert')).toBe('crypto-tool')
     expect(resolveBundledReplacementFeature('batch-text-convert')).toBe('codec-base64')

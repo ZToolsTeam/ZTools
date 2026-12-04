@@ -314,7 +314,7 @@ export default function CalculatorCommand(props) {
                         unitId: queryResult.unitSource.unitId,
                         initialValue: String(queryResult.unitSource.value)
                     }) })),
-                rmbCandidate !== undefined && (React.createElement(Action, { title: t("actionToRmb"), icon: Icon.Text, shortcut: { modifiers: ["ctrl"], key: "u" }, onAction: () => openRmb(rmbCandidate) }))) })))),
+                rmbCandidate !== undefined && (React.createElement(Action, { title: t("actionToRmb"), icon: Icon.Text, shortcut: { modifiers: ["ctrl", "shift"], key: "u" }, onAction: () => openRmb(rmbCandidate) }))) })))),
         pinnedItems.length > 0 && (React.createElement(List.Section, { title: t("sectionPinned") }, pinnedItems.map((item) => renderHistoryItem(item, true)))),
         recentItems.length > 0 && (React.createElement(List.Section, { title: t("sectionRecent") }, recentItems.slice(0, 15).map((item) => renderHistoryItem(item, false)))),
         !hasActiveResult && (React.createElement(List.Section, { title: unitOnly ? t("sectionExamplesUnit") : t("sectionExamplesAll") }, examples.map(({ idx, ...eg }) => (React.createElement(List.Item, { key: idx, id: `eg-${idx}`, title: eg.expr, subtitle: t(eg.descKey), icon: exampleIconForCategory(eg.categoryKey), 

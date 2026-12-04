@@ -150,7 +150,7 @@
         ]"
       >
         <!-- 范式三：左侧参数配置与画布工作台面板 (workbenchPanel) -->
-        <div v-if="workbenchPanelData" class="space-y-2.5 p-1">
+        <div v-if="workbenchPanelData" class="space-y-2">
           <!-- 标题与副标题分行：副标题再长也不会把标题挤成省略号；插件没写标题时不显示 -->
           <div
             v-if="workbenchPanelData.title || workbenchPanelData.subtitle"
@@ -165,12 +165,12 @@
           </div>
 
           <!-- 参数表单项列表 -->
-          <div class="space-y-1.5 bg-[var(--rc-canvas)]/40 rounded-xl p-2.5 border border-[var(--rc-border)]">
+          <div class="space-y-1 bg-[var(--rc-canvas)]/40 rounded-xl p-2 border border-[var(--rc-border)]">
             <div
               v-for="field in workbenchPanelData.fields || []"
               :key="field.id"
               :data-decl-field-id="field.id || undefined"
-              class="flex items-start justify-between gap-2 py-1 border-b border-[var(--rc-border-subtle)] last:border-b-0"
+              class="flex items-start justify-between gap-2 py-0.5 border-b border-[var(--rc-border-subtle)] last:border-b-0"
             >
               <span class="text-xs text-[var(--rc-text-secondary)] font-medium flex-shrink-0 pt-0.5">
                 {{ cleanUiText(field.label) }}
@@ -298,7 +298,11 @@
                 />
                 <span class="truncate">{{ cleanUiText(sec.title) }}</span>
               </div>
-              <span v-if="sec.subtitle" class="text-[length:var(--rc-fs-caption)] tabular-nums text-[var(--rc-text-faint)] flex-shrink-0">{{ cleanUiText(sec.subtitle) }}</span>
+              <span
+                v-if="sec.subtitle"
+                class="text-[length:var(--rc-fs-caption)] tabular-nums text-[var(--rc-text-faint)] truncate max-w-[45%]"
+                :title="cleanUiText(sec.subtitle)"
+              >{{ cleanUiText(sec.subtitle) }}</span>
             </div>
 
             <!-- Items 遍历 -->
@@ -639,13 +643,16 @@ const sections = computed(() => {
 
   for (const child of children) {
     if (child.type === "List.Section") {
+      const items = (child.children || []).filter(c => c.type === "List.Item");
+      // 过滤空分组，避免列表顶部裸露「分组 (0)」标题
+      if (items.length === 0) continue;
       list.push({
         title: child.props?.title,
         subtitle: child.props?.subtitle,
         checkable: Boolean(child.props?.checkable),
         checked: child.props?.checked ?? false,
         onCheckChange: child.props?.onCheckChange,
-        items: (child.children || []).filter(c => c.type === "List.Item")
+        items
       });
     } else if (child.type === "List.Item") {
       list.push({

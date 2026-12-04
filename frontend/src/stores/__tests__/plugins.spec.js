@@ -10,6 +10,7 @@ const apiMocks = vi.hoisted(() => ({
   getMarketPlugins: vi.fn(),
   getLocalPlugins: vi.fn(),
   getPluginDetails: vi.fn(),
+  openPlugin: vi.fn(),
   installPluginNative: vi.fn(),
   getDownloadSign: vi.fn()
 }))
@@ -18,6 +19,7 @@ vi.mock('@/api/apiserver', () => ({
   getMarketPlugins: apiMocks.getMarketPlugins,
   getLocalPlugins: apiMocks.getLocalPlugins,
   getPluginDetails: apiMocks.getPluginDetails,
+  openPlugin: apiMocks.openPlugin,
   installPluginNative: apiMocks.installPluginNative,
   getDownloadSign: apiMocks.getDownloadSign
 }))
@@ -1371,5 +1373,152 @@ describe('性能优化与快照持久化契约（markRaw / 独立快照文件 / 
 
     expect(revoke).toHaveBeenCalledTimes(2)
     warn.mockRestore()
+  })
+
+  describe('SYS-02: _applyRevocations 双向对账与本地新版/开发态副本保护', () => {
+    it('目录恢复上架（revoked !== true）时双向清理 revokedMap、恢复内存状态并通知主进程解除旧下架态，且不误伤 platform 记录', async () => {
+      const store = usePluginsStore()
+      const revoke = vi.fn().mockResolvedValue({ success: true })
+      const pluginRevokeIpc = vi.fn().mockResolvedValue({ success: true })
+      window.ztools.plugin = { revoke }
+      window.__ztoolsElectron = {
+        transport: {
+          methods: {
+            plugin_revoke: pluginRevokeIpc
+          }
+        }
+      }
+
+      store.installedSet = new Set(['recovered-tool', 'win-only-tool'])
+      store.installedPlugins = [
+        { pluginId: 'recovered-tool', version: '1.0.0', enabled: true, revoked: false },
+        { pluginId: 'win-only-tool', version: '1.0.0', enabled: true, revoked: false }
+      ]
+      // 预先存在一条平台不支持记录，不得被 _applyRevocations 误清
+      store.revokedMap = {
+        'win-only-tool': { revoked: true, kind: 'platform', reason: '仅 Windows' }
+      }
+
+      // 1. 目录首次标记下架
+      store._applyRevocations([
+        { pluginId: 'recovered-tool', version: '1.0.0', revoked: true, revokedReason: '临时维护' },
+        { pluginId: 'win-only-tool', version: '1.0.0', revoked: false }
+      ])
+      expect(store.isRevoked('recovered-tool')).toBe(true)
+      expect(store.installedPlugins.find((p) => p.pluginId === 'recovered-tool')?.enabled).toBe(false)
+      expect(store.isRevoked('win-only-tool')).toBe(true)
+      expect(store.getRevokedKind('win-only-tool')).toBe('platform')
+      expect(revoke).toHaveBeenCalledWith('recovered-tool', '临时维护')
+
+      // 2. 目录恢复上架后双向对账清理
+      store._applyRevocations([
+        { pluginId: 'recovered-tool', version: '1.0.1', revoked: false },
+        { pluginId: 'win-only-tool', version: '1.0.0', revoked: false }
+      ])
+      await Promise.resolve()
+
+      expect(store.isRevoked('recovered-tool')).toBe(false)
+      const restored = store.installedPlugins.find((p) => p.pluginId === 'recovered-tool')
+      expect(restored?.revoked).toBe(false)
+      expect(restored?.revoked_reason).toBe('')
+      expect(restored?.enabled).toBe(true)
+      expect(pluginRevokeIpc).toHaveBeenCalledWith({ pluginId: 'recovered-tool', revoked: false })
+
+      // 平台不支持记录未被误伤
+      expect(store.isRevoked('win-only-tool')).toBe(true)
+      expect(store.getRevokedKind('win-only-tool')).toBe('platform')
+
+      delete window.__ztoolsElectron
+    })
+
+    it('开发态本地副本与版本号严格高于目录旧快照的本地插件，严禁被旧快照反向标记下架或写库', () => {
+      const store = usePluginsStore()
+      const revoke = vi.fn().mockResolvedValue({ success: true })
+      window.ztools.plugin = { revoke }
+
+      store.installedSet = new Set(['dev-tool', 'newer-tool', 'stale-tool'])
+      store.installedPlugins = [
+        { pluginId: 'dev-tool', version: '1.0.0', devLocalInstalled: true, enabled: true, revoked: false },
+        { pluginId: 'newer-tool', version: '2.1.0', enabled: true, revoked: false },
+        { pluginId: 'stale-tool', version: '1.0.0', enabled: true, revoked: false }
+      ]
+
+      store._applyRevocations([
+        { pluginId: 'dev-tool', version: '1.0.0', revoked: true, revokedReason: '旧快照下架' },
+        { pluginId: 'newer-tool', version: '1.5.0', revoked: true, revokedReason: '旧版存在问题' },
+        { pluginId: 'stale-tool', version: '1.0.0', revoked: true, revokedReason: '确认下架' }
+      ])
+
+      expect(store.isRevoked('dev-tool')).toBe(false)
+      expect(store.installedPlugins.find((p) => p.pluginId === 'dev-tool')?.revoked).toBe(false)
+      expect(store.installedPlugins.find((p) => p.pluginId === 'dev-tool')?.enabled).toBe(true)
+
+      expect(store.isRevoked('newer-tool')).toBe(false)
+      expect(store.installedPlugins.find((p) => p.pluginId === 'newer-tool')?.revoked).toBe(false)
+      expect(store.installedPlugins.find((p) => p.pluginId === 'newer-tool')?.enabled).toBe(true)
+
+      expect(store.isRevoked('stale-tool')).toBe(true)
+      expect(store.installedPlugins.find((p) => p.pluginId === 'stale-tool')?.enabled).toBe(false)
+      expect(revoke).toHaveBeenCalledTimes(1)
+      expect(revoke).toHaveBeenCalledWith('stale-tool', '确认下架')
+    })
+
+    it('远端旧快照先于本地已安装列表返回时，_reconcileRevocationsWithInstalled 自动清除新版误杀标记', () => {
+      const store = usePluginsStore()
+      store._applyRevocations([
+        { pluginId: 'race-tool', version: '1.0.0', revoked: true, revokedReason: '旧快照下架' }
+      ])
+      expect(store.isRevoked('race-tool')).toBe(true)
+
+      store.installedPlugins = [
+        { pluginId: 'race-tool', version: '1.2.0', enabled: true, revoked: false }
+      ]
+      store._reconcileRevocationsWithInstalled()
+      expect(store.isRevoked('race-tool')).toBe(false)
+    })
+  })
+
+  describe('SYS-01: openPlugin 客户端版本门禁', () => {
+    it('原生插件客户端版本不满足时直接拦截抛错，不调用 apiOpenPlugin', async () => {
+      const store = usePluginsStore()
+      apiMocks.openPlugin.mockResolvedValue({ success: true })
+      compatMocks.fetchVersions.mockResolvedValue({ appVersion: '1.2.0', webVersion: '1.0.0' })
+      compatMocks.checkCompat.mockReturnValue({
+        compatible: false,
+        reason: '该插件需要 App >= 2.0.0，当前 1.2.0，请先升级客户端'
+      })
+
+      store.installedSet = new Set(['native-heavy'])
+      store.installedPlugins = [
+        { pluginId: 'native-heavy', name: '原生工具', isDeclarative: false, minAppVersion: '2.0.0' }
+      ]
+
+      await expect(store.openPlugin('native-heavy')).rejects.toThrow('2.0.0')
+      expect(apiMocks.openPlugin).not.toHaveBeenCalled()
+    })
+
+    it('声明式插件在工作台模式下版本不满足时，不写最近使用并导航到 DeclarativePage 展示升级空态', async () => {
+      const store = usePluginsStore()
+      compatMocks.fetchVersions.mockResolvedValue({ appVersion: '1.2.0', webVersion: '1.0.0' })
+      compatMocks.checkCompat.mockReturnValue({
+        compatible: false,
+        reason: '该插件需要 App >= 2.0.0，当前 1.2.0，请先升级客户端'
+      })
+      const markRecentSpy = vi.spyOn(store, 'markRecent')
+
+      store.installedSet = new Set(['decl-future'])
+      store.installedPlugins = [
+        { pluginId: 'decl-future', name: '未来声明式插件', isDeclarative: true, minAppVersion: '2.0.0' }
+      ]
+
+      const res = await store.openPlugin('decl-future')
+      expect(res).toEqual({
+        success: false,
+        code: 'VERSION_INCOMPATIBLE',
+        isDeclarative: true,
+        pluginId: 'decl-future'
+      })
+      expect(markRecentSpy).not.toHaveBeenCalled()
+    })
   })
 })

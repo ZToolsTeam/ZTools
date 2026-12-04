@@ -48,6 +48,8 @@ export interface MediaOcrHostDeps extends HostSystemCommands {
   formulaOcr: FormulaOcrPort | undefined
   /** 框选屏幕区域（macOS 与 Windows）；未提供时框选识别报不支持 */
   regionSelector: RegionSelectorPort | undefined
+  /** 冻屏交互式区域截图直出高清 PNG（无工具栏松手直出，优先于 regionSelector + captureScreenRegionToPng） */
+  captureScreenRegionDirect?: ((signal?: AbortSignal) => Promise<{ pngBuffer: Buffer; rect: ScreenRectangle } | undefined>) | undefined
   /** 截取屏幕上的一块区域（全局 DIP 坐标）保存为 PNG，返回是否真的写出了文件 */
   captureScreenRegionToPng: (rect: ScreenRectangle, outputPath: string, signal?: AbortSignal) => Promise<boolean>
   /** 读取剪贴板里的图片（PNG 字节），剪贴板没有图片时返回 undefined */
@@ -230,6 +232,7 @@ export class MediaOcrHostPluginHandler {
   readonly #localOcr: MediaOcrHostDeps['localOcr']
   readonly #formulaOcr: MediaOcrHostDeps['formulaOcr']
   readonly #regionSelector: MediaOcrHostDeps['regionSelector']
+  readonly #captureScreenRegionDirect: MediaOcrHostDeps['captureScreenRegionDirect']
   readonly #captureScreenRegionToPng: MediaOcrHostDeps['captureScreenRegionToPng']
   readonly #readClipboardImage: MediaOcrHostDeps['readClipboardImage']
   readonly #screenCapturePermission: MediaOcrHostDeps['screenCapturePermission']
@@ -251,6 +254,7 @@ export class MediaOcrHostPluginHandler {
     this.#localOcr = deps.localOcr
     this.#formulaOcr = deps.formulaOcr
     this.#regionSelector = deps.regionSelector
+    this.#captureScreenRegionDirect = deps.captureScreenRegionDirect
     this.#captureScreenRegionToPng = deps.captureScreenRegionToPng ??
       ((rect, outputPath, signal) => captureScreenRegionWithScreencapture(this.#sys, rect, outputPath, signal))
     this.#readClipboardImage = deps.readClipboardImage
@@ -352,7 +356,7 @@ export class MediaOcrHostPluginHandler {
       success: true,
       supportedLanguages: ['zh-Hans-CN', 'en-US', 'ja-JP', 'ko-KR'],
       engine: process.platform === 'win32' ? (this.#localOcr ? 'PP-OCRv5' : 'Windows.Media.Ocr') : process.platform === 'darwin' ? 'Apple Vision' : 'Tesseract-CLI',
-      regionCapture: this.#regionSelector !== undefined
+      regionCapture: this.#captureScreenRegionDirect !== undefined || this.#regionSelector !== undefined
     }
   }
 
@@ -573,7 +577,8 @@ export class MediaOcrHostPluginHandler {
   /** 用户框选屏幕区域后识别其中的文字（macOS 与 Windows）；取消框选返回 canceled，不当作失败 */
   async #captureRegionAndRecognize(params: Record<string, unknown>, caller?: CallerIdentity, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const regionSelector = this.#regionSelector
-    if ((process.platform !== 'darwin' && process.platform !== 'win32') || !regionSelector) {
+    const directCapture = this.#captureScreenRegionDirect
+    if ((process.platform !== 'darwin' && process.platform !== 'win32') || (!directCapture && !regionSelector)) {
       return { ok: false, success: false, errorCode: 'PLATFORM_NOT_SUPPORTED', error: t('hostPlugin.media.regionOcrUnsupported') }
     }
     const formula = params.mode === 'formula'
@@ -605,10 +610,25 @@ export class MediaOcrHostPluginHandler {
     }
     try {
       restoreWindow = this.#hideCallerWindow?.(caller)
-      const rect = await regionSelector.selectScreenRegion(signal)
-      if (!rect) return { ok: false, success: false, canceled: true, errorCode: 'CANCELLED', error: t('hostPlugin.media.regionCancelled') }
-      if (!(await this.#captureScreenRegionToPng(rect, capturePath, signal))) {
-        return { ok: false, success: false, errorCode: 'SCREEN_ERROR', error: t('hostPlugin.media.regionCaptureFailed') }
+      if (directCapture) {
+        // 隐窗后等待系统合成器完成窗口淡出，再冻结屏幕截取高清 PNG
+        if (restoreWindow) {
+          await new Promise(resolve => setTimeout(resolve, 160))
+        }
+        if (signal?.aborted) {
+          return { ok: false, success: false, canceled: true, errorCode: 'CANCELLED', error: t('hostPlugin.media.regionCancelled') }
+        }
+        const captured = await directCapture(signal)
+        if (!captured || captured.pngBuffer.length === 0) {
+          return { ok: false, success: false, canceled: true, errorCode: 'CANCELLED', error: t('hostPlugin.media.regionCancelled') }
+        }
+        await fs.writeFile(capturePath, captured.pngBuffer)
+      } else {
+        const rect = await regionSelector!.selectScreenRegion(signal)
+        if (!rect) return { ok: false, success: false, canceled: true, errorCode: 'CANCELLED', error: t('hostPlugin.media.regionCancelled') }
+        if (!(await this.#captureScreenRegionToPng(rect, capturePath, signal))) {
+          return { ok: false, success: false, errorCode: 'SCREEN_ERROR', error: t('hostPlugin.media.regionCaptureFailed') }
+        }
       }
       // 截图已完成，立即恢复插件窗口以便界面展示“识别中”状态，不必等 OCR 推理结束
       restoreCallerWindow()

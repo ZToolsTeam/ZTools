@@ -1,7 +1,7 @@
 {
   "id": "qr-code",
   "name": "二维码生成",
-  "version": "2.1.10",
+  "version": "2.1.11",
   "description": "输入网址或文本实时生成高清二维码，支持生成 Wi-Fi 连网二维码、复制图片与导出 PNG",
   "author": "ZTools Team",
   "entry": "dist/index.js",
@@ -33,10 +33,7 @@
     "生成二维码",
     "二维码生成",
     "网址转二维码",
-    "wifi二维码",
-    "解码二维码",
-    "识别二维码",
-    "扫一扫"
+    "生成wifi二维码"
   ],
   "features": [
     {
@@ -55,7 +52,7 @@
       "explain": "生成 Wi-Fi 扫码连网二维码",
       "mode": "view",
       "cmds": [
-        "wifi二维码",
+        "生成wifi二维码",
         "连wifi二维码",
         "无线网二维码"
       ]
@@ -80,9 +77,7 @@
         "generator",
         "qr code",
         "qr generator",
-        "wifi qr",
-        "decode qr",
-        "scan qr",
+        "generate wifi qr",
         "link to qr"
       ],
       "features": {
@@ -99,7 +94,7 @@
         "qr-wifi": {
           "explain": "Generate a scannable Wi-Fi network connection QR code",
           "cmds": [
-            "wifi qr",
+            "generate wifi qr",
             "wifi qrcode",
             "share wifi"
           ]

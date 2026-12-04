@@ -7,14 +7,14 @@ import { promisify } from 'node:util'
 import { performance } from 'node:perf_hooks'
 import { macNetworkHelperPath, readLanNeighbors } from './lan-neighbor-reader.js'
 import { LAN_LOCAL_RESPONSE } from './lan-network-provider.zh-data.js'
+import { sortByNetworkInterfacePriority } from './network-interface-priority.js'
+import { t } from '../i18n/index.js'
 import { LAN_PORTS, ipv4Text, normalizeLanMac, subnetBounds, type LanHost, type LanInterface } from '../../contracts/lan-network.js'
 
 const exec = promisify(execFile)
 // Windows 网卡名可含空格、括号与中文（“以太网 2”“vEthernet (WSL)”），只排除会破坏网卡编号的竖线、控制字符与超长名称
 const windowsNameOk = (name: string) => name.length >= 1 && name.length <= 64 && !/[|\u0000-\u001f\u007f]/.test(name)
 const macNameOk = (name: string) => /^[\w.:-]{1,64}$/.test(name) && !/^(lo|utun|awdl|llw|gif|stf|ipsec)/i.test(name)
-// Windows 默认选中顺序：真实网卡优先，虚拟交换机与 169.254 自动私有地址排后（只调整顺序，不隐藏）
-const windowsRank = (v: LanInterface) => (v.ip.startsWith('169.254.') ? 2 : 0) + (/^(vEthernet|VMware|VirtualBox)/i.test(v.name) ? 1 : 0)
 export function listLanInterfaces(source = os.networkInterfaces(), platform: string = process.platform): LanInterface[] {
   const result: LanInterface[] = [], nameOk = platform === 'win32' ? windowsNameOk : macNameOk
   for (const [name, entries] of Object.entries(source)) {
@@ -27,7 +27,11 @@ export function listLanInterfaces(source = os.networkInterfaces(), platform: str
         subnet: `${ipv4Text(bounds.first)}/${bounds.prefix}`, prefix: bounds.prefix, broadcast: bounds.prefix < 31 ? ipv4Text(bounds.last) : null })
     }
   }
-  return platform === 'win32' ? result.map((v, i) => ({ v, i })).sort((a, b) => windowsRank(a.v) - windowsRank(b.v) || a.i - b.i).map(x => x.v) : result
+  return sortByNetworkInterfacePriority(result, item => ({
+    name: item.name,
+    address: item.ip,
+    prefix: item.prefix
+  }))
 }
 export async function probeLanPing(ip: string, source: string, signal: AbortSignal): Promise<number | null> {
   try {
@@ -137,8 +141,8 @@ export async function scanLan(iface: LanInterface, addresses: string[], signal: 
   combined.throwIfAborted()
   const others = [...devices.values()].filter(host => host.ip !== iface.ip)
   if (addresses.some(ip => ip !== iface.ip)) {
-    if (!others.length) warnings.push('No ping replies or TCP port responses were received from other hosts: there may be no other online devices on the subnet, traffic may be blocked by a firewall, or system ping failed')
-    else if (!others.some(host => host.response === 'ICMP')) warnings.push('No ping replies were received: traffic may be blocked by a firewall or system ping failed; results only include devices with responding TCP ports')
+    if (!others.length) warnings.push(t('lanScanner.warning.noOtherHostResponses'))
+    else if (!others.some(host => host.response === 'ICMP')) warnings.push(t('lanScanner.warning.noPingRepliesTcpOnly'))
   }
   if (addresses.includes(iface.ip)) {
     if (!devices.has(iface.ip)) devices.set(iface.ip, { ip: iface.ip, mac: null, openPorts: [], response: LAN_LOCAL_RESPONSE, latencyMs: null })
@@ -148,8 +152,8 @@ export async function scanLan(iface: LanInterface, addresses: string[], signal: 
   try {
     const arp = await neighbors(iface, combined)
     for (const host of devices.values()) host.mac = arp.get(host.ip) ?? null
-    if (!arp.size && others.length) warnings.push('System did not provide neighbor MAC addresses; responding devices and ports are still listed, and you can enter the MAC address manually for Wake-on-LAN')
-  } catch (error) { combined.throwIfAborted(); warnings.push(`Failed to read MAC addresses: ${error instanceof Error ? error.message : String(error)}`) }
+    if (!arp.size && others.length) warnings.push(t('lanScanner.warning.neighborMacUnavailable'))
+  } catch (error) { combined.throwIfAborted(); warnings.push(t('lanScanner.warning.readMacFailed', { detail: error instanceof Error ? error.message : String(error) })) }
   return { devices: [...devices.values()].sort((a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true })).map(h => ({ ...h, openPorts: h.openPorts.sort((a, b) => a - b) })), warnings }
 }
 /** 广播地址来自真实掩码计算的 iface.broadcast；/31、/32 点对点网段没有广播地址，直接拒绝 */

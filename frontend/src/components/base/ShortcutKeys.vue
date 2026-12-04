@@ -27,6 +27,7 @@ const label = computed(() => keys.value.join(' '))
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  flex-shrink: 0;
   vertical-align: middle;
 }
 

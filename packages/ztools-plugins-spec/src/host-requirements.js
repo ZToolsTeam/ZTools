@@ -50,7 +50,20 @@ export const HOST_API_REQUIREMENTS = Object.freeze([
   Object.freeze({ api: 'tool_media_capture', minAppVersion: bothPlatforms('1.3.0.2'), pattern: /\btool_media_capture_(?:sources|start|stop|status)\b/ }),
   Object.freeze({ api: 'tool_archive', minAppVersion: bothPlatforms('1.3.0.4'), pattern: /\btool_archive_(?:list|extract|create)\b/ }),
   Object.freeze({ api: 'tool_document_pdf', minAppVersion: bothPlatforms('1.3.0.4'), pattern: /\btool_document_pdf_(?:inspect|transform|render)\b/ }),
-  Object.freeze({ api: 'tool_image', minAppVersion: bothPlatforms('1.3.0.4'), pattern: /\btool_image_(?:inspect|process)\b/ })
+  Object.freeze({ api: 'tool_image', minAppVersion: bothPlatforms('1.3.0.4'), pattern: /\btool_image_(?:inspect|process)\b/ }),
+  Object.freeze({ api: 'system_cancel_shutdown', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bsystem_cancel_shutdown\b/ }),
+  Object.freeze({ api: 'system_toggle_dark_mode', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bsystem_toggle_dark_mode\b/ }),
+  Object.freeze({ api: 'shell_open_terminal', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bshell_open_terminal\b/ }),
+  Object.freeze({ api: 'screen_pick_color', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bscreen_pick_color\b/ }),
+  Object.freeze({ api: 'screen_select_region', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bscreen_select_region\b/ }),
+  Object.freeze({ api: 'screen_capture_region', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bscreen_capture_region\b/ }),
+  Object.freeze({ api: 'screen_pin_image', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bscreen_pin_image\b/ }),
+  Object.freeze({ api: 'screen_close_pinned_images', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bscreen_close_pinned_images\b/ }),
+  Object.freeze({ api: 'hud_show', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bhud_show\b/ }),
+  Object.freeze({ api: 'clipboard_stack', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bclipboard_stack_(?:status|toggle_recording|list|push|pop_and_paste|remove|clear|set_order)\b/ }),
+  Object.freeze({ api: 'translator_interactive', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\btranslator_(?:translate_selected|get_config|show_quick_popup)\b/ }),
+  Object.freeze({ api: 'screenshots_thumbnail', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bscreenshots_thumbnail\b/ }),
+  Object.freeze({ api: 'system_recycle_bin', minAppVersion: Object.freeze({ windows: '1.3.1.0', macos: null }), pattern: /\bsystem_(?:list_recycle_bin|restore_recycle_item)\b/ })
 ])
 
 /**

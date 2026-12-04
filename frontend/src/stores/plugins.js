@@ -28,7 +28,13 @@ import {
 import { fetchVersions, checkCompat } from '@/composables/useVersionCompat'
 import { loadV2StaticCatalogList } from '@/api/pluginCatalog'
 import { formatLogArg } from '@/utils/logFormat'
-import { isPluginSupportedOnCurrentPlatform, getPluginPlatforms, getPluginPlatformLabel } from '@/utils/platform'
+import {
+  isPluginSupportedOnCurrentPlatform,
+  getPluginPlatforms,
+  getPluginPlatformLabel,
+  resolvePlatformMinAppVersion,
+  resolveRawPlatformMinAppVersion
+} from '@/utils/platform'
 import { cloudSync, pluginLifecycle, track } from '@edition'
 import {
   StoreCatalogManager,
@@ -46,6 +52,7 @@ import {
 } from '@/utils/bundledPlugins'
 import {
   isPluginVisible,
+  isDevLocalPlugin,
   resolveTargetFeatureCode,
   resolveTargetPluginId,
   setDevAllowedDraftPluginIds,
@@ -98,6 +105,54 @@ function isInstalledSupportedOverCatalog(installed, catalogVersion, devModeActiv
   if (devModeActive || installed.devLocalInstalled === true) return true
   const versionDiff = compareNumericVersions(installed.version, catalogVersion)
   return versionDiff !== null && versionDiff > 0
+}
+
+/**
+ * 判断本机已安装副本是否应豁免「目录旧快照下架标记」：
+ * - 仅当本机副本自身未标记下架（revoked !== true）时才豁免；
+ * - 开发态本地部署副本（devLocalInstalled === true）或本地版本号严格高于目录旧快照版本时，
+ *   严禁被旧快照反向标记为 revoked 并写入宿主持久化状态。
+ */
+function isInstalledExemptFromCatalogRevocation(installed, catalogVersion) {
+  if (!isPlainRecord(installed)) return false
+  if (installed.revoked === true) return false
+  if (installed.devLocalInstalled === true) return true
+  const versionDiff = compareNumericVersions(installed.version, catalogVersion)
+  return versionDiff !== null && versionDiff > 0
+}
+
+/** 判断插件元数据是否声明了非默认客户端/前端最低版本要求 */
+function hasPluginVersionConstraint(plugin) {
+  if (!isPlainRecord(plugin)) return false
+  const resolvedMinApp = resolvePlatformMinAppVersion(plugin)
+  const rawMinApp = resolveRawPlatformMinAppVersion(plugin)
+  const configuredMinApp = rawMinApp !== undefined && resolvedMinApp === undefined ? rawMinApp : resolvedMinApp
+  const hasAppReq =
+    configuredMinApp !== null &&
+    configuredMinApp !== undefined &&
+    configuredMinApp !== '' &&
+    configuredMinApp !== '1.0.0' &&
+    configuredMinApp !== '1.0.0.0'
+  const minWeb = plugin.minWebVersion
+  const hasWebReq = Boolean(minWeb && minWeb !== '1.0.0' && minWeb !== '1.0.0.0')
+  return hasAppReq || hasWebReq
+}
+
+/** 通知主进程解除已恢复插件的旧下架持久化状态 */
+function notifyHostUnrevokePlugin(pid, notifiedMap) {
+  const unrevokeFn = typeof window.ztools?.plugin?.unrevoke === 'function'
+    ? () => window.ztools.plugin.unrevoke(pid)
+    : typeof window.__ztoolsElectron?.transport?.methods?.plugin_revoke === 'function'
+      ? () => window.__ztoolsElectron.transport.methods.plugin_revoke({ pluginId: pid, revoked: false })
+      : null
+  if (!unrevokeFn || notifiedMap.get(pid) === '__unrevoked__') return
+  notifiedMap.set(pid, '__unrevoked__')
+  Promise.resolve(unrevokeFn()).catch((error) => {
+    if (notifiedMap.get(pid) === '__unrevoked__') {
+      notifiedMap.delete(pid)
+    }
+    console.warn('[plugins] 解除已恢复插件下架态失败:', pid, error)
+  })
 }
 
 function hasPluginCategory(plugin) {
@@ -1189,7 +1244,10 @@ export const usePluginsStore = defineStore('plugins', {
     },
 
     /**
-     * 识别下架插件：同步官方下架状态，禁用已装插件并阻止启动（M1-8）
+     * 双向对账下架状态（M1-8 / SYS-02）：
+     * - 目录标记下架时，保护本地更新版与开发态副本不被旧快照误杀；其余已装副本同步标记并持久化禁用；
+     * - 目录恢复上架（item.revoked !== true）时，主动清理 revokedMap（不误伤 kind === 'platform'）、
+     *   恢复内存已安装插件状态，并通知主进程解除旧的持久化下架态。
      * @param {Array} list - 插件列表
      */
     _applyRevocations(list) {
@@ -1199,38 +1257,66 @@ export const usePluginsStore = defineStore('plugins', {
         rawThis._notifiedRevokedMap = markRaw(new Map())
       }
       const notifiedMap = rawThis._notifiedRevokedMap
+      const installedById = new Map()
+      for (const p of this.installedPlugins || []) {
+        const key = normalizePluginId(p?.pluginId || p?.id)
+        if (key) installedById.set(key, p)
+      }
       let nextRevokedMap = null
       let changed = false
       let installedMutated = false
+
+      const ensureNextMap = () => {
+        if (!nextRevokedMap) {
+          nextRevokedMap = { ...this.revokedMap }
+        }
+        return nextRevokedMap
+      }
+
       for (const item of list) {
         if (!item || typeof item !== 'object') continue
         const pid = normalizePluginId(item.pluginId || item.id)
         if (!pid) continue
-        if (item.revoked) {
+        const catalogVersion = typeof item.version === 'string' ? item.version.trim() : ''
+        const found = installedById.get(pid) || null
+        const currentMap = nextRevokedMap || this.revokedMap
+        const prev = currentMap[pid]
+
+        if (item.revoked === true) {
+          // 保护本地更新版与开发态副本：本地未下架且属开发态或版本高于目录旧快照时，严禁反向标记下架或写库
+          if (found && isInstalledExemptFromCatalogRevocation(found, catalogVersion)) {
+            if (prev && prev.kind !== 'platform') {
+              delete ensureNextMap()[pid]
+              notifiedMap.delete(pid)
+              changed = true
+            }
+            continue
+          }
+
           const rawReason = item.revoked_reason || item.revokedReason || ''
           const localizedReason = getLocalizedPluginField(item, 'revokedReason')
           const reason = localizedReason || t('pluginCatalog.revokedDisabledReason')
           const itemI18n = item.i18n && typeof item.i18n === 'object' ? item.i18n : null
-          const currentMap = nextRevokedMap || this.revokedMap
-          const prev = currentMap[pid]
-          if (!prev || prev.reason !== reason || prev.rawReason !== rawReason || prev.i18n !== itemI18n) {
-            if (!nextRevokedMap) {
-              nextRevokedMap = { ...this.revokedMap }
-            }
-            nextRevokedMap[pid] = {
+          if (
+            !prev ||
+            prev.kind === 'platform' ||
+            prev.reason !== reason ||
+            prev.rawReason !== rawReason ||
+            prev.i18n !== itemI18n ||
+            (catalogVersion && prev.catalogVersion !== catalogVersion)
+          ) {
+            ensureNextMap()[pid] = {
               revoked: true,
               reason,
               ...(rawReason ? { rawReason } : {}),
               ...(itemI18n ? { i18n: itemI18n } : {}),
+              ...(catalogVersion ? { catalogVersion } : {}),
               isDefault: !localizedReason
             }
             changed = true
           }
           // 若已在本地安装，立即标记下架原因；非测试模式下置为禁用并阻止启动
-          if (this.installedSet.has(pid)) {
-            const found = (this.installedPlugins || []).find(
-              (p) => normalizePluginId(p.pluginId || p.id) === pid
-            )
+          if (this.installedSet.has(pid) || found) {
             if (found) {
               const targetReason = rawReason || reason
               const shouldDisable = !this.devAllowRevoked
@@ -1263,6 +1349,34 @@ export const usePluginsStore = defineStore('plugins', {
                 console.warn('[plugins] 禁用已下架插件失败:', pid, error)
               })
             }
+          }
+        } else {
+          // 双向对账：目录中该插件已非下架状态，清理旧的官方下架标记（不误伤 kind === 'platform'）
+          let hadOfficialRevocation = false
+          if (prev && prev.kind !== 'platform') {
+            delete ensureNextMap()[pid]
+            changed = true
+            hadOfficialRevocation = true
+          }
+          if (found) {
+            const wasInstalledRevoked = Boolean(found.revoked || found.revoked_reason || found.revokedReason)
+            if (wasInstalledRevoked) {
+              found.revoked = false
+              found.revoked_reason = ''
+              if (Object.prototype.hasOwnProperty.call(found, 'revokedReason')) {
+                found.revokedReason = ''
+              }
+              if (found.enabled === false) {
+                found.enabled = true
+              }
+              installedMutated = true
+              hadOfficialRevocation = true
+            }
+          }
+          if (hadOfficialRevocation && (this.installedSet.has(pid) || found)) {
+            notifyHostUnrevokePlugin(pid, notifiedMap)
+          } else if (hadOfficialRevocation) {
+            notifiedMap.delete(pid)
           }
         }
       }
@@ -1387,6 +1501,34 @@ export const usePluginsStore = defineStore('plugins', {
           const { platformUnsupported: _ignored, catalogVersion: _ignoredVer, ...rest } = entry
           next[pid] = rest
         }
+      }
+      if (next) {
+        this.revokedMap = next
+      }
+    },
+
+    /**
+     * 本地已安装插件列表刷新后，对内存中的下架标记进行对账校准：
+     * 消除「远端旧目录快照先于 fetchInstalledPlugins 返回」导致本地新版/开发态副本被误杀。
+     */
+    _reconcileRevocationsWithInstalled() {
+      const currentMap = this.revokedMap
+      if (!currentMap || typeof currentMap !== 'object') return
+      const installedById = new Map()
+      for (const plugin of this.installedPlugins || []) {
+        const pid = normalizePluginId(plugin?.pluginId || plugin?.id)
+        if (pid) installedById.set(pid, plugin)
+      }
+      if (installedById.size === 0) return
+
+      let next = null
+      for (const [pid, entry] of Object.entries(currentMap)) {
+        if (!entry || !entry.revoked || entry.kind === 'platform') continue
+        const installed = installedById.get(pid)
+        if (!installed) continue
+        if (!isInstalledExemptFromCatalogRevocation(installed, entry.catalogVersion)) continue
+        if (!next) next = { ...currentMap }
+        delete next[pid]
       }
       if (next) {
         this.revokedMap = next
@@ -1571,8 +1713,9 @@ export const usePluginsStore = defineStore('plugins', {
           return timeB - timeA
         })
 
-        // 对账清理可能因「远端旧目录先于本地列表返回」产生的平台误杀标记
+        // 对账清理可能因「远端旧目录先于本地列表返回」产生的平台与下架误杀标记
         this._reconcilePlatformSupportWithInstalled()
+        this._reconcileRevocationsWithInstalled()
 
         // 用市场数据补充远程 icon URL，并检测图标是否需要更新
         this._patchInstalledIcons()
@@ -1793,8 +1936,31 @@ export const usePluginsStore = defineStore('plugins', {
               catalogMatch.entry.trim().toLowerCase().endsWith('.js'))
         )
 
+        // 客户端版本运行门禁（SYS-01）：随客户端内置的官方插件天生兼容；其余插件校验版本要求
+        let versionCompatBlocked = false
+        const isBundledSelf = isBundledPlugin(normalizedId) && !isDevLocalPlugin(normalizedId)
+        if (!isBundledSelf && isPlainRecord(targetPlugin) && hasPluginVersionConstraint(targetPlugin)) {
+          const ver = await fetchVersions()
+          const compat = checkCompat(targetPlugin, ver.appVersion, ver.webVersion)
+          if (!compat.compatible) {
+            const isLauncherMode =
+              typeof window !== 'undefined' &&
+              typeof window.__ztoolsOpenLauncherDeclarative === 'function'
+            if (!isDeclarativePlugin || isLauncherMode || !router) {
+              throw new Error(compat.reason || t('pluginsStore.versionIncompatible'))
+            }
+            versionCompatBlocked = true
+          }
+        }
+
         // 1. 若为官方标杆或已安装 V2 (.js) 声明式应用：直接路由或唤起声明式运行时
         if (isDeclarativePlugin) {
+          if (versionCompatBlocked) {
+            // 不记入最近使用，直接进入 DeclarativePage 展示结构化升级提示与“前往检查更新”按钮
+            await router.push(routeUtils.toDeclarative(normalizedId, featureCode ? { feature: featureCode } : {}))
+            return { success: false, code: 'VERSION_INCOMPATIBLE', isDeclarative: true, pluginId: normalizedId }
+          }
+
           await this.markRecent(normalizedId)
 
           // 悬浮启动器模式嗅探

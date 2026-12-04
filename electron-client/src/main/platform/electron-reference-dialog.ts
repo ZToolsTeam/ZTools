@@ -1,6 +1,7 @@
 import { dialog, type BrowserWindow } from 'electron'
 import fs from 'node:fs/promises'
 import type { CallerIdentity } from '../../contracts/capabilities.js'
+import type { DialogFiltersInput } from '../../contracts/dialog-filters.js'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
 import { t } from '../i18n/index.js'
 import type { ReferenceDialogProvider } from '../services/path-reference-dialogs.js'
@@ -12,7 +13,7 @@ interface DialogDependencies {
 
 /** Reuse WindowService's existing trusted window/filter/property policies at the native UI boundary. */
 export function createElectronReferenceDialogProvider(resolveWindow: (caller: CallerIdentity) => BrowserWindow,
-  parseFilters: (value?: string) => Electron.FileFilter[] | undefined,
+  parseFilters: (value?: DialogFiltersInput) => Electron.FileFilter[] | undefined,
   normalizeProperties: (value?: string[]) => NonNullable<Electron.OpenDialogOptions['properties']>, dependencies: DialogDependencies = {}): ReferenceDialogProvider {
   return {
     async select(mode, options, caller) {

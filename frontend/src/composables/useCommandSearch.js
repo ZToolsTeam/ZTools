@@ -831,6 +831,30 @@ const APPLICATION_REFRESH_INTERVAL_MS = 5000
 const APPLICATION_GRANT_REFRESH_MS = 10 * 60 * 1000
 const APPLICATION_ICON_BATCH = 24
 const MAX_APPLICATION_ICON_CACHE = 512
+/** 原生图标读取失败后的重试冷却时长（30 秒） */
+const ICON_RETRY_COOLDOWN_MS = 30_000
+
+/**
+ * 严格校验是否为携带有效 base64 载荷的图片 Data URL（拦截如 'data:image/png;base64,' 的空载荷）
+ */
+export function isValidImageDataUrl(value) {
+  return (
+    typeof value === 'string' &&
+    /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon|svg\+xml);base64,[A-Za-z0-9+/]{4,}={0,2}$/i.test(value)
+  )
+}
+
+/**
+ * 判断条目是否支持通过宿主 getFileIcon 拉取原生图标（已安装应用或普通 .exe / .lnk 文件）
+ */
+function supportsNativeFileIcon(item) {
+  return (
+    item?.available !== false &&
+    Boolean(item?.path) &&
+    (item.isApplication === true ||
+      (item.type === 'file' && !item.isDir && /\.(exe|lnk)$/i.test(String(item.fileName || item.name || item.path))))
+  )
+}
 
 const USER_PRIORITY_DIR_RE = /(?:^|[\\/])(?:Desktop|Documents|Downloads|桌面|文档|下载)(?:[\\/]|$)/i
 const SYSTEM_NOISE_DIR_RE = /(?:^|[\\/])(?:node_modules|\.git|AppData|Library[\\/]Caches)(?:[\\/]|$)/i
@@ -857,12 +881,23 @@ function dedupeInstalledApps(apps, ownerItems) {
   if (!apps.length || !ownerItems.length) return { apps, aliases }
   const byName = new Map()
   for (const owner of ownerItems) {
-    const name = normalizeAppName(owner.name)
-    if (name && !byName.has(name)) byName.set(name, owner.key)
+    const ownerNames = [owner.name, ...(Array.isArray(owner.altNames) ? owner.altNames : [])]
+    for (const rawName of ownerNames) {
+      const name = normalizeAppName(rawName)
+      if (name && !byName.has(name)) byName.set(name, owner.key)
+    }
   }
   const kept = []
   for (const app of apps) {
-    const ownerKey = byName.get(normalizeAppName(app.name))
+    const appNames = [app.name, ...(Array.isArray(app.altNames) ? app.altNames : [])]
+    let ownerKey = ''
+    for (const rawName of appNames) {
+      const matched = byName.get(normalizeAppName(rawName))
+      if (matched) {
+        ownerKey = matched
+        break
+      }
+    }
     if (!ownerKey) {
       kept.push(app)
       continue
@@ -1313,8 +1348,12 @@ function restorePinnedEntryRecord(record, ctx) {
       const fileName = entry.path.split(/[\\/]/).filter(Boolean).pop() || entry.path
       const displayName = entry.name || matchedApp?.name || fileName
       const parentPath = entry.path.replace(/[\\/][^\\/]+$/, '')
-      const cachedIcon = entry.isApplication && available ? (resolvedApplicationIcons.get(entry.path) || '') : ''
-      const icon = record.iconUrl || matchedApp?.icon || cachedIcon
+      const supportsNative = entry.isApplication || (!entry.isDir && /\.(exe|lnk)$/i.test(fileName || entry.path))
+      const cachedIcon = supportsNative && available ? (resolvedApplicationIcons.get(entry.path) || '') : ''
+      const validRecordIcon = isValidImageDataUrl(record.iconUrl) || /^(https?:|ztools:)/i.test(String(record.iconUrl || ''))
+        ? record.iconUrl
+        : ''
+      const icon = validRecordIcon || matchedApp?.icon || cachedIcon
       const kindLabel = entry.isApplication ? t('launcher.badges.app') : entry.isDir ? t('launcher.badges.folder') : t('launcher.badges.file')
       return {
         ...(matchedApp || {}),
@@ -1373,9 +1412,34 @@ export function useCommandSearch(options = {}) {
   const pinnedEntries = ref([])
   const hasStructuredPinnedEntries = ref(false)
   const iconVersion = ref(0)
+  const failedIconVersion = ref(0)
   const applicationIcons = new Map()
   const resolvedApplicationIcons = new Map()
-  const failedIconPaths = new Set()
+  // 记录各路径图标拉取失败的时间戳，冷却期过后允许重新尝试
+  const failedIconPaths = new Map()
+
+  /** 判断指定路径当前是否仍在失败重试冷却期内；已过冷却期自动清理记录 */
+  function isIconFetchCoolingDown(filePath) {
+    if (!filePath) return false
+    const failedAt = failedIconPaths.get(filePath)
+    if (typeof failedAt !== 'number') return false
+    if (Date.now() - failedAt < ICON_RETRY_COOLDOWN_MS) return true
+    failedIconPaths.delete(filePath)
+    return false
+  }
+
+  /** 将已缓存的有效原生图标合并到条目中，若发生变化返回新对象以驱动视图响应 */
+  function mergeResolvedIcon(item) {
+    if (!item || typeof item !== 'object' || !item.path) return item
+    const cachedIcon = resolvedApplicationIcons.get(item.path) || (isValidImageDataUrl(item.icon) ? item.icon : '')
+    if (cachedIcon) {
+      return item.icon === cachedIcon ? item : { ...item, icon: cachedIcon }
+    }
+    if (item.icon && !isValidImageDataUrl(item.icon)) {
+      return { ...item, icon: '' }
+    }
+    return item
+  }
 
   let searchRequestId = 0
   let fileSearchDebounceTimer = null
@@ -1659,10 +1723,18 @@ export function useCommandSearch(options = {}) {
         const previousIcons = new Map(applicationResults.value.map((item) => [item.path, item.icon]))
         applicationResults.value = data.files
           .filter((f) => isFileRecord(f) && f.kind === 'application')
-          .map((f) => Object.assign(toFileItem(f), { icon: previousIcons.get(f.path) || '' }))
+          .map((f) => {
+            const preserved = resolvedApplicationIcons.get(f.path) || previousIcons.get(f.path) || ''
+            return Object.assign(toFileItem(f), { icon: isValidImageDataUrl(preserved) ? preserved : '' })
+          })
         applicationsAvailable.value = true
         applicationsLoadedAt = Date.now()
-        failedIconPaths.clear()
+        if (failedIconPaths.size > 0) {
+          failedIconPaths.clear()
+          failedIconVersion.value++
+        } else {
+          failedIconPaths.clear()
+        }
       } catch (err) {
         console.warn('[useCommandSearch] 读取程序列表失败:', err)
       } finally {
@@ -1704,7 +1776,7 @@ export function useCommandSearch(options = {}) {
       fileSearchDegraded.value = data?.degraded === true
       fileResults.value = rawFiles
         .filter(isFileRecord)
-        .map((f) => withPinState(toFileItem(f), pinnedKeySet.value))
+        .map((f) => withPinState(mergeResolvedIcon(toFileItem(f)), pinnedKeySet.value))
     } catch (err) {
       if (currentReq === searchRequestId) {
         fileResults.value = []
@@ -1721,12 +1793,27 @@ export function useCommandSearch(options = {}) {
   async function loadApplicationIcons(items) {
     const api = typeof window !== 'undefined' ? window.ztools?.sys : null
     if (!api?.getFileIcon) return
-    const targets = items.filter(
-      (item) => item?.isApplication && item.available !== false && !item.icon && item.path && !failedIconPaths.has(item.path)
-    )
-    if (targets.length === 0) return
+    const uniqueTargets = []
+    const seenPaths = new Set()
+    for (const item of items) {
+      if (
+        !supportsNativeFileIcon(item) ||
+        isValidImageDataUrl(item.icon) ||
+        isIconFetchCoolingDown(item.path) ||
+        seenPaths.has(item.path)
+      ) {
+        continue
+      }
+      seenPaths.add(item.path)
+      uniqueTargets.push(item)
+    }
+    if (uniqueTargets.length === 0) return
+
     let updated = false
-    await Promise.all(targets.map(async (item) => {
+    let failedChanged = false
+    const resolvedUpdates = new Map()
+
+    await Promise.all(uniqueTargets.map(async (item) => {
       try {
         let pending = applicationIcons.get(item.path)
         if (!pending) {
@@ -1736,24 +1823,63 @@ export function useCommandSearch(options = {}) {
         }
         const icon = await pending
         if (disposed) return
-        if (typeof icon === 'string' && icon.startsWith('data:image/')) {
-          item.icon = icon
+        if (isValidImageDataUrl(icon)) {
           if (resolvedApplicationIcons.size >= MAX_APPLICATION_ICON_CACHE) {
             resolvedApplicationIcons.delete(resolvedApplicationIcons.keys().next().value)
           }
           resolvedApplicationIcons.set(item.path, icon)
+          resolvedUpdates.set(item.path, icon)
           updated = true
         } else {
-          failedIconPaths.add(item.path)
+          // 拦截空 base64 等无效返回值：移除 pending 缓存并进入冷却期
+          applicationIcons.delete(item.path)
+          failedIconPaths.set(item.path, Date.now())
+          failedChanged = true
         }
       } catch (error) {
         applicationIcons.delete(item.path)
-        failedIconPaths.add(item.path)
+        failedIconPaths.set(item.path, Date.now())
+        failedChanged = true
         console.warn('[useCommandSearch] 应用图标读取失败:', error)
       }
     }))
+
+    if (!disposed && resolvedUpdates.size > 0) {
+      if (applicationResults.value.length > 0) {
+        let appListChanged = false
+        const nextApps = applicationResults.value.map((app) => {
+          const nextIcon = resolvedUpdates.get(app.path)
+          if (nextIcon && app.icon !== nextIcon) {
+            appListChanged = true
+            return { ...app, icon: nextIcon }
+          }
+          return app
+        })
+        if (appListChanged) {
+          applicationResults.value = nextApps
+        }
+      }
+      if (fileResults.value.length > 0) {
+        let fileListChanged = false
+        const nextFiles = fileResults.value.map((fileItem) => {
+          const nextIcon = resolvedUpdates.get(fileItem.path)
+          if (nextIcon && fileItem.icon !== nextIcon) {
+            fileListChanged = true
+            return { ...fileItem, icon: nextIcon }
+          }
+          return fileItem
+        })
+        if (fileListChanged) {
+          fileResults.value = nextFiles
+        }
+      }
+    }
+
     if (!disposed && updated) {
       iconVersion.value++
+    }
+    if (!disposed && failedChanged) {
+      failedIconVersion.value++
     }
   }
 
@@ -1926,6 +2052,7 @@ export function useCommandSearch(options = {}) {
           panelItemType: 'system_tool',
           name: String(item.name || rawId),
           title: String(item.name || rawId),
+          altNames: Array.isArray(item.altNames) ? item.altNames : [],
           description: String(item.description || t('launcher.systemToolDefaultDesc')),
           subtitle: String(item.description || t('launcher.systemToolDefaultDesc')),
           icon: String(item.iconUrl || ''),
@@ -1946,16 +2073,22 @@ export function useCommandSearch(options = {}) {
       .map((item) => withPinState(item, pinKeys))
   })
 
-  /** 已安装程序：去掉与系统工具同名的那一份，并独立染色 */
+  /** 已安装程序：去掉与系统工具同名的那一份，并独立染色；随 iconVersion 响应最新解析图标 */
   const installedApps = computed(() => {
     void i18n.global.locale.value
+    void iconVersion.value
     const deduped = dedupeInstalledApps(
       applicationsAvailable.value ? applicationResults.value : [],
       panelSystemToolItems.value
     )
     const pinKeys = pinnedKeySet.value
     return {
-      apps: deduped.apps.map((app) => withPinState(localizeFileItem(app), pinKeys)),
+      apps: deduped.apps.map((app) => {
+        const cachedIcon = resolvedApplicationIcons.get(app.path) || app.icon || ''
+        const nextIcon = isValidImageDataUrl(cachedIcon) ? cachedIcon : ''
+        const withIcon = app.icon === nextIcon ? app : { ...app, icon: nextIcon }
+        return withPinState(localizeFileItem(withIcon), pinKeys)
+      }),
       aliases: deduped.aliases
     }
   })
@@ -2014,6 +2147,7 @@ export function useCommandSearch(options = {}) {
   const ranking = computed(() => {
     void i18n.global.locale.value
     void frecencyVersion.value
+    void iconVersion.value
     const rawQuery = query.value
     const q = normalizeSearchQuery(rawQuery)
     const frecencyMap = getFrecencySnapshot()
@@ -2052,7 +2186,7 @@ export function useCommandSearch(options = {}) {
         ({ apps, aliases } = installedApps.value)
       } else {
         const pending = dedupeInstalledApps(buildPendingApplicationItems(frecencyMap), appOwners)
-        apps = pending.apps.map((app) => withPinState(app, pinKeys))
+        apps = pending.apps.map((app) => withPinState(mergeResolvedIcon(app), pinKeys))
         aliases = pending.aliases
       }
       const usedSystemApps = apps.filter((app) => Boolean(frecencyMap[app.key]))
@@ -2108,7 +2242,7 @@ export function useCommandSearch(options = {}) {
       ({ apps: matchedApps, aliases } = installedApps.value)
     } else {
       const legacyApps = dedupeInstalledApps(rawApps, appOwners)
-      matchedApps = legacyApps.apps.map((app) => withPinState(app, pinKeys))
+      matchedApps = legacyApps.apps.map((app) => withPinState(mergeResolvedIcon(app), pinKeys))
       aliases = legacyApps.aliases
     }
 
@@ -2179,7 +2313,7 @@ export function useCommandSearch(options = {}) {
     return {
       commands: [...prefixItems, ...commands],
       top: [...prefixItems, ...ranked],
-      files: fileEntries.map((entry) => withPinState(localizeFileItem(entry.item), pinKeys)),
+      files: fileEntries.map((entry) => withPinState(localizeFileItem(mergeResolvedIcon(entry.item)), pinKeys)),
       ranges
     }
   })
@@ -2198,15 +2332,18 @@ export function useCommandSearch(options = {}) {
     return splitHighlightParts(text, item?.key ? ranking.value.ranges.get(item.key) : null)
   }
 
-  // 排在前面的程序按需取图标（主进程有缓存），取不到的本次不再重试
+  // 排在前面的应用与 .exe/.lnk 文件按需取原生图标（主进程有缓存），失败后进入 30s 冷却期
   watch(
-    () => [
-      ...filteredItems.value.slice(0, APPLICATION_ICON_BATCH),
-      ...pinnedItems.value
-    ]
-      .filter((item) => item?.isApplication && item.available !== false && !item.icon && item.path && !failedIconPaths.has(item.path))
-      .map((item) => item.path)
-      .join('\n'),
+    () => {
+      void failedIconVersion.value
+      return [
+        ...filteredItems.value.slice(0, APPLICATION_ICON_BATCH),
+        ...pinnedItems.value
+      ]
+        .filter((item) => supportsNativeFileIcon(item) && !isValidImageDataUrl(item.icon) && !isIconFetchCoolingDown(item.path))
+        .map((item) => item.path)
+        .join('\n')
+    },
     (pending) => {
       if (pending) {
         void loadApplicationIcons([

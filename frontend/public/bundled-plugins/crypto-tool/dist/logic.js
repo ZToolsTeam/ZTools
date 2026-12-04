@@ -133,7 +133,7 @@ export function matchClipboardChecksum(fileHash, clipboardText) {
     };
 }
 /**
- * 读取本地文件真实字节计算哈希摘要（优先流式 filesystem_hash_file，回退 filesystem_read_file / filesearch_sha256），绝不将路径字符串当文本计算
+ * 读取本地文件真实字节计算哈希摘要（优先 filesystem_read_file，回退 filesearch_sha256），绝不将路径字符串当文本计算
  */
 export async function calculateFileHash(filePath) {
     const s = cryptoLogicStrings();
@@ -143,40 +143,6 @@ export async function calculateFileHash(filePath) {
     }
     const fileName = normalizedPath.split(/[\\/]/).filter(Boolean).pop() || normalizedPath;
     let readError;
-    try {
-        const streamData = await callHostMethod("filesystem_hash_file", {
-            path: normalizedPath,
-            algorithms: ["md5", "sha1", "sha256", "sha512"]
-        });
-        if (isRecord(streamData) && typeof streamData.sha256 === "string" && /^[0-9a-f]{64}$/i.test(streamData.sha256.trim())) {
-            const md5 = typeof streamData.md5 === "string" && /^[0-9a-f]{32}$/i.test(streamData.md5.trim())
-                ? streamData.md5.trim().toLowerCase()
-                : undefined;
-            const sha1 = typeof streamData.sha1 === "string" && /^[0-9a-f]{40}$/i.test(streamData.sha1.trim())
-                ? streamData.sha1.trim().toLowerCase()
-                : undefined;
-            const sha512 = typeof streamData.sha512 === "string" && /^[0-9a-f]{128}$/i.test(streamData.sha512.trim())
-                ? streamData.sha512.trim().toLowerCase()
-                : undefined;
-            const byteLength = typeof streamData.byteLength === "number"
-                ? streamData.byteLength
-                : typeof streamData.size === "number"
-                    ? streamData.size
-                    : undefined;
-            return {
-                fileName,
-                filePath: normalizedPath,
-                ...(typeof byteLength === "number" ? { byteLength } : {}),
-                ...(md5 ? { md5, md5Upper: md5.toUpperCase() } : {}),
-                ...(sha1 ? { sha1 } : {}),
-                sha256: streamData.sha256.trim().toLowerCase(),
-                ...(sha512 ? { sha512 } : {})
-            };
-        }
-    }
-    catch {
-        // 旧宿主尚未提供 filesystem_hash_file 时静默回退到 filesystem_read_file
-    }
     try {
         const data = await callHostMethod("filesystem_read_file", {
             path: normalizedPath,

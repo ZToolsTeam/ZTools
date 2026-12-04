@@ -309,3 +309,53 @@ test('删除截图失败时带上中文原因（权限、占用、其它错误�
   assert.deepEqual(trashed, [file])
   assert.deepEqual(service.scanScreenshots(), [])
 })
+
+test('[契约] screenshots_thumbnail 参数校验', () => {
+  validateMethodParams('screenshots_thumbnail', { filePaths: ['/Users/a/Desktop/Screenshot.png'] })
+  validateMethodParams('screenshots_thumbnail', { filePaths: ['/a.png', '/b.png'], maxSize: 128 })
+  assert.throws(() => validateMethodParams('screenshots_thumbnail', { filePaths: 'not-array' }))
+  assert.throws(() => validateMethodParams('screenshots_thumbnail', { filePaths: ['/a\0b.png'] }))
+  assert.throws(() => validateMethodParams('screenshots_thumbnail', { filePaths: Array.from({ length: 51 }, (_, i) => `/a-${i}.png`) }))
+  assert.throws(() => validateMethodParams('screenshots_thumbnail', { filePaths: ['/a.png'], maxSize: 16 }))
+  assert.throws(() => validateMethodParams('screenshots_thumbnail', { filePaths: ['/a.png'], maxSize: 512 }))
+  assert.throws(() => validateMethodParams('screenshots_thumbnail', { filePaths: ['/a.png'], extra: true }))
+})
+
+test('缩略图生成与缓存：正常图片命中缓存；截图不存在、空文件、生成失败或返回非法值时返回 null', async (t) => {
+  const { shots } = fixtureDir(t)
+  const okFile = writeShot(shots, 'Screenshot ok.png', '2026-10-20T10:00:00Z')
+  const emptyFile = path.join(shots, 'Screenshot empty.png')
+  fs.writeFileSync(emptyFile, '')
+  const brokenFile = writeShot(shots, 'Screenshot broken.png', '2026-10-20T10:01:00Z')
+  const invalidReturnFile = writeShot(shots, 'Screenshot bad-ret.png', '2026-10-20T10:02:00Z')
+  const missingFile = path.join(shots, 'Screenshot missing.png')
+
+  let calls = 0
+  const service = new ScreenshotsService({
+    searchDirectories: [shots],
+    thumbnailer: async (filePath, maxSize) => {
+      calls += 1
+      assert.equal(maxSize, 128)
+      if (filePath === okFile) return 'data:image/png;base64,iVBORw0KGgo='
+      if (filePath === brokenFile) throw new Error('decode failed')
+      if (filePath === invalidReturnFile) return 'https://evil.example/a.png'
+      return null
+    }
+  })
+
+  const batch = await service.getThumbnails([okFile, emptyFile, brokenFile, invalidReturnFile, missingFile])
+  assert.equal(batch[okFile], 'data:image/png;base64,iVBORw0KGgo=')
+  assert.equal(batch[emptyFile], null)
+  assert.equal(batch[brokenFile], null)
+  assert.equal(batch[invalidReturnFile], null)
+  assert.equal(batch[missingFile], null)
+  const callsAfterFirst = calls
+
+  // 同文件未修改再次读取命中缓存，不再调用 thumbnailer
+  assert.equal(await service.getThumbnail(okFile), 'data:image/png;base64,iVBORw0KGgo=')
+  assert.equal(calls, callsAfterFirst)
+
+  // 文件被外部删除后，即使此前有缓存也立即返回 null
+  fs.unlinkSync(okFile)
+  assert.equal(await service.getThumbnail(okFile), null)
+})

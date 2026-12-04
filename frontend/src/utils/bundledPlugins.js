@@ -43,14 +43,24 @@ export const BUNDLED_PLUGIN_REPLACEMENTS = Object.freeze({
   'unit-converter': 'calculator',
   'chinese-number-converter': 'calculator',
   'uuid-generator': 'crypto-tool',
-  'world-clock': 'timestamp'
+  'world-clock': 'timestamp',
+  'screen-color-picker': 'color-picker',
+  'flow-guard': 'process-monitor',
+  'exchange-rate': 'calculator',
+  'kill-process': 'process-monitor',
+  'port-manager': 'process-monitor',
+  boost: 'startup-manager',
+  hosts: 'hosts-switcher',
+  'md-to-office': 'super-markdown',
+  'shutdown-timer': 'system-tools',
+  'image-tool': 'batch-image'
 })
 
 /**
  * 旧插件重定向到保留插件时的默认子功能 featureCode（用户未显式传入 featureCode 时自动补齐）
  */
 export const BUNDLED_REPLACEMENT_FEATURES = Object.freeze({
-  dictionary: 'translate-dict',
+  dictionary: 'translate-standard',
   'batch-text-convert': 'codec-base64',
   'currency-exchange': 'calc-currency',
   'unit-converter': 'calc-unit',
