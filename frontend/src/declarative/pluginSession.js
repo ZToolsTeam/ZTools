@@ -83,6 +83,7 @@ export function createPluginSessionHolder(pluginId, options = {}) {
   let lastError = null
   let generation = 0
   let invalidated = false
+  let everAcquired = false
   const invalidationListeners = new Set()
 
   function requireActive() {
@@ -184,6 +185,7 @@ export function createPluginSessionHolder(pluginId, options = {}) {
     /** 引用计数 +1；返回幂等的 release。会话打开失败也会 resolve（不阻塞渲染） */
     async acquire() {
       requireActive()
+      everAcquired = true
       refs += 1
       if (closeTimer) {
         clearTimeout(closeTimer)
@@ -243,6 +245,9 @@ export function createPluginSessionHolder(pluginId, options = {}) {
     get refs() {
       return refs
     },
+    get everAcquired() {
+      return everAcquired
+    },
     get lastError() {
       return lastError
     },
@@ -288,6 +293,75 @@ export function invalidatePluginSession(pluginId) {
 /** 测试用：清空 holder 缓存 */
 export function resetPluginSessionHoldersForTest() {
   holders.clear()
+  resetActivePluginSessionsForTest()
+}
+
+/** 前台声明式挂载点到其当前持有会话的映射，用于彻底隔离跨插件 Toast 串台 */
+const activeMountedSessions = new Map()
+const lifecycleManagedHolders = new WeakSet()
+const holderActivationEpochs = new WeakMap()
+let nextSessionMountId = 0
+
+/**
+ * 登记当前前台声明式挂载点持有的插件会话。
+ * @param {object|null} holder
+ * @param {number} [existingMountId]
+ * @returns {number}
+ */
+export function activatePluginSessionMount(holder, existingMountId = 0) {
+  const mountId = existingMountId > 0 ? existingMountId : ++nextSessionMountId
+  if (!holder || typeof holder !== 'object') {
+    activeMountedSessions.delete(mountId)
+    return mountId
+  }
+  lifecycleManagedHolders.add(holder)
+  holderActivationEpochs.set(holder, (holderActivationEpochs.get(holder) || 0) + 1)
+  activeMountedSessions.set(mountId, holder)
+  return mountId
+}
+
+/** 注销指定前台挂载点的活跃会话登记 */
+export function deactivatePluginSessionMount(mountId) {
+  if (!mountId) return
+  activeMountedSessions.delete(mountId)
+}
+
+/** 读取指定插件会话的激活代数，防止插件关闭重开后旧句柄篡改新 Toast */
+export function getPluginSessionActivationEpoch(holder) {
+  if (!holder || typeof holder !== 'object') return 0
+  return holderActivationEpochs.get(holder) || 0
+}
+
+/**
+ * 判断指定插件会话当前是否允许触发或修改宿主 Toast：
+ * - 会话已 invalidated（卸载/更新/停用）：禁止；
+ * - 当前存在其他前台活跃声明式插件，且不含本会话：禁止（杜绝 A→B 串台）；
+ * - 本会话曾被挂载点托管或 acquire 过，但当前已全部释放（refs <= 0 且无活跃挂载）：禁止（杜绝退出后残留弹框）；
+ * - 其余场景（当前正处前台激活，或无宿主挂载点的纯单测直接调用）：放行。
+ */
+export function isPluginSessionToastAllowed(holder) {
+  if (!holder || typeof holder !== 'object') return true
+  if (holder.invalidated === true) return false
+  if (activeMountedSessions.size > 0) {
+    for (const activeHolder of activeMountedSessions.values()) {
+      if (activeHolder === holder) return true
+    }
+    return false
+  }
+  // 由前台挂载点（DeclarativePage / LauncherBar）托管过的会话退出后，立即禁止发 Toast（不依赖在途 acquire 的 refs 归零）
+  if (lifecycleManagedHolders.has(holder)) {
+    return false
+  }
+  if (holder.everAcquired === true) {
+    return Number(holder.refs || 0) > 0
+  }
+  return true
+}
+
+/** 测试用：重置前台活跃挂载会话表 */
+export function resetActivePluginSessionsForTest() {
+  activeMountedSessions.clear()
+  nextSessionMountId = 0
 }
 
 function isRecord(value) {

@@ -15,8 +15,8 @@ export function buildMacUniversalHelper({ name, sources, compilerArgs = [], outp
   fs.mkdirSync(outputRoot) // Fresh output only, including after failed builds.
   const run = (tool, argv) => exec(tool, argv, { shell: false, timeout: 120000, encoding: 'utf8', maxBuffer: 1024 * 1024 })
   for (const arch of ['arm64', 'x86_64']) {
-    run('/usr/bin/xcrun', ['clang++', '-std=c++17', ...compilerArgs, '-arch', arch,
-      `-mmacosx-version-min=${minimumOs}`, ...sources, '-o', path.join(outputRoot, arch)])
+    run('/usr/bin/xcrun', ['clang++', '-std=c++17', '-Os', ...compilerArgs, '-arch', arch,
+      `-mmacosx-version-min=${minimumOs}`, ...sources, '-Wl,-dead_strip', '-Wl,-x', '-o', path.join(outputRoot, arch)])
   }
   const nativeRoot = path.join(outputRoot, 'native')
   fs.mkdirSync(nativeRoot)

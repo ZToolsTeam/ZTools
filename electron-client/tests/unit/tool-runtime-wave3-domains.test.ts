@@ -23,8 +23,11 @@ import {
   type UntrustedWorkerBridge
 } from '../../src/main/tool-runtime/core/untrusted-worker-host.js'
 import {
+  MEDIA_CAPTURE_PARTITION,
+  buildOffscreenCaptureBootstrapUrl,
   buildOffscreenCaptureScript,
   computePhysicalCaptureCrop,
+  configureCaptureSessionPermissions,
   type MediaCaptureActiveHandle,
   type MediaCaptureAdapter,
   type MediaCaptureAdapterStartParams
@@ -1073,6 +1076,37 @@ test('media.capture 离屏注入脚本必须是合法纯 JavaScript（严禁包�
         `capture 注入脚本必须通过 V8 JS 语法解析 (sysAudio=${includeSystemAudio}, mic=${includeMicrophone})`
       )
     }
+  }
+})
+
+test('media.capture 离屏窗口必须运行在安全上下文且使用仅放行 media 的独立 session', () => {
+  // data: URL 非安全上下文会使 navigator.mediaDevices 为 undefined，引导页必须是 127.0.0.1 同源 http 页
+  const url = buildOffscreenCaptureBootstrapUrl('http://127.0.0.1:12345', 'tok/+=')
+  assert.equal(url, 'http://127.0.0.1:12345/?token=tok%2F%2B%3D')
+  assert.equal(new URL(url).searchParams.get('token'), 'tok/+=')
+  assert.notEqual(MEDIA_CAPTURE_PARTITION.startsWith('persist:'), true, '采集 partition 不得持久化')
+
+  const handlers: {
+    request?: ((wc: unknown, permission: string, cb: (granted: boolean) => void) => void) | null
+    check?: ((wc: unknown, permission: string) => boolean) | null
+  } = {}
+  configureCaptureSessionPermissions({
+    setPermissionRequestHandler: (handler) => { handlers.request = handler },
+    setPermissionCheckHandler: (handler) => { handlers.check = handler }
+  })
+  const requestHandler = handlers.request
+  const checkHandler = handlers.check
+  assert.ok(requestHandler && checkHandler)
+  const decide = (permission: string): boolean => {
+    let granted = false
+    requestHandler(null, permission, (value) => { granted = value })
+    return granted
+  }
+  assert.equal(decide('media'), true)
+  assert.equal(checkHandler(null, 'media'), true)
+  for (const denied of ['geolocation', 'notifications', 'clipboard-read', 'openExternal', 'display-capture']) {
+    assert.equal(decide(denied), false, `${denied} 必须被拒绝`)
+    assert.equal(checkHandler(null, denied), false, `${denied} 权限检查必须拒绝`)
   }
 })
 

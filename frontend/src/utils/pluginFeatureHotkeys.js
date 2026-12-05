@@ -15,6 +15,8 @@ export const PLUGIN_FEATURE_HOTKEY_SOURCE = 'plugin_feature_hotkey'
 export const DYNAMIC_FEATURE_TRIGGER_PREFIX = 'plugin_feature:'
 
 export const SCREENSHOT_HOTKEY_SOURCE = 'screenshot_capture_hotkey'
+/** 截图历史插件清单中的框选截图 no-view 功能码，旧版「区域截图」热键统一指向它 */
+export const SCREENSHOT_REGION_FEATURE_CODE = 'capture-region'
 export const SCREENSHOT_HOTKEY_TRIGGER_IDS = Object.freeze({
   region: 'screenshot_capture_region_hotkey',
   screen: 'screenshot_capture_screen_hotkey',
@@ -46,7 +48,8 @@ export const PLUGIN_FEATURE_HOTKEY_ITEMS = Object.freeze([
     id: 'screenshot_region',
     pluginId: 'screenshot',
     triggerId: SCREENSHOT_HOTKEY_TRIGGER_IDS.region,
-    captureMode: 'region'
+    captureMode: 'region',
+    featureCode: SCREENSHOT_REGION_FEATURE_CODE
   })
 ])
 
@@ -144,15 +147,35 @@ function resolveFeatureName(plugin, feature, featureCode, locale) {
 }
 
 /**
- * 合并内置保留功能热键（ocr_capture / screenshot_region）与已安装插件清单中的 features[]，
- * 生成完整的功能快捷键候选列表
+ * 仅针对已安装插件生成功能快捷键候选列表：
+ * - 若已安装插件包含内置保留项对应插件（ocr / screenshot），沿用其兼容 triggerId 并跳过重复动态项；
+ * - 未安装或已卸载的插件功能（含内置保留项）均不列入，卸载后自动从快捷键列表隐藏。
  */
 export function buildPluginFeatureHotkeyItems(installedPlugins = []) {
-  const items = [...PLUGIN_FEATURE_HOTKEY_ITEMS]
-  const seenKeys = new Set(['ocr:ocr-region'])
-  const seenTriggerIds = new Set(items.map((item) => item.triggerId))
+  if (!Array.isArray(installedPlugins) || installedPlugins.length === 0) return []
 
-  if (!Array.isArray(installedPlugins)) return items
+  const installedPluginIds = new Set()
+  for (const plugin of installedPlugins) {
+    if (!plugin || typeof plugin !== 'object') continue
+    const pluginId = String(plugin.pluginId || plugin.id || '').trim().toLowerCase()
+    if (pluginId) installedPluginIds.add(pluginId)
+  }
+  if (installedPluginIds.size === 0) return []
+
+  const items = []
+  // 仅纳入已安装插件对应的保留功能项，并为对应功能占位去重，避免同一功能出现两个录入框
+  const seenKeys = new Set()
+  for (const builtinItem of PLUGIN_FEATURE_HOTKEY_ITEMS) {
+    const builtinPluginId = String(builtinItem.pluginId || '').trim().toLowerCase()
+    if (!installedPluginIds.has(builtinPluginId)) continue
+    items.push(builtinItem)
+    if (builtinItem.id === 'ocr_capture') {
+      seenKeys.add('ocr:ocr-region')
+    } else if (builtinItem.featureCode) {
+      seenKeys.add(`${builtinPluginId}:${String(builtinItem.featureCode).toLowerCase()}`)
+    }
+  }
+  const seenTriggerIds = new Set(items.map((item) => item.triggerId))
 
   const locale = getCurrentLocale()
 

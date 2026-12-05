@@ -10,15 +10,24 @@
  *    拦截其他任何模块（如 fs, child_process, net, vm）与路径穿越访问；文件读写走宿主 window.ztools.fs。
  */
 
+import { markRaw } from 'vue'
 import * as DeclarativeUI from '@ztools/declarative-ui'
 import { createCacheScope } from '@ztools/declarative-ui/host'
 import { track } from '@edition'
 import { isBundledPlugin, readBundledPluginFile, getBundledPluginIconUrl } from './bundledPlugins.js'
 import { isDevLocalPlugin } from './pluginVisibility.js'
 import { createScopedLocalStorage } from './pluginStorage.js'
-import { createScopedHostBridge, createScopedWindow, getPluginSessionHolder } from '../declarative/pluginSession.js'
+import {
+  createScopedHostBridge,
+  createScopedWindow,
+  getPluginSessionHolder,
+  getPluginSessionActivationEpoch,
+  isPluginSessionToastAllowed
+} from '../declarative/pluginSession.js'
 import { createPluginHostApis } from '../declarative/pluginSecureStorage.js'
 import { ensureHostBridge } from '../declarative/hostClipboardBridge.js'
+import { fetchVersions, checkCompat } from '@/composables/useVersionCompat'
+import { resolvePlatformMinAppVersion, resolveRawPlatformMinAppVersion } from './platform.js'
 import { t } from '@/i18n'
 import {
   getLocalizedFeatureExplain,
@@ -656,9 +665,13 @@ export async function loadInstalledDeclarativePlugin(pluginId, options = {}) {
 
   // 每个插件拿到自己的 LocalStorage：数据按插件 ID 隔离，写入宿主插件存储（落盘、重启不丢）
   // Cache 与缓存 Hook 同样按插件 ID 隔离（内存），插件之间读不到彼此的缓存
+  // showToast 按当前插件会话/前台激活实例隔离，卸载或切离页面后静默忽略残余异步回调与旧句柄更新
   const cacheScope = getPluginCacheScope(manifest.id || pid)
+  const scopedShowToast = createScopedShowToast(sessionHolder)
+  const baseDefaultExports = DeclarativeUI.default || DeclarativeUI
   const compatExports = {
     ...DeclarativeUI,
+    showToast: scopedShowToast,
     LocalStorage: options.localStorage || createScopedLocalStorage(manifest.id || pid),
     Cache: cacheScope.Cache,
     useCachedPromise: cacheScope.useCachedPromise,
@@ -666,7 +679,10 @@ export async function loadInstalledDeclarativePlugin(pluginId, options = {}) {
     SecureStorage: hostApis.SecureStorage,
     terminateProcess: hostApis.terminateProcess,
     getHostTransport: hostApis.getHostTransport,
-    default: DeclarativeUI.default || DeclarativeUI,
+    default: {
+      ...baseDefaultExports,
+      showToast: scopedShowToast
+    },
     __esModule: true
   }
 
@@ -852,8 +868,8 @@ export async function loadInstalledDeclarativePlugin(pluginId, options = {}) {
     isInstalledDeclarative: true,
     command: wrappedRootCommand,
     manifest,
-    /** 会话归属 holder：挂载点 acquire / release（见 useDeclarativePluginSession） */
-    session: sessionHolder
+    /** 会话归属 holder：挂载点 acquire / release（见 useDeclarativePluginSession），markRaw 避免被 ref() 代理破坏引用比对 */
+    session: sessionHolder ? markRaw(sessionHolder) : null
   }
 
   requireCurrentLoad()
@@ -868,6 +884,110 @@ export async function loadInstalledDeclarativePlugin(pluginId, options = {}) {
   return loadedPlugin
 }
 
+/** 构造卸载/切离后静默吞吐的空操作 ToastHandle */
+function createNoopToastHandle(opts) {
+  const state = {
+    id: '',
+    title: typeof opts?.title === 'string' ? opts.title : '',
+    message: opts?.message,
+    style: opts?.style
+  }
+  return {
+    get id() { return state.id },
+    get title() { return state.title },
+    set title(val) { state.title = val },
+    get message() { return state.message },
+    set message(val) { state.message = val },
+    get style() { return state.style },
+    set style(val) { state.style = val },
+    update(patch) {
+      if (patch && typeof patch === 'object') Object.assign(state, patch)
+    },
+    async hide() {}
+  }
+}
+
+/**
+ * 构造按插件会话与当前前台激活实例隔离的 showToast 包装器：
+ * 插件卸载、失效或切离当前页面后，静默忽略残余异步回调发出的 showToast 及旧 ToastHandle 的 update/hide/setter。
+ */
+function createScopedShowToast(sessionHolder) {
+  return async function scopedShowToast(optionsOrStyle, title, message) {
+    const opts = typeof optionsOrStyle === 'string'
+      ? { style: optionsOrStyle, title: title || '', message }
+      : (optionsOrStyle || { title: '' })
+
+    if (!isPluginSessionToastAllowed(sessionHolder)) {
+      return createNoopToastHandle(opts)
+    }
+
+    const capturedEpoch = getPluginSessionActivationEpoch(sessionHolder)
+    const capturedBridge = typeof DeclarativeUI.getDeclarativeBridge === 'function'
+      ? DeclarativeUI.getDeclarativeBridge()
+      : null
+    const rawHandle = await DeclarativeUI.showToast(opts)
+
+    const canMutateHandle = () => {
+      if (!isPluginSessionToastAllowed(sessionHolder)) return false
+      if (getPluginSessionActivationEpoch(sessionHolder) !== capturedEpoch) return false
+      if (
+        capturedBridge &&
+        typeof DeclarativeUI.getDeclarativeBridge === 'function' &&
+        DeclarativeUI.getDeclarativeBridge() !== capturedBridge
+      ) {
+        return false
+      }
+      return true
+    }
+
+    return {
+      get id() { return rawHandle.id },
+      get title() { return rawHandle.title },
+      set title(val) {
+        if (!canMutateHandle()) return
+        rawHandle.title = val
+      },
+      get message() { return rawHandle.message },
+      set message(val) {
+        if (!canMutateHandle()) return
+        rawHandle.message = val
+      },
+      get style() { return rawHandle.style },
+      set style(val) {
+        if (!canMutateHandle()) return
+        rawHandle.style = val
+      },
+      update(patch) {
+        if (!canMutateHandle() || !patch || typeof patch !== 'object') return
+        if (Object.prototype.hasOwnProperty.call(patch, 'title')) rawHandle.title = patch.title
+        if (Object.prototype.hasOwnProperty.call(patch, 'message')) rawHandle.message = patch.message
+        if (Object.prototype.hasOwnProperty.call(patch, 'style')) rawHandle.style = patch.style
+      },
+      async hide() {
+        if (!canMutateHandle()) return
+        await rawHandle.hide()
+      }
+    }
+  }
+}
+
+/** 判断清单是否声明了非默认客户端/前端最低版本约束 */
+function hasManifestVersionConstraint(manifest) {
+  if (!manifest || typeof manifest !== 'object') return false
+  const resolved = resolvePlatformMinAppVersion(manifest)
+  const raw = resolveRawPlatformMinAppVersion(manifest)
+  const configured = raw !== undefined && resolved === undefined ? raw : resolved
+  const hasAppReq =
+    configured !== null &&
+    configured !== undefined &&
+    configured !== '' &&
+    configured !== '1.0.0' &&
+    configured !== '1.0.0.0'
+  const minWeb = manifest.minWebVersion
+  const hasWebReq = Boolean(minWeb && minWeb !== '1.0.0' && minWeb !== '1.0.0.0')
+  return hasAppReq || hasWebReq
+}
+
 /**
  * 在受控沙箱中执行 mode="no-view" 的无视图极速命令
  *
@@ -879,6 +999,15 @@ export async function loadInstalledDeclarativePlugin(pluginId, options = {}) {
  */
 export async function executeDeclarativeNoViewCommand(pluginId, options = {}) {
   const loaded = await loadInstalledDeclarativePlugin(pluginId, options)
+  if (hasManifestVersionConstraint(loaded.manifest)) {
+    const ver = await fetchVersions()
+    const compat = checkCompat(loaded.manifest, ver.appVersion, ver.webVersion)
+    if (!compat.compatible) {
+      const err = new Error(compat.reason || t('pluginsStore.versionIncompatible'))
+      err.code = 'VERSION_INCOMPATIBLE'
+      throw err
+    }
+  }
   // 本窗口可能还没打开过插件页面：补上宿主剪贴板 Bridge，避免 Clipboard.copy 退回内存后假装成功
   ensureHostBridge()
   // 极速命令真实由用户触发执行时上报 plugin_open（后台预热 loadInstalledDeclarativePlugin 不走此处）

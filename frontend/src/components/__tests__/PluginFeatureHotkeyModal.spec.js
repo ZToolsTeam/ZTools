@@ -45,7 +45,7 @@ describe('PluginFeatureHotkeyModal 动态功能快捷键、焦点归还与冲突
     document.body.replaceChildren()
   })
 
-  it('同时展示内置功能与已安装插件动态 features[]，注册时携带 excludeTriggerId 并在 Esc 取消后归还焦点', async () => {
+  it('仅展示已安装插件的 features[]，注册时携带 excludeTriggerId 并在 Esc 取消后归还焦点', async () => {
     const dynamicTriggerId = buildPluginFeatureTriggerId('json-format', 'pretty')
     window.ztools.trigger.list.mockResolvedValue([
       {
@@ -80,11 +80,11 @@ describe('PluginFeatureHotkeyModal 动态功能快捷键、焦点归还与冲突
     window.ztools.trigger.unregister.mockClear()
 
     const items = wrapper.findAll('.feature-hotkey-item')
-    expect(items.length).toBe(3)
-    expect(items[2].text()).toContain('JSON 格式化')
-    expect(items[2].text()).toContain('美化 JSON')
+    expect(items.length).toBe(1)
+    expect(items[0].text()).toContain('JSON 格式化')
+    expect(items[0].text()).toContain('美化 JSON')
 
-    const dynamicItem = items[2]
+    const dynamicItem = items[0]
     const recorder = dynamicItem.find('.hotkey-recorder')
     const hiddenInput = dynamicItem.find('.hotkey-hidden-input')
 
@@ -150,7 +150,7 @@ describe('PluginFeatureHotkeyModal 动态功能快捷键、焦点归还与冲突
     expect(dialog.exists()).toBe(true)
     expect(closeButton.exists()).toBe(true)
     expect(list.exists()).toBe(true)
-    expect(body().findAll('.feature-hotkey-item').length).toBe(52)
+    expect(body().findAll('.feature-hotkey-item').length).toBe(50)
 
     // 进入录制态后直接点击关闭按钮，应清理录制态并关闭弹窗
     await body().find('.hotkey-recorder').trigger('click')
@@ -167,6 +167,13 @@ describe('PluginFeatureHotkeyModal 动态功能快捷键、焦点归还与冲突
   })
 
   it('功能快捷键未生效时展示状态徽标，且修改异名旧触发器注册失败时绝不先注销旧绑定', async () => {
+    usePluginsStore().installedPlugins = [
+      {
+        pluginId: 'ocr',
+        name: '文字识别',
+        features: [{ code: 'ocr-region', explain: '框选识字' }]
+      }
+    ]
     window.ztools.trigger.list.mockResolvedValue([
       {
         id: 'legacy-ocr-id',
@@ -214,6 +221,103 @@ describe('PluginFeatureHotkeyModal 动态功能快捷键、焦点归还与冲突
 
     expect(window.ztools.trigger.register).toHaveBeenCalledOnce()
     expect(window.ztools.trigger.unregister).not.toHaveBeenCalled()
+
+    wrapper.unmount()
+  })
+
+  it('区域截图项不渲染旧的「打开插件配置」按钮，且卸载插件后对应功能从列表隐藏并收敛计数与空状态', async () => {
+    const store = usePluginsStore()
+    store.installedPlugins = [
+      {
+        pluginId: 'screenshot',
+        name: '截图历史',
+        features: [{ code: 'capture-region', mode: 'no-view', explain: '区域截图' }]
+      },
+      {
+        pluginId: 'json-format',
+        name: 'JSON 格式化',
+        features: [{ code: 'pretty', explain: '美化 JSON' }]
+      }
+    ]
+    const dynamicTriggerId = buildPluginFeatureTriggerId('json-format', 'pretty')
+    window.ztools.trigger.list.mockResolvedValue([
+      {
+        id: 'screenshot_capture_region_hotkey',
+        pluginId: 'screenshot',
+        type: 'hotkey',
+        config: { key: 'Ctrl+Alt+A' },
+        action: {
+          mode: 'window',
+          target: 'screenshot',
+          params: { source: 'screenshot_capture_hotkey', captureMode: 'region', featureCode: 'capture-region' }
+        }
+      },
+      {
+        id: dynamicTriggerId,
+        pluginId: 'json-format',
+        type: 'hotkey',
+        config: { key: 'Ctrl+Alt+J' },
+        action: {
+          mode: 'window',
+          target: 'json-format',
+          params: { source: PLUGIN_FEATURE_HOTKEY_SOURCE, featureCode: 'pretty' }
+        }
+      },
+      // 未安装插件（ocr）的残留触发器不得计入 configuredCount
+      {
+        id: 'ocr_capture_hotkey',
+        pluginId: 'ocr',
+        type: 'hotkey',
+        config: { key: 'Ctrl+Alt+O' },
+        action: {
+          mode: 'window',
+          target: 'ocr',
+          params: { source: 'ocr_capture_hotkey', autoCapture: true, autoRecognize: true }
+        }
+      }
+    ])
+
+    const wrapper = mount(PluginFeatureHotkeyModal, {
+      attachTo: document.body,
+      global: {
+        plugins: [pinia],
+        stubs: {
+          AModal: {
+            props: ['open'],
+            template: '<div v-if="open"><slot /></div>'
+          }
+        }
+      }
+    })
+
+    await wrapper.vm.show()
+    await flushPromises()
+
+    expect(wrapper.findAll('.feature-hotkey-item')).toHaveLength(2)
+    expect(wrapper.find('.open-plugin-link').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('打开插件配置')
+    expect(wrapper.vm.configuredCount).toBe(2)
+
+    // 正在录制 screenshot 快捷键时卸载 screenshot，应立即隐藏该项并退出录制态、收敛计数
+    await wrapper.findAll('.feature-hotkey-item')[0].find('.hotkey-recorder').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.hotkey-recorder.recording').exists()).toBe(true)
+
+    store.installedPlugins = [store.installedPlugins[1]]
+    await flushPromises()
+
+    expect(wrapper.findAll('.feature-hotkey-item')).toHaveLength(1)
+    expect(wrapper.text()).not.toContain('区域截图')
+    expect(wrapper.find('.hotkey-recorder.recording').exists()).toBe(false)
+    expect(wrapper.vm.configuredCount).toBe(1)
+
+    // 卸载剩余插件后列表展示空状态提示，计数清零
+    store.installedPlugins = []
+    await flushPromises()
+
+    expect(wrapper.findAll('.feature-hotkey-item')).toHaveLength(0)
+    expect(wrapper.find('.feature-empty-tip').exists()).toBe(true)
+    expect(wrapper.vm.configuredCount).toBe(0)
 
     wrapper.unmount()
   })

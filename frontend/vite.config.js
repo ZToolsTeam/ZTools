@@ -3,9 +3,93 @@ import vue from '@vitejs/plugin-vue'
 import path from 'path'
 import Components from 'unplugin-vue-components/vite'
 import { AntDesignVueResolver } from 'unplugin-vue-components/resolvers'
-import { existsSync, rmSync } from 'fs'
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { transformSync } from 'esbuild'
 
 import cefIpcWatch from './vite-plugin-cef-ipc-watch.js'
+
+/**
+ * 裁剪 KaTeX 样式中的旧字体回退声明，仅保留现代 Chromium/Electron 原生支持的 .woff2
+ */
+function stripKatexLegacyFonts() {
+  return {
+    name: 'strip-katex-legacy-fonts',
+    enforce: 'pre',
+    transform(code, id) {
+      const cleanId = id.split('?')[0].replace(/\\/g, '/')
+      if (!/(?:^|\/)katex(?:\.min)?\.css$/i.test(cleanId)) {
+        return null
+      }
+      const transformed = code.replace(/@font-face\s*\{[^}]*\}/gi, (block) =>
+        block.replace(/(src\s*:\s*)([^;}]+)/i, (match, prefix, value) => {
+          const woff2Entries = value
+            .split(',')
+            .map((part) => part.trim())
+            .filter(
+              (part) => part.length > 0 && !/format\(\s*['"]?(?:woff|truetype)['"]?\s*\)/i.test(part)
+            )
+          // 防御性保护：避免极端情况下误清空整个 src 声明
+          return woff2Entries.length > 0 ? `${prefix}${woff2Entries.join(',')}` : match
+        })
+      )
+      if (transformed === code) {
+        return null
+      }
+      return { code: transformed, map: null }
+    }
+  }
+}
+
+/**
+ * 在构建产物写出后，使用 esbuild 原地压缩 dist/sdk 与 dist/platform 下的公开脚本
+ * 注意：仅处理 dist 输出，绝不触碰 public 源文件（确保 verify-sdk-sync.mjs 逐字节校验通过）
+ */
+function minifyDistPublicScripts() {
+  return {
+    name: 'minify-dist-public-scripts',
+    closeBundle() {
+      const distDir = path.resolve(__dirname, 'dist')
+      const targetFiles = [
+        path.join(distDir, 'sdk/ztools-api.js'),
+        path.join(distDir, 'sdk/plugin-sdk.js')
+      ]
+      const platformDir = path.join(distDir, 'platform')
+      if (existsSync(platformDir)) {
+        for (const entry of readdirSync(platformDir, { withFileTypes: true })) {
+          if (entry.isFile() && entry.name.endsWith('.js')) {
+            targetFiles.push(path.join(platformDir, entry.name))
+          }
+        }
+      }
+
+      let minifiedCount = 0
+      let savedBytes = 0
+      for (const filePath of targetFiles) {
+        if (!existsSync(filePath)) continue
+        const source = readFileSync(filePath, 'utf8')
+        const result = transformSync(source, {
+          minify: true,
+          legalComments: 'none',
+          loader: 'js',
+          sourcemap: false
+        })
+        writeFileSync(filePath, result.code, 'utf8')
+        const staleMapPath = `${filePath}.map`
+        if (existsSync(staleMapPath)) {
+          rmSync(staleMapPath, { force: true })
+        }
+        minifiedCount++
+        savedBytes += Buffer.byteLength(source, 'utf8') - Buffer.byteLength(result.code, 'utf8')
+      }
+
+      if (minifiedCount > 0) {
+        console.log(
+          `🗜️ 已压缩 ${minifiedCount} 个 dist 静态脚本（节省 ${(savedBytes / 1024).toFixed(1)} KB）`
+        )
+      }
+    }
+  }
+}
 
 // 版本能力入口 @edition：官方构建带有 src/commercial/edition.js 时用官方版，开源仓库没有该目录时用开源版
 const commercialEditionEntry = path.resolve(__dirname, 'src/commercial/edition.js')
@@ -49,6 +133,8 @@ export default defineConfig(({ mode }) => ({
       ]
     }),
     cefIpcWatch(),
+    stripKatexLegacyFonts(),
+    minifyDistPublicScripts(),
     {
       name: 'cleanup-dist-js',
       closeBundle() {
@@ -81,7 +167,8 @@ export default defineConfig(({ mode }) => ({
     outDir: 'dist',
     assetsDir: 'assets',
     emptyOutDir: true,
-    sourcemap: true // 开启源码映射，方便调试
+    // Electron 生产构建关闭源码映射以缩减安装包体积，非 Electron 构建保持开启方便调试
+    sourcemap: process.env.ZTOOLS_BUILD_TARGET !== 'electron'
   },
   base: './',
   server: {

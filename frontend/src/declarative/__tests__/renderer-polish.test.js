@@ -127,6 +127,54 @@ describe("图标：Icon 枚举契约", () => {
     expect(tinted.element.style.color).toBe("rgb(1, 2, 3)");
     tinted.unmount();
   });
+
+  it("缩略图模式固定 48×32 容器；图片加载失败时自动回退 fallback 默认图标，换新图后恢复", async () => {
+    const thumb = mount(DeclarativeIcon, {
+      props: {
+        icon: {
+          source: "data:image/png;base64,iVBORw0KGgo=",
+          fallback: "image",
+          variant: "thumbnail"
+        }
+      }
+    });
+    expect(thumb.element.style.width).toBe("48px");
+    expect(thumb.element.style.height).toBe("32px");
+    const img = thumb.find("img");
+    expect(img.exists()).toBe(true);
+    expect(img.classes()).toContain("object-cover");
+
+    // 模拟图片解码失败触发 @error：自动切回 fallback 指定的 image 默认图标
+    await img.trigger("error");
+    expect(thumb.find("img").exists()).toBe(false);
+    const svg = thumb.find("svg");
+    expect(svg.exists()).toBe(true);
+    expect(svg.attributes("data-icon")).toBe("image");
+
+    // 更换为新图片源时重置错误状态重新尝试渲染
+    await thumb.setProps({
+      icon: {
+        source: "data:image/png;base64,AAAA",
+        fallback: "image",
+        variant: "thumbnail"
+      }
+    });
+    expect(thumb.find("img").exists()).toBe(true);
+    expect(thumb.find("img").attributes("src")).toBe("data:image/png;base64,AAAA");
+    thumb.unmount();
+
+    // 无缩略图直接传默认图标名时保持同样 48×32 容器防布局抖动
+    const placeholder = mount(DeclarativeIcon, {
+      props: {
+        icon: { source: "image", variant: "thumbnail" }
+      }
+    });
+    expect(placeholder.element.style.width).toBe("48px");
+    expect(placeholder.element.style.height).toBe("32px");
+    expect(placeholder.find("img").exists()).toBe(false);
+    expect(placeholder.find("svg").attributes("data-icon")).toBe("image");
+    placeholder.unmount();
+  });
 });
 
 describe("列表进度条跟随主题", () => {
@@ -189,13 +237,99 @@ describe("列表空状态文案", () => {
     expect(wrapper.find("[role=option]").exists()).toBe(false);
   });
 
-  it("List.EmptyView 放在 Section 里也认，分组标题照常保留", async () => {
+  it("List.EmptyView 放在 Section 里也认，且自动过滤无条目的空分组标题", async () => {
     const wrapper = mountView(() =>
       List({}, [List.Section({ title: "翻译历史 (0)" }, [List.EmptyView({ title: "还没有翻译记录" })])])
     );
     await flush();
     expect(wrapper.find(".decl-list-empty .decl-empty-title").text()).toBe("还没有翻译记录");
-    expect(wrapper.text()).toContain("翻译历史 (0)");
+    expect(wrapper.text()).not.toContain("翻译历史 (0)");
+  });
+
+  it("多分组混合时自动过滤空分组，且分组副标题带截断上限防挤压标题", async () => {
+    const wrapper = mountView(() =>
+      List({}, [
+        List.Section({ title: "空分组 (0)", subtitle: "不应显示" }, []),
+        List.Section(
+          { title: "磁盘深度扫描结果", subtitle: "超长副标题用于验证不会挤压左侧标题区域导致省略号过早截断" },
+          [List.Item({ id: "item-1", title: "C:\\Temp", accessories: [{ text: "1.2 GB · 可安全清理" }] })]
+        )
+      ])
+    );
+    await flush();
+    expect(wrapper.text()).not.toContain("空分组 (0)");
+    expect(wrapper.text()).toContain("磁盘深度扫描结果");
+    const subtitleEl = wrapper.find(".decl-section-title > span:last-child");
+    expect(subtitleEl.exists()).toBe(true);
+    expect(subtitleEl.classes()).toContain("truncate");
+    expect(subtitleEl.classes()).toContain("max-w-[45%]");
+    expect(subtitleEl.classes()).not.toContain("flex-shrink-0");
+  });
+
+  it("workbenchPanel 去除双重内边距并保持紧凑间距，底栏左侧具备防挤压保护且宽屏阈值为 860px", async () => {
+    const originalInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 780, configurable: true, writable: true });
+    try {
+      const wrapper = mountView(() =>
+        List(
+          {
+            workbenchPanel: {
+              title: "图片压缩参数",
+              subtitle: "已选择 3 个文件",
+              fields: [
+                { id: "fmt", label: "输出格式", type: "text", value: "WebP" },
+                { id: "q", label: "质量", type: "text", value: "85%" }
+              ]
+            },
+            subList: {
+              title: "待处理队列",
+              items: [
+                List.Item({
+                  id: "f1",
+                  title: "demo.png",
+                  actions: ActionPanel({}, [
+                    Action({ title: "开始压缩全部超长主动作标题", onAction: () => {} }),
+                    Action({ title: "清空当前队列列表项", onAction: () => {} }),
+                    Action({ title: "第三个宽屏动作按钮", onAction: () => {} }),
+                    Action({ title: "第四个收起动作", onAction: () => {} })
+                  ])
+                })
+              ]
+            }
+          },
+          []
+        )
+      );
+      await flush();
+
+      // workbenchPanel 外层移除 p-1，使用 space-y-2；参数卡使用 space-y-1 p-2；参数行使用 py-0.5
+      const workbenchRoot = wrapper.find(".decl-workbench-head").element.parentElement;
+      expect(workbenchRoot.className).toContain("space-y-2");
+      expect(workbenchRoot.className).not.toContain("p-1");
+      const fieldRow = wrapper.find("[data-decl-field-id='fmt']");
+      expect(fieldRow.classes()).toContain("py-0.5");
+      expect(fieldRow.element.parentElement.className).toContain("space-y-1");
+      expect(fieldRow.element.parentElement.className).toContain("p-2");
+
+      // 780px 小于新阈值 860px：不塞入第三动作按钮，仅展示主/次/动作面板按钮
+      expect(wrapper.find("[data-decl-tertiary]").exists()).toBe(false);
+      expect(wrapper.find("[data-decl-action-panel]").exists()).toBe(true);
+
+      // 左侧返回容器防挤压保护；右侧动作容器允许收缩截断，仅动作面板按钮不收缩
+      const exitBtn = wrapper.find("[data-decl-exit]");
+      expect(exitBtn.element.parentElement.className).toContain("flex-shrink-0");
+      expect(exitBtn.element.parentElement.className).toContain("whitespace-nowrap");
+      const primaryBtn = wrapper.find("[data-decl-primary]");
+      expect(primaryBtn.classes()).toContain("min-w-0");
+      expect(primaryBtn.element.parentElement.className).toContain("min-w-0");
+      expect(primaryBtn.element.parentElement.className).toContain("flex-1");
+      expect(primaryBtn.element.parentElement.className).toContain("overflow-hidden");
+      const panelBtn = wrapper.find("[data-decl-action-panel]");
+      expect(panelBtn.classes()).toContain("flex-shrink-0");
+      expect(panelBtn.classes()).toContain("whitespace-nowrap");
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: originalInnerWidth, configurable: true, writable: true });
+    }
   });
 
   it("List.EmptyView 在加载中不下结论，仍显示“正在加载…”", async () => {

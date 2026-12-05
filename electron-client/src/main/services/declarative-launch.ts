@@ -51,7 +51,9 @@ export function isDeclarativeManifest(
 /**
  * 从快捷键/启动 payload 中提取目标 featureCode：
  * - 显式携带 payload.featureCode 时优先使用；
- * - 兼容内置保留的 OCR 框选识别热键（source === 'ocr_capture_hotkey'），映射到 ocr-region。
+ * - 兼容内置保留的 OCR 框选识别热键（source === 'ocr_capture_hotkey'），映射到 ocr-region；
+ * - 兼容旧版「截图工具 / 区域截图」热键（source === 'screenshot_capture_hotkey' 且 captureMode === 'region'），
+ *   映射到截图历史插件的 capture-region，已录入的旧热键无需重录即可直达框选截图。
  */
 export function resolveDeclarativeFeatureCode(
   pluginId: string,
@@ -63,6 +65,13 @@ export function resolveDeclarativeFeatureCode(
   }
   if (pluginId.trim().toLowerCase() === 'ocr' && payload.source === 'ocr_capture_hotkey') {
     return 'ocr-region'
+  }
+  if (
+    pluginId.trim().toLowerCase() === 'screenshot' &&
+    payload.source === 'screenshot_capture_hotkey' &&
+    payload.captureMode === 'region'
+  ) {
+    return 'capture-region'
   }
   return ''
 }

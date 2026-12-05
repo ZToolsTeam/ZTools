@@ -7,6 +7,7 @@ import path from 'node:path'
 import { FontManagerService } from '../../src/main/services/font-manager-service.js'
 import { parseFontList, parseFontPreview, runFontProcess, SystemFontProvider } from '../../src/main/services/font-provider.js'
 import { getLocaleSetting, setLocale } from '../../src/main/i18n/index.js'
+import { errorCodes, ZToolsError } from '../../src/contracts/errors.js'
 import { validateFontRequest } from '../../src/contracts/font-manager.js'
 import type { CallerIdentity } from '../../src/contracts/capabilities.js'
 import type { FontProvider } from '../../src/main/services/font-provider.js'
@@ -34,9 +35,20 @@ test('取消归属隔离，关闭宿主中断任务，迟到结果不报告成�
   assert.equal(service.cancel('scan', { ...caller, webContentsId: 771 }).cancelRequested, false)
   assert.equal(service.cancel('scan', { ...caller, pluginId: 'other' }).cancelRequested, false)
   assert.equal(service.cancel('scan', caller).cancelRequested, true)
-  finish([font]); await assert.rejects(pending)
+  finish([font])
+  await assert.rejects(pending, (error: unknown) => {
+    assert.ok(error instanceof ZToolsError, '主动取消必须抛出 ZToolsError')
+    assert.equal(error.code, errorCodes.cancelled)
+    assert.equal(error.details?.i18nKey, 'error.CANCELLED')
+    return true
+  })
   const second = service.execute({ action: 'list', operationId: 'scan2' }, caller, signal())
-  service.stop(); finish([font]); await assert.rejects(second)
+  service.stop(); finish([font])
+  await assert.rejects(second, (error: unknown) => {
+    assert.ok(error instanceof ZToolsError, '宿主停止必须抛出 ZToolsError')
+    assert.equal(error.code, errorCodes.appStopping)
+    return true
+  })
   await assert.rejects(service.execute({ action: 'list', operationId: 'scan3' }, caller, signal()))
 })
 test('定位只能使用系统实时列表内的字体文件，无法指定任意路径', async () => {
@@ -59,6 +71,29 @@ test('子进程失败和损坏输出不返回成功；取消终止实际子进�
   const pending = runFontProcess(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], request, abort.signal)
   setTimeout(() => abort.abort(), 80)
   await assert.rejects(pending); assert.ok(Date.now() - start < 3000)
+
+  // 通过 FontManagerService 取消真实挂起子进程：抛出标准 CANCELLED ZToolsError，而非未包装的 DOMException
+  const realChildService = new FontManagerService(
+    {
+      list: async childSignal => {
+        await runFontProcess(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], request, childSignal)
+        return []
+      },
+      preview: async () => { throw new Error('unused') }
+    },
+    () => assert.fail('只读列表不定位文件')
+  )
+  const cancelStart = Date.now()
+  const cancelPending = realChildService.execute({ action: 'list', operationId: 'real-child-cancel' }, caller, signal())
+  setTimeout(() => {
+    assert.equal(realChildService.cancel('real-child-cancel', caller).cancelRequested, true)
+  }, 80)
+  await assert.rejects(cancelPending, (error: unknown) => {
+    assert.ok(error instanceof ZToolsError, '取消真实子进程必须抛出 ZToolsError')
+    assert.equal(error.code, errorCodes.cancelled)
+    return true
+  })
+  assert.ok(Date.now() - cancelStart < 3000)
 })
 test('预览缺字提示：coverageWarning 原样透传，coverageWarningCode 按当前 locale 本地化，超长或非字符串拒绝', () => {
   const previousLocale = getLocaleSetting()

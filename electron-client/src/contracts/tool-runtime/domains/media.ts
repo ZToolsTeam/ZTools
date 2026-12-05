@@ -21,6 +21,8 @@ export const MEDIA_IPC_METHODS = [
   'tool_media_capture_sources',
   'tool_media_capture_start',
   'tool_media_capture_stop',
+  'tool_media_capture_pause',
+  'tool_media_capture_resume',
   'tool_media_capture_status'
 ] as const
 
@@ -131,7 +133,26 @@ export interface MediaTranscodeResponse {
 export type MediaCaptureSourceKind = 'screen' | 'window'
 export type MediaCaptureMode = 'fullscreen' | 'window' | 'region'
 export type MediaCaptureContainer = 'mp4' | 'webm' | 'gif'
-export type MediaCaptureSessionState = 'recording' | 'finalizing' | 'completed' | 'cancelled' | 'failed'
+export type MediaCaptureSessionState =
+  | 'selecting'
+  | 'armed'
+  | 'countdown'
+  | 'recording'
+  | 'paused'
+  | 'finalizing'
+  | 'completed'
+  | 'cancelled'
+  | 'failed'
+
+/** 宿主交互式录制（复用截图遮罩选区 + 录制态独立控制浮窗）选项 */
+export interface MediaCaptureControls {
+  /** 宿主遮罩与控制浮窗接管框选/待命/录制控制全流程 */
+  readonly interactive: true
+  /** 录制期间隐藏调用方窗口并在结束后按需恢复，默认 true */
+  readonly hideCallerWindow?: boolean
+  /** 开录前倒计时秒数 */
+  readonly countdownSec?: 0 | 3 | 5
+}
 
 export interface MediaCaptureSourcesRequest {
   readonly includeScreens?: boolean
@@ -163,7 +184,8 @@ export interface MediaCaptureRegion {
 
 export interface MediaCaptureStartRequest {
   readonly taskId?: ToolTaskId
-  readonly sourceId: string
+  /** 非 interactive 模式必填；interactive 下 fullscreen 可选（默认光标屏）、region 可省略、window 必填 */
+  readonly sourceId?: string
   readonly mode: MediaCaptureMode
   readonly output: ToolPathSlot
   readonly overwrite?: boolean
@@ -173,11 +195,12 @@ export interface MediaCaptureStartRequest {
   readonly includeMicrophone?: boolean
   readonly showCursor?: boolean
   readonly region?: MediaCaptureRegion
+  readonly controls?: MediaCaptureControls
 }
 
 export interface MediaCaptureStartResponse {
   readonly taskId: ToolTaskId
-  readonly state: 'recording'
+  readonly state: 'selecting' | 'armed' | 'recording'
   readonly startedAt: number
 }
 
@@ -192,6 +215,16 @@ export interface MediaCaptureStopResponse {
   readonly container: string
 }
 
+export interface MediaCapturePauseResumeRequest {
+  readonly taskId: ToolTaskId
+}
+
+export interface MediaCapturePauseResumeResponse {
+  readonly taskId: ToolTaskId
+  readonly state: 'recording' | 'paused'
+  readonly durationMs: number
+}
+
 export interface MediaCaptureStatusRequest {
   readonly taskId?: ToolTaskId
 }
@@ -202,6 +235,10 @@ export interface MediaCaptureSessionStatusItem {
   readonly mode: string
   readonly durationMs: number
   readonly bytesWritten: number
+  readonly startedAt?: number
+  readonly outputPath?: string
+  readonly includeSystemAudio?: boolean
+  readonly includeMicrophone?: boolean
   readonly errorMessage?: string
 }
 

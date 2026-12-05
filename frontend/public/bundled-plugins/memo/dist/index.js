@@ -215,17 +215,10 @@ export default function MemoCommand() {
             onSearchTextChange: setSearchText,
             actions: errorActions,
             children: [
-                List.Section({
-                    title: t('panelMemoTitle'),
-                    children: [
-                        List.Item({
-                            id: 'load-error',
-                            title: t('loadErrorTitle'),
-                            subtitle: t('loadErrorSubtitle', { message: displayMessage }),
-                            icon: Icon.ExclamationMark
-                            // 不传 actions：客户端回退到 List 级动作，避免同名动作在动作面板里出现两次
-                        })
-                    ]
+                List.EmptyView({
+                    title: t('loadErrorTitle'),
+                    description: t('loadErrorSubtitle', { message: displayMessage }),
+                    icon: Icon.ExclamationMark
                 })
             ]
         });
@@ -342,65 +335,54 @@ export default function MemoCommand() {
     const globalActions = ActionPanel({ title: t('panelMemoTitle') }, [
         Action({ title: t('newMemoAction'), icon: Icon.Plus, shortcut: { modifiers: ['ctrl'], key: 'n' }, onAction: () => openCreate(query) })
     ]);
-    const items = filtered.length > 0
-        ? filtered.map((item) => {
-            const tags = parseMemoTags(item.tag);
-            const stats = countMemoStats(item.content);
-            const metadataChildren = [
-                ...(tags.length > 0
-                    ? [
-                        List.Item.Detail.Metadata.TagList({
-                            title: t('metaTagsTitle'),
-                            children: tags.map((tag) => List.Item.Detail.Metadata.TagList.Item({ key: tag, text: `#${tag}` }))
-                        })
-                    ]
-                    : []),
-                List.Item.Detail.Metadata.Label({
-                    title: t('metaStatsTitle'),
-                    text: t('metaStatsValue', { chars: stats.chars, lines: stats.lines })
-                }),
-                ...(item.updateTime > 0
-                    ? [List.Item.Detail.Metadata.Label({ title: t('metaUpdatedTitle'), text: formatListDate(item.updateTime) })]
-                    : []),
-                ...(item.createTime > 0
-                    ? [List.Item.Detail.Metadata.Label({ title: t('metaCreatedTitle'), text: formatListDate(item.createTime) })]
-                    : [])
-            ];
-            return List.Item({
-                id: item.id,
-                title: item.title,
-                subtitle: item.tag || undefined,
-                icon: item.pinned ? Icon.Pin : Icon.Document,
-                accessories: [
-                    ...(item.pinned ? [{ tag: t('pinnedTag') }] : []),
-                    ...(item.updateTime > 0 ? [{ text: formatListDate(item.updateTime) }] : [])
-                ],
-                detail: List.Item.Detail({
-                    markdown: item.content || t('emptyContentMarkdown'),
-                    metadata: List.Item.Detail.Metadata({}, metadataChildren)
-                }),
-                actions: ActionPanel({ title: item.title }, [
-                    Action({ title: t('copyContentAction'), icon: Icon.Clipboard, onAction: () => copyText(item.content, t('noContentError'), t('copiedContentToast')) }),
-                    Action({ title: t('pasteContentAction'), icon: Icon.ArrowRight, shortcut: { modifiers: ['ctrl'], key: 'return' }, onAction: () => pasteText(item.content, t('noContentError'), t('pastedContentToast')) }),
-                    Action({ title: item.pinned ? t('unpinMemoAction') : t('pinMemoAction'), icon: Icon.Pin, shortcut: { modifiers: ['ctrl'], key: 'p' }, onAction: () => togglePin(item) }),
-                    Action({ title: t('editMemoAction'), icon: Icon.Pencil, shortcut: { modifiers: ['ctrl'], key: 'e' }, onAction: () => openEdit(item) }),
-                    Action({ title: t('exportMarkdownAction'), icon: Icon.Download, shortcut: { modifiers: ['cmd', 'shift'], key: 'm' }, onAction: () => exportMemoMarkdown(item) }),
-                    // 「新建便签」只放在 List 级：客户端会以「全局操作」附在每条便签的动作后面，这里不再重复
-                    Action({ title: t('copyTitleAction'), icon: Icon.Clipboard, onAction: () => copyText(item.title, t('noTitleError'), t('copiedTitleToast')) }),
-                    Action({ title: t('deleteMemoAction'), icon: Icon.Trash, style: Action.Style.Destructive, shortcut: { modifiers: ['ctrl'], key: 'backspace' }, onAction: () => remove(item) })
-                ])
-            });
-        })
-        : [
-            List.Item({
-                id: 'empty',
-                title: loading ? t('loadingTitle') : query ? t('createWithQueryTitle', { query }) : t('emptyTitle'),
-                subtitle: query ? t('createWithQuerySubtitle') : t('emptySubtitle'),
-                icon: Icon.Plus,
-                detail: List.Item.Detail({ markdown: '' })
-                // 不传 actions：客户端回退到 List 级动作，避免同名动作在动作面板里出现两次
-            })
+    const items = filtered.map((item) => {
+        const tags = parseMemoTags(item.tag);
+        const stats = countMemoStats(item.content);
+        const metadataChildren = [
+            ...(tags.length > 0
+                ? [
+                    List.Item.Detail.Metadata.TagList({
+                        title: t('metaTagsTitle'),
+                        children: tags.map((tag) => List.Item.Detail.Metadata.TagList.Item({ key: tag, text: `#${tag}` }))
+                    })
+                ]
+                : []),
+            List.Item.Detail.Metadata.Label({
+                title: t('metaStatsTitle'),
+                text: t('metaStatsValue', { chars: stats.chars, lines: stats.lines })
+            }),
+            ...(item.updateTime > 0
+                ? [List.Item.Detail.Metadata.Label({ title: t('metaUpdatedTitle'), text: formatListDate(item.updateTime) })]
+                : []),
+            ...(item.createTime > 0
+                ? [List.Item.Detail.Metadata.Label({ title: t('metaCreatedTitle'), text: formatListDate(item.createTime) })]
+                : [])
         ];
+        return List.Item({
+            id: item.id,
+            title: item.title,
+            subtitle: item.tag || undefined,
+            icon: item.pinned ? Icon.Pin : Icon.Document,
+            accessories: [
+                ...(item.pinned ? [{ tag: t('pinnedTag') }] : []),
+                ...(item.updateTime > 0 ? [{ text: formatListDate(item.updateTime) }] : [])
+            ],
+            detail: List.Item.Detail({
+                markdown: item.content || t('emptyContentMarkdown'),
+                metadata: List.Item.Detail.Metadata({}, metadataChildren)
+            }),
+            actions: ActionPanel({ title: item.title }, [
+                Action({ title: t('copyContentAction'), icon: Icon.Clipboard, onAction: () => copyText(item.content, t('noContentError'), t('copiedContentToast')) }),
+                Action({ title: t('pasteContentAction'), icon: Icon.ArrowRight, shortcut: { modifiers: ['ctrl'], key: 'return' }, onAction: () => pasteText(item.content, t('noContentError'), t('pastedContentToast')) }),
+                Action({ title: item.pinned ? t('unpinMemoAction') : t('pinMemoAction'), icon: Icon.Pin, shortcut: { modifiers: ['ctrl'], key: 'p' }, onAction: () => togglePin(item) }),
+                Action({ title: t('editMemoAction'), icon: Icon.Pencil, shortcut: { modifiers: ['ctrl'], key: 'e' }, onAction: () => openEdit(item) }),
+                Action({ title: t('exportMarkdownAction'), icon: Icon.Download, shortcut: { modifiers: ['cmd', 'shift'], key: 'm' }, onAction: () => exportMemoMarkdown(item) }),
+                // 「新建便签」只放在 List 级：客户端会以「全局操作」附在每条便签的动作后面，这里不再重复
+                Action({ title: t('copyTitleAction'), icon: Icon.Clipboard, onAction: () => copyText(item.title, t('noTitleError'), t('copiedTitleToast')) }),
+                Action({ title: t('deleteMemoAction'), icon: Icon.Trash, style: Action.Style.Destructive, shortcut: { modifiers: ['ctrl'], key: 'backspace' }, onAction: () => remove(item) })
+            ])
+        });
+    });
     const tagDropdownItems = [
         List.Dropdown.Item({ value: TAG_FILTER_ALL, title: t('tagFilterAll'), icon: Icon.Tag }),
         List.Dropdown.Item({ value: TAG_FILTER_PINNED, title: t('tagFilterPinned'), icon: Icon.Pin }),
@@ -437,11 +419,19 @@ export default function MemoCommand() {
             ]
         },
         actions: globalActions,
-        children: [
-            List.Section({
-                title: t('sectionTitle', { filtered: filtered.length, total: memos.length }),
-                children: items
-            })
-        ]
+        children: items.length > 0
+            ? [
+                List.Section({
+                    title: t('sectionTitle', { filtered: filtered.length, total: memos.length }),
+                    children: items
+                })
+            ]
+            : [
+                List.EmptyView({
+                    title: loading ? t('loadingTitle') : query ? t('createWithQueryTitle', { query }) : t('emptyTitle'),
+                    description: query ? t('createWithQuerySubtitle') : t('emptySubtitle'),
+                    icon: Icon.Plus
+                })
+            ]
     });
 }

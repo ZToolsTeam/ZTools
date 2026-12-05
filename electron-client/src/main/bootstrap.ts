@@ -48,6 +48,7 @@ import {
   type CloseRequestOrigin
 } from './windows/close-behavior.js'
 import { TrayController } from './windows/tray-controller.js'
+import { TrayWindowRestoreCoordinator, type TrayWindowRestoreTargets } from './windows/tray-window-restore.js'
 import { LauncherController } from './windows/launcher-controller.js'
 import { WindowRegistry } from './windows/window-registry.js'
 import { SuperPanelController } from './super-panel/controller.js'
@@ -66,11 +67,13 @@ import { createPlatformProcessDiscoveryAdapter } from './platform/process-discov
 import { createPathSemanticsAdapter } from './platform/path-semantics.js'
 import { createSystemPlatformAdapter } from './platform/system.js'
 import { createWindowsSystemPlatformAdapter } from './platform/windows/system.js'
+import { configureWindowsIconCache, stopWindowsIconCache } from './platform/windows/application-icon.js'
 import { createPlatformWindowLifecyclePolicy } from './platform/window-lifecycle.js'
 import { ApplicationLifecycle, runCleanupActions } from './application-lifecycle.js'
 import { createAndAttachElectronReferenceRuntime } from './platform/electron-reference-runtime.js'
 import { closeDesktopNotifications, showDesktopNotification } from './platform/desktop-notification.js'
 import { parseDevRuntimeOptions } from './runtime/dev-options.js'
+import { resolveRuntimeAppVersion } from './runtime/runtime-app-version.js'
 import { RuntimeLock } from './runtime/runtime-lock.js'
 import { resolveRuntimePaths } from './runtime/runtime-paths.js'
 import { PluginStateService } from './services/plugin-state-service.js'
@@ -94,6 +97,12 @@ if (devRuntimeOptions.isolatedUserDataRoot) {
 }
 
 const processStartedAt = Date.now()
+const runtimeAppVersion = resolveRuntimeAppVersion({
+  isPackaged: app.isPackaged,
+  packageVersion: app.getVersion(),
+  platform: process.platform,
+  appPath: app.getAppPath()
+})
 const initialLaunchIntent = parseLaunchIntent(process.argv)
 const healthCheckRequested = process.argv.some((argument) => argument === '--health-check')
 const normalizedRequestedDataRoot = devRuntimeOptions.requestedDataRoot
@@ -212,6 +221,7 @@ const webRoot = path.resolve(__dirname, '../assets/web')
 const lifecyclePolicy = createPlatformWindowLifecyclePolicy(process.platform)
 const applicationLifecycle = new ApplicationLifecycle()
 const registry = new WindowRegistry()
+const trayWindowRestore = new TrayWindowRestoreCoordinator()
 let router: IpcRouter | null = null
 let services: CoreServices | null = null
 let webResources: WebResourceService | null = null
@@ -394,6 +404,7 @@ function stopApplication(): Promise<void> {
         () => ownedLauncher?.stop(),
         () => ownedPanel?.stop(),
         () => ownedRouter?.stop(),
+        () => stopWindowsIconCache(),
         () => ownedServices?.stop(),
         () => closeDesktopNotifications(),
         async () => { try { await runtimeLock?.release() } finally { runtimeLock = null } },
@@ -452,7 +463,7 @@ function runHealthCheck(): Record<string, unknown> {
     schemaVersion: 1,
     state: healthy ? 'healthy' : 'unhealthy',
     healthy,
-    appVersion: app.getVersion(),
+    appVersion: runtimeAppVersion,
     platform: process.platform,
     arch: process.arch,
     installRoot: path.dirname(app.getPath('exe')),
@@ -494,6 +505,7 @@ function toggleMainWindow(): void {
     return
   }
   if (mainWindow.isMinimized()) {
+    trayWindowRestore.recordSurfaceShown('dashboard')
     mainWindow.restore()
     mainWindow.show()
     mainWindow.focus()
@@ -503,6 +515,7 @@ function toggleMainWindow(): void {
     mainWindow.hide()
     return
   }
+  trayWindowRestore.recordSurfaceShown('dashboard')
   launcher?.hide()
   mainWindow.show()
   mainWindow.focus()
@@ -515,6 +528,7 @@ function showMainWindow(): void {
     pendingWakeTarget = 'main'
     return
   }
+  trayWindowRestore.recordSurfaceShown('dashboard')
   launcher?.hide()
   if (!mainWindow || mainWindow.isDestroyed()) {
     if (lifecyclePolicy.reopenMainWindowOnActivate && router && services) {
@@ -557,6 +571,39 @@ function openLauncherWindow(): void {
     return
   }
   showMainWindow()
+}
+
+function getTrayWindowRestoreTargets(): TrayWindowRestoreTargets {
+  return {
+    isMainWindowFocused: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
+    showMainWindow,
+    hideMainWindow: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.hide()
+      }
+    },
+    isLauncherFocused: () => Boolean(launcher?.isFocused()),
+    showLauncher: openLauncherWindow,
+    hideLauncher: () => launcher?.hide()
+  }
+}
+
+function toggleTrayPrimaryWindow(): void {
+  if (applicationLifecycle.cancellationRequested) return
+  if (!launchIntentReady) {
+    pendingWakeTarget = trayWindowRestore.lastSurface === 'launcher' ? 'launcher' : 'main'
+    return
+  }
+  trayWindowRestore.toggleFromTray(getTrayWindowRestoreTargets())
+}
+
+function restoreTrayPrimaryWindow(): void {
+  if (applicationLifecycle.cancellationRequested) return
+  if (!launchIntentReady) {
+    pendingWakeTarget = trayWindowRestore.lastSurface === 'launcher' ? 'launcher' : 'main'
+    return
+  }
+  trayWindowRestore.restoreFromTray(getTrayWindowRestoreTargets())
 }
 
 let currentSettingsAccelerator: string = SHELL_SHORTCUTS.OPEN_SETTINGS
@@ -625,7 +672,8 @@ function createTrayController(state: {
     ...(devRuntimeOptions.isDevIsolated ? { toolTip: 'ZTools [DEV]' } : {}),
     ...state,
     showMainWindow,
-    togglePrimaryWindow: toggleMainWindow,
+    togglePrimaryWindow: toggleTrayPrimaryWindow,
+    restorePrimaryWindow: restoreTrayPrimaryWindow,
     openLauncher: openLauncherWindow,
     openSettings: () => openMainWindowAt('/advanced-settings'),
     openAbout: () => openMainWindowAt('/about'),
@@ -715,6 +763,9 @@ function createMainWindowInstance(): BrowserWindow {
     if (quitAllowed) return
     event.preventDefault()
     void requestMainWindowClose('closeButton')
+  })
+  window.on('show', () => {
+    trayWindowRestore.recordSurfaceShown('dashboard')
   })
   window.on('blur', () => {
     router?.setRecorderCaptureActive(false)
@@ -1135,7 +1186,7 @@ if (!app.requestSingleInstanceLock()) {
     }
     const createdServices = await runLifecyclePhase('core-services.create', () => createCoreServices(
       runtimePaths,
-      app.getVersion(),
+      runtimeAppVersion,
       webVersion,
       nativeRuntime.nativeHost,
       nativeRuntime.serviceClient,
@@ -1152,6 +1203,11 @@ if (!app.requestSingleInstanceLock()) {
       }
     ))
     services = createdServices
+    if (process.platform === 'win32') {
+      configureWindowsIconCache({
+        cacheDir: path.join(createdServices.dataRoot, 'cache', 'win-icons')
+      })
+    }
     createdServices.focus.setNotificationHandler(showDesktopNotification)
     // 冷启动语言必须在 nativeRuntime.start() 之前确定并写入 ZTOOLS_LOCALE / globalThis.__ztoolsLocale
     const startupLocale = await resolveStartupLocale({
@@ -1280,6 +1336,12 @@ if (!app.requestSingleInstanceLock()) {
         await mainWindow.loadURL('ztools://web/index.html')
       },
       toggleMainWindow,
+      launcherWindow: {
+        isLauncherWebContents: (webContentsId) => launcher?.webContentsId === webContentsId,
+        isVisible: () => Boolean(launcher?.isVisible()),
+        hide: () => launcher?.hide(),
+        show: () => launcher?.show()
+      },
       forwardHotkeyToRecorder: (accelerator) => {
         if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isFocused()) {
           return false
@@ -1374,6 +1436,12 @@ if (!app.requestSingleInstanceLock()) {
         },
         showMainWindow,
         navigateMainWindow,
+        onShow: () => {
+          trayWindowRestore.recordSurfaceShown('launcher')
+        },
+        onBlurHide: () => {
+          trayWindowRestore.recordLauncherBlurHide()
+        },
         hideMainWindow: () => {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.hide()

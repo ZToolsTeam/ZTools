@@ -20,9 +20,9 @@ function fixtureApp(root, { withPlist = true } = {}) {
 // 模拟系统工具：记录调用顺序；hdiutil create 写出产物
 function fakeExec({ signed = true, failOn } = {}) {
   const calls = []
-  const exec = (cmd, args) => {
+  const exec = (cmd, args, options) => {
     const name = `${path.basename(cmd)} ${args[0]}`
-    calls.push({ name, cmd, args })
+    calls.push({ name, cmd, args, options })
     if (failOn && name === failOn) throw new Error(`模拟失败: ${failOn}`)
     if (name === 'codesign --verify' && args.includes('--deep') && !signed) throw new Error('code object is not signed at all')
     if (name === 'ditto ' + args[0]) fs.cpSync(args[0], args[1], { recursive: true })
@@ -48,7 +48,7 @@ test('参数校验：必须是绝对路径、正确扩展名，签名身份格�
   assert.throws(() => parseDmgArguments(['--app', '/x/ZTools.app', '--output', '/x/a.dmg', '--sign-identity', IDENTITY, '--allow-unsigned']), /不能同时使用/)
   assert.throws(() => parseDmgArguments(['--app', '/x/ZTools.app', '--output', '/x/a.dmg', '--unknown']), /Unknown option/)
   assert.deepEqual(parseDmgArguments(['--app', '/x/ZTools.app', '--output', '/x/a.dmg', '--sign-identity', IDENTITY]), {
-    help: false, app: '/x/ZTools.app', output: '/x/a.dmg', signIdentity: IDENTITY, allowUnsigned: false
+    help: false, app: path.resolve('/x/ZTools.app'), output: path.resolve('/x/a.dmg'), signIdentity: IDENTITY, allowUnsigned: false
   })
 })
 
@@ -97,13 +97,16 @@ test('成功路径：ditto 复制 → Applications 快捷方式 → hdiutil 生�
     const output = path.join(s.root, 'ZTools.dmg')
     const fake = fakeExec()
     let stagedEntries
-    const exec = (cmd, args) => {
+    const exec = (cmd, args, options) => {
       if (path.basename(cmd) === 'hdiutil' && args[0] === 'create') {
         const src = args[args.indexOf('-srcfolder') + 1]
         stagedEntries = fs.readdirSync(src).sort()
-        assert.equal(fs.readlinkSync(path.join(src, 'Applications')), '/Applications')
+        assert.equal(fs.readlinkSync(path.join(src, 'Applications')).replace(/^[A-Za-z]:/, '').replaceAll('\\', '/'), '/Applications')
+        assert.equal(args[args.indexOf('-format') + 1], 'ULMO')
+        assert.equal(args.includes('-imagekey'), false)
+        assert.equal(options.timeout, 1_200_000)
       }
-      return fake.exec(cmd, args)
+      return fake.exec(cmd, args, options)
     }
     const result = createMacDmg({ app, output }, { platform: 'darwin', exec, tmpdir: () => s.tmp, log: () => {} })
     assert.deepEqual(fake.calls.map((c) => c.name), ['codesign --verify', `ditto ${app}`, 'hdiutil create', 'hdiutil verify'])
