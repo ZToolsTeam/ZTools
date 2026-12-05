@@ -137,9 +137,6 @@ const loadDiagnosticHost = async () => {
     if (info?.platform === 'windows' || info?.platform === 'macos') {
       diagnosticPlatform.value = info.platform
       diagnosticPlatformReadFailed.value = false
-      if (info.platform === 'windows') {
-        void initDefaultFsPath()
-      }
       return
     }
     diagnosticPlatform.value = 'unknown'
@@ -419,85 +416,9 @@ const powerAction = async (action) => {
 // ==========================================
 // Tab 3: 文件系统
 // ==========================================
-// 禁止硬编码未授权的系统目录路径；初始化后按宿主隔离缓存临时目录自动填充
-const fsPath = ref('')
+const fsPath = ref('C:\\Windows\\System32\\drivers\\etc\\hosts')
 const fsContent = ref('')
 const fsWriteContent = ref('Hello ZTools!')
-
-const joinTempDiagnosticsFile = (tempDir) => {
-  if (typeof tempDir !== 'string') return ''
-  const trimmed = tempDir.trim()
-  if (!trimmed) return ''
-  const normalized = trimmed.replace(/[\\/]+$/, '')
-  const sep = normalized.includes('\\') ? '\\' : '/'
-  return `${normalized}${sep}diagnostics-test.txt`
-}
-
-const initDefaultFsPath = async () => {
-  if (fsPath.value) return
-  try {
-    const getTempPath =
-      typeof sys?.getPath === 'function'
-        ? () => sys.getPath('temp')
-        : typeof window.ztools?.sys?.getPath === 'function'
-          ? () => window.ztools.sys.getPath('temp')
-          : null
-    if (!getTempPath) return
-    const tempDir = await getTempPath()
-    if (!fsPath.value) {
-      fsPath.value = joinTempDiagnosticsFile(tempDir)
-    }
-  } catch (err) {
-    // 未获取到缓存目录时保持路径留空，等待用户手动输入或通过文件对话框授权
-    console.warn('[Diagnostics] 获取临时目录失败:', err)
-  }
-}
-
-const extractSelectedFilePath = (result) => {
-  if (!result || result.canceled === true) return ''
-  if (typeof result === 'string') return result.trim()
-  if (typeof result.filePath === 'string' && result.filePath.trim()) {
-    return result.filePath.trim()
-  }
-  if (Array.isArray(result.filePaths) && result.filePaths.length > 0) {
-    const first = result.filePaths[0]
-    if (typeof first === 'string') return first.trim()
-    if (first && typeof first.path === 'string') return first.path.trim()
-  }
-  if (Array.isArray(result) && typeof result[0] === 'string') {
-    return result[0].trim()
-  }
-  return ''
-}
-
-const fsSelectExternalFile = async () => {
-  if (!canRunWindowsOnlyDiagnostic(t('diagnostics.win.dialogOpenTitle'))) return
-  try {
-    const openDialog =
-      typeof win?.showOpenDialog === 'function'
-        ? (options) => win.showOpenDialog(options)
-        : typeof window.ztools?.window?.showOpenDialog === 'function'
-          ? (options) => window.ztools.window.showOpenDialog(options)
-          : typeof window.ztools?.win?.showOpenDialog === 'function'
-            ? (options) => window.ztools.win.showOpenDialog(options)
-            : null
-    if (!openDialog) {
-      throw new Error(t('diagnostics.batch.invalidResponse'))
-    }
-    const res = await openDialog({
-      title: t('diagnostics.win.dialogOpenTitle'),
-      filters: [{ name: t('diagnostics.win.dialogAllFiles'), extensions: ['*'] }],
-      properties: ['openFile']
-    })
-    const selectedPath = extractSelectedFilePath(res)
-    if (selectedPath) {
-      fsPath.value = selectedPath
-      log(t('diagnostics.win.dialogResultLog', { result: selectedPath }), 'success')
-    }
-  } catch (e) {
-    log(e, 'error')
-  }
-}
 
 const fsRead = async () => {
   if (!canRunWindowsOnlyDiagnostic(t('diagnostics.fs.opRead'))) return
@@ -639,7 +560,7 @@ const winOpenDialog = async (type) => {
     if (type === 'openMulti') {
       res = await win.showOpenDialog({
         title: t('diagnostics.win.dialogOpenMultiTitle'),
-        properties: ['openFile', 'multiSelections']
+        multiSelections: true
       })
     }
     if (type === 'save') {
@@ -649,8 +570,9 @@ const winOpenDialog = async (type) => {
       })
     }
     if (type === 'folder') {
-      res = await win.showSelectFolderDialog({
-        title: t('diagnostics.win.dialogFolderTitle')
+      res = await win.showOpenDialog({
+        title: t('diagnostics.win.dialogFolderTitle'),
+        openDirectory: true
       })
     }
     log(t('diagnostics.win.dialogResultLog', { result: JSON.stringify(res) }), 'success')
@@ -818,7 +740,7 @@ const triggerOps = async (op) => {
         },
         action: {
           mode: 'builtin',
-          target: 'toggle_main_window',
+          target: 'activate',
           params: {}
         },
         enabled: true
@@ -929,7 +851,7 @@ const testPrivileged = async (action) => {
 const screenOps = async (op) => {
   try {
     if (op === 'capture') {
-      const base64 = await screen.capture()
+      const base64 = await screen.capture({})
       log(t('diagnostics.screen.captureLog', { length: base64?.length || 0 }), 'success')
     }
     if (op === 'displays') {
@@ -1174,16 +1096,7 @@ onBeforeUnmount(() => {
               class="diag-stack"
             >
               <RcCard :title="t('diagnostics.fs.cardTitle')">
-                <div class="flex gap-2 mb-3 items-center">
-                  <a-input v-model:value="fsPath" :addon-before="t('diagnostics.fs.pathAddon')" class="flex-1" />
-                  <RcButton
-                    variant="secondary"
-                    data-test="fs-select-external-file"
-                    @click="fsSelectExternalFile"
-                  >
-                    {{ t('diagnostics.win.dialogOpenTitle') }}
-                  </RcButton>
-                </div>
+                <a-input v-model:value="fsPath" :addon-before="t('diagnostics.fs.pathAddon')" class="mb-3" />
                 <div class="diag-actions">
                   <RcButton variant="secondary" @click="fsRead">{{ t('diagnostics.fs.readBtn') }}</RcButton>
                   <RcButton variant="secondary" @click="fsCheckExists">{{ t('diagnostics.fs.checkExistsBtn') }}</RcButton>

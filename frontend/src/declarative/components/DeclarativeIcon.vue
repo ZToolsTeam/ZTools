@@ -1,24 +1,20 @@
 <template>
   <span
     class="inline-flex items-center justify-center flex-shrink-0"
-    :class="isThumbnail ? 'rounded-[5px] overflow-hidden border border-[var(--rc-border)] bg-[var(--rc-surface-hover)] decl-icon-thumbnail' : ''"
     :style="customStyle"
   >
-    <!-- DataURL 或外链图片（禁用 Referer 以兼容视频平台封面图防盗链；加载失败自动回退默认图标） -->
+    <!-- DataURL 或外链图片（禁用 Referer 以兼容视频平台封面图防盗链） -->
     <img
-      v-if="showImage"
+      v-if="isImageSource"
       :src="imageUrl"
       referrerpolicy="no-referrer"
-      :width="isThumbnail ? 48 : size"
-      :height="isThumbnail ? 32 : size"
-      :class="isThumbnail ? 'w-full h-full object-cover' : 'w-full h-full object-contain'"
+      class="w-full h-full object-contain"
       alt=""
-      @error="handleImageError"
     />
     <!-- 内置图标（线性描边；圆点类为实心）；未知图标名显示中性圆角方块轮廓 -->
     <svg
       v-else
-      :class="isThumbnail ? 'w-4 h-4' : 'w-full h-full'"
+      class="w-full h-full"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
@@ -35,7 +31,7 @@
 </template>
 
 <script setup>
-import { computed, ref, watch } from "vue";
+import { computed } from "vue";
 import { normalizeIconName, resolveIconShape } from "../icons.js";
 import { resolveThemeColor } from "../colors.js";
 
@@ -54,8 +50,6 @@ const props = defineProps({
   }
 });
 
-const imageFailed = ref(false);
-
 const rawSource = computed(() => {
   if (!props.icon) return "";
   if (typeof props.icon === "string") return props.icon;
@@ -63,42 +57,16 @@ const rawSource = computed(() => {
   return "";
 });
 
-const rawFallback = computed(() => {
-  if (props.icon && typeof props.icon === "object" && typeof props.icon.fallback === "string") {
-    return props.icon.fallback;
-  }
-  return "";
-});
-
-const isThumbnail = computed(
-  () => Boolean(props.icon && typeof props.icon === "object" && props.icon.variant === "thumbnail")
-);
-
-watch(rawSource, () => {
-  imageFailed.value = false;
-});
-
-function handleImageError() {
-  imageFailed.value = true;
-}
+const iconKey = computed(() => normalizeIconName(rawSource.value));
 
 const isImageSource = computed(() => {
   const k = rawSource.value.trim().toLowerCase();
   return k.startsWith("data:") || k.startsWith("http://") || k.startsWith("https://");
 });
 
-const showImage = computed(() => isImageSource.value && !imageFailed.value);
-
 const imageUrl = computed(() => rawSource.value.trim());
 
-const effectiveSvgSource = computed(() => {
-  if (isImageSource.value) return rawFallback.value;
-  return rawSource.value.trim() ? rawSource.value : rawFallback.value;
-});
-
-const iconKey = computed(() => normalizeIconName(effectiveSvgSource.value));
-
-const shape = computed(() => resolveIconShape(effectiveSvgSource.value));
+const shape = computed(() => resolveIconShape(rawSource.value));
 
 // Color.* 语义色按深色主题写死，必须经 resolveThemeColor 换成跟随主题的变量
 const tint = computed(
@@ -108,8 +76,8 @@ const tint = computed(
 );
 
 const customStyle = computed(() => ({
-  width: isThumbnail.value ? "48px" : `${props.size}px`,
-  height: isThumbnail.value ? "32px" : `${props.size}px`,
+  width: `${props.size}px`,
+  height: `${props.size}px`,
   color: tint.value || "inherit"
 }));
 </script>

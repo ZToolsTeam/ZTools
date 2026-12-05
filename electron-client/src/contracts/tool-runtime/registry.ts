@@ -110,8 +110,6 @@ export const TOOL_RUNTIME_PRIMITIVES: readonly ToolPrimitiveCatalogEntry[] = Obj
       'tool_media_capture_sources',
       'tool_media_capture_start',
       'tool_media_capture_stop',
-      'tool_media_capture_pause',
-      'tool_media_capture_resume',
       'tool_media_capture_status'
     ] as const),
     requiredPermissions: Object.freeze(['screen'] as const)

@@ -5957,7 +5957,7 @@
        * @param {Object} options - 对话框选项
        * @param {string} options.title - 对话框标题
        * @param {string} options.defaultPath - 默认路径
-       * @param {string|Array<{name: string, extensions: string[]}>} options.filters - 文件过滤器，支持 "文本文件 (*.txt)|*.txt" 或 Electron FileFilter 数组 [{ name: 'Images', extensions: ['png', 'jpg'] }]
+       * @param {string} options.filters - 文件过滤器，如 "文本文件 (*.txt)|*.txt"
        * @param {Array<string>} options.properties - 属性数组，如 ['multiSelections', 'openDirectory']
        * @returns {Promise<{filePath?: string, fileUrl?: string, filePaths?: Array<{path: string, fileUrl?: string}>, canceled: boolean}>}
        * @note 此接口不设超时限制，会一直等待用户选择或取消
@@ -5975,7 +5975,7 @@
        * @param {string} options.title - 对话框标题
        * @param {string} options.defaultPath - 初始目录路径
        * @param {string} options.defaultName - 默认文件名
-       * @param {string|Array<{name: string, extensions: string[]}>} options.filters - 文件过滤器，支持 "文本文件 (*.txt)|*.txt" 或 Electron FileFilter 数组 [{ name: 'Images', extensions: ['png', 'jpg'] }]
+       * @param {string} options.filters - 文件过滤器，如 "文本文件 (*.txt)|*.txt"
        * @returns {Promise<{filePath?: string, fileUrl?: string, canceled: boolean}>}
        * @note 此接口不设超时限制，会一直等待用户选择或取消
        */
@@ -7362,33 +7362,8 @@
         const refs = this.references
         refs._options(options, ['signal'])
         refs._options(params, mode === 'open' ? ['title', 'filters', 'properties'] : mode === 'save' ? ['title', 'filters', 'defaultName'] : ['title', 'access'])
-        for (const key of ['title', 'defaultName']) if (params[key] !== undefined && (typeof params[key] !== 'string' ||
+        for (const key of ['title', 'filters', 'defaultName']) if (params[key] !== undefined && (typeof params[key] !== 'string' ||
             params[key].includes('\0') || new TextEncoder().encode(params[key]).length > 4096)) throw refs._error('INVALID_REQUEST', resolveSdkErrorText('invalidFileDialogPrompt'))
-        if (params.filters !== undefined) {
-          const encoder = new TextEncoder()
-          if (typeof params.filters === 'string') {
-            if (params.filters.includes('\0') || encoder.encode(params.filters).length > 4096) throw refs._error('INVALID_REQUEST', resolveSdkErrorText('invalidFileDialogPrompt'))
-          } else if (Array.isArray(params.filters)) {
-            if (params.filters.length > 32) throw refs._error('INVALID_REQUEST', resolveSdkErrorText('invalidFileDialogPrompt'))
-            let totalBytes = 0
-            for (const item of params.filters) {
-              if (!item || typeof item !== 'object' || Array.isArray(item) || Object.getPrototypeOf(item) !== Object.prototype ||
-                  Object.keys(item).some(key => key !== 'name' && key !== 'extensions') ||
-                  typeof item.name !== 'string' || item.name.includes('\0') || !item.name.trim() || item.name.trim().length > 128 ||
-                  !Array.isArray(item.extensions) || !item.extensions.length || item.extensions.length > 64) {
-                throw refs._error('INVALID_REQUEST', resolveSdkErrorText('invalidFileDialogPrompt'))
-              }
-              totalBytes += encoder.encode(item.name.trim()).length
-              for (const ext of item.extensions) {
-                if (typeof ext !== 'string' || ext.includes('\0') || !ext.trim()) throw refs._error('INVALID_REQUEST', resolveSdkErrorText('invalidFileDialogPrompt'))
-                totalBytes += encoder.encode(ext).length
-              }
-              if (totalBytes > 4096) throw refs._error('INVALID_REQUEST', resolveSdkErrorText('invalidFileDialogPrompt'))
-            }
-          } else {
-            throw refs._error('INVALID_REQUEST', resolveSdkErrorText('invalidFileDialogPrompt'))
-          }
-        }
         if (params.defaultName !== undefined) { refs._relative(params.defaultName, false); if (params.defaultName.includes('/')) throw refs._error('INVALID_REQUEST', resolveSdkErrorText('saveNameSingleFileOnly')) }
         if (params.properties !== undefined && (!Array.isArray(params.properties) || !params.properties.length || params.properties.length > 3 ||
             new Set(params.properties).size !== params.properties.length || params.properties.some(item => !['openFile', 'openDirectory', 'multiSelections'].includes(item)))) {

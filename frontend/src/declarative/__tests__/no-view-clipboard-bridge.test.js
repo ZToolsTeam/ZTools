@@ -17,19 +17,16 @@ const pluginFiles = (id) => ({
 
 let calls
 let copyResult
-let hudResult
 beforeEach(() => {
   setDeclarativeBridge(null)
   calls = []
   copyResult = { success: true, data: { success: true } }
-  hudResult = { success: true, data: { shown: true } }
   window.__ztoolsElectron = {
     transport: {
       methods: new Proxy({}, {
         get: (_t, method) => async (request) => {
           calls.push([method, request?.params])
           if (method === 'clipboard_copy_text') return { messageId: request.messageId, ...copyResult }
-          if (method === 'hud_show') return { messageId: request.messageId, ...hudResult }
           return { messageId: request?.messageId, success: false, error: { code: 'NOT_SUPPORTED', message: `未实现 ${method}` } }
         }
       })
@@ -55,68 +52,6 @@ describe('无界面命令的剪贴板 Bridge', () => {
     await expect(
       executeDeclarativeNoViewCommand('clip-cmd-fail', { featureCode: 'copy-now', readFile: async (_pid, p) => files[p] })
     ).rejects.toMatchObject({ code: 'NO_VIEW_EXECUTION_ERROR', message: expect.stringContaining('8 MiB') })
-  })
-
-  it('没有页面 Bridge 时补上 showHUD，no-view 命令通过宿主 hud_show 弹出系统 HUD', async () => {
-    const hudPluginFiles = {
-      'plugin.json': JSON.stringify({
-        id: 'hud-cmd-ok',
-        name: '全局取色测试',
-        version: '1.0.0',
-        description: 'test',
-        author: 'Indie Dev',
-        entry: 'dist/index.js',
-        icon: 'icon.svg',
-        permissions: ['clipboard'],
-        features: [{ code: 'pick-hud', explain: '取色并弹 HUD', mode: 'no-view' }]
-      }),
-      'dist/index.js': `
-        import { Clipboard, showHUD } from '@ztools/declarative-ui'
-        export async function pickHud() {
-          await Clipboard.copy('#0A84FF')
-          await showHUD('已取色 #0A84FF 并复制')
-        }
-      `
-    }
-    await executeDeclarativeNoViewCommand('hud-cmd-ok', {
-      featureCode: 'pick-hud',
-      readFile: async (_pid, p) => hudPluginFiles[p]
-    })
-    expect(calls.filter(([m]) => m === 'hud_show').map(([, p]) => p)).toEqual([
-      { message: '已取色 #0A84FF 并复制' }
-    ])
-  })
-
-  it('hud_show 失败时只告警不阻断已完成的剪贴板复制命令', async () => {
-    hudResult = { success: false, error: { code: 'SCREEN_ERROR', message: 'HUD 窗口暂不可用' } }
-    const hudFailFiles = {
-      'plugin.json': JSON.stringify({
-        id: 'hud-cmd-fail',
-        name: 'HUD 降级测试',
-        version: '1.0.0',
-        description: 'test',
-        author: 'Indie Dev',
-        entry: 'dist/index.js',
-        icon: 'icon.svg',
-        permissions: ['clipboard'],
-        features: [{ code: 'pick-hud', explain: '取色并弹 HUD', mode: 'no-view' }]
-      }),
-      'dist/index.js': `
-        import { Clipboard, showHUD } from '@ztools/declarative-ui'
-        export async function pickHud() {
-          await Clipboard.copy('#123456')
-          await showHUD('已取色 #123456')
-          return '完成'
-        }
-      `
-    }
-    const res = await executeDeclarativeNoViewCommand('hud-cmd-fail', {
-      featureCode: 'pick-hud',
-      readFile: async (_pid, p) => hudFailFiles[p]
-    })
-    expect(res.message).toBe('完成')
-    expect(calls.filter(([m]) => m === 'clipboard_copy_text').map(([, p]) => p)).toEqual([{ text: '#123456' }])
-    expect(calls.filter(([m]) => m === 'hud_show').length).toBe(1)
   })
 
   it('页面已注册完整 Bridge 时不覆盖', async () => {

@@ -1,7 +1,6 @@
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { CallerIdentity } from '../../contracts/capabilities.js'
-import { errorCodes, ZToolsError } from '../../contracts/errors.js'
 import { validateFolderSyncRequest, type FolderSyncRequest, type SyncDiff } from '../../contracts/folder-sync.js'
 import type { PathAccessAdapter } from '../platform/path-access.js'
 import { isProtectedSystemPath } from './host-plugins/shared-utils.js'
@@ -26,20 +25,18 @@ export class FolderSyncService {
   async stop() {
     this.#stopped = true
     const adapters = new Set<PathAccessAdapter>()
-    const stoppingError = new ZToolsError(errorCodes.appStopping, 'Folder sync service is stopping', { i18nKey: 'error.APP_STOPPING' })
-    for (const job of this.#jobs.values()) { job.controller.abort(stoppingError); if (job.adapter) adapters.add(job.adapter) }
+    for (const job of this.#jobs.values()) { job.controller.abort(); if (job.adapter) adapters.add(job.adapter) }
     for (const plan of this.#plans.values()) { clearTimeout(plan.timer); adapters.add(plan.adapter) }
     this.#plans.clear()
     await Promise.all([...adapters].map(adapter => adapter.stop()))
   }
   async closeOwner(webContentsId: number) {
-    const closedError = new ZToolsError(errorCodes.callerDestroyed, 'Caller window was closed', { i18nKey: 'error.CALLER_DESTROYED' })
-    for (const [key, job] of this.#jobs) if (key.startsWith(`${webContentsId}:`)) job.controller.abort(closedError)
+    for (const [key, job] of this.#jobs) if (key.startsWith(`${webContentsId}:`)) job.controller.abort()
     for (const [key, plan] of this.#plans) if (plan.caller.webContentsId === webContentsId) await this.#discard(key)
   }
   cancel(id: string, caller: CallerIdentity) {
     const job = this.#jobs.get(ownerKey(caller)), matches = job?.id === id
-    if (matches) job.controller.abort(new ZToolsError(errorCodes.cancelled, 'Folder sync operation was cancelled', { i18nKey: 'error.CANCELLED' }))
+    if (matches) job.controller.abort()
     return { success: true, cancelRequested: matches }
   }
   async #discard(key: string) {

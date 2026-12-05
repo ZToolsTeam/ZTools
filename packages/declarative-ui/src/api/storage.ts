@@ -22,7 +22,7 @@ export const LocalStorage = {
   async getItem<T = unknown>(key: string): Promise<T | undefined> {
     const bridge = getDeclarativeBridge();
     if (bridge?.storageGetItem) {
-      return (await bridge.storageGetItem(key)) as T | undefined;
+      return await bridge.storageGetItem(key);
     }
 
     if (typeof localStorage !== "undefined") {
@@ -126,7 +126,7 @@ export const LocalStorage = {
   async allItems<T = unknown>(): Promise<Record<string, T>> {
     const bridge = getDeclarativeBridge();
     if (bridge?.storageAll) {
-      return (await bridge.storageAll()) as Record<string, T>;
+      return await bridge.storageAll();
     }
 
     const result: Record<string, T> = {};

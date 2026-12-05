@@ -103,8 +103,8 @@
 
     <!-- 底部 Fluent / Raycast 风格三段式快捷动作栏 -->
     <div class="px-4 py-2 border-t border-[var(--rc-border)] flex items-center justify-between gap-3 bg-[var(--rc-surface-subtle)] text-xs text-[var(--rc-text-muted)]">
-      <!-- 左侧：返回导航与分栏切换（严禁被右侧动作按钮压缩导致 Esc 键帽被遮挡） -->
-      <div class="flex items-center gap-3 flex-shrink-0 whitespace-nowrap">
+      <!-- 左侧：返回导航与分栏切换 -->
+      <div class="flex items-center gap-3 min-w-0">
         <button
           v-if="canGoBack"
           type="button"
@@ -153,47 +153,47 @@
       </div>
 
       <!-- 右侧：对齐 Raycast「主动作 (Enter) + 次动作 (Ctrl+Enter) + 动作面板 (Ctrl+K)」三段式直观按钮栏 -->
-      <div class="flex items-center gap-2 min-w-0 flex-1 justify-end overflow-hidden">
+      <div class="flex items-center gap-2 flex-shrink-0">
         <RcButton
           v-if="primaryAction"
           :variant="isDestructiveAction(primaryAction) ? 'danger' : 'soft'"
           size="sm"
-          class="decl-foot-btn min-w-0"
+          class="decl-foot-btn"
           :class="isDestructiveAction(primaryAction) ? 'is-destructive' : 'is-primary'"
           :kbd="primaryShortcutCombo"
           :title="t('declarative.footer.primaryTitle', { shortcut: primaryShortcutCombo })"
           data-decl-primary
           @click="executeAction(primaryAction)"
         >
-          <span class="truncate max-w-[180px] min-w-0">{{ resolveActionTitle(primaryAction) }}</span>
+          <span class="truncate max-w-[180px]">{{ resolveActionTitle(primaryAction) }}</span>
         </RcButton>
 
         <RcButton
           v-if="secondaryAction && secondaryAction !== primaryAction"
           :variant="isDestructiveAction(secondaryAction) ? 'danger' : 'secondary'"
           size="sm"
-          class="decl-foot-btn min-w-0"
+          class="decl-foot-btn"
           :class="isDestructiveAction(secondaryAction) ? 'is-destructive' : 'is-neutral'"
           :kbd="secondaryShortcutCombo"
           :title="t('declarative.footer.secondaryTitle', { shortcut: secondaryShortcutCombo })"
           data-decl-secondary
           @click="executeAction(secondaryAction)"
         >
-          <span class="truncate max-w-[160px] min-w-0">{{ resolveActionTitle(secondaryAction) }}</span>
+          <span class="truncate max-w-[160px]">{{ resolveActionTitle(secondaryAction) }}</span>
         </RcButton>
 
         <RcButton
           v-if="visibleTertiaryAction"
           :variant="isDestructiveAction(visibleTertiaryAction) ? 'danger' : 'secondary'"
           size="sm"
-          class="decl-foot-btn min-w-0"
+          class="decl-foot-btn"
           :class="isDestructiveAction(visibleTertiaryAction) ? 'is-destructive' : 'is-neutral'"
           :kbd="tertiaryShortcutCombo || undefined"
           :title="tertiaryTitle"
           data-decl-tertiary
           @click="executeAction(visibleTertiaryAction)"
         >
-          <span class="truncate max-w-[140px] min-w-0">{{ resolveActionTitle(visibleTertiaryAction) }}</span>
+          <span class="truncate max-w-[140px]">{{ resolveActionTitle(visibleTertiaryAction) }}</span>
         </RcButton>
 
         <!-- 只有还有收起的动作时才显示；数量只计没在底栏露出的动作 -->
@@ -201,7 +201,7 @@
           v-if="collapsedActionCount > 0"
           variant="secondary"
           size="sm"
-          class="decl-foot-btn is-neutral flex-shrink-0 whitespace-nowrap"
+          class="decl-foot-btn is-neutral"
           :kbd="actionPanelShortcut"
           :title="actionPanelTitle"
           data-decl-action-panel
@@ -416,7 +416,7 @@ onUnmounted(() => {
 // 状态
 const actionPanelVisible = ref(false);
 const actionPanelAnchor = ref(null);
-const WIDE_FOOTER_MIN_WIDTH = 860;
+const WIDE_FOOTER_MIN_WIDTH = 680;
 const containerWidth = ref(typeof window !== "undefined" ? window.innerWidth : 1024);
 const isWideFooter = computed(() => containerWidth.value >= WIDE_FOOTER_MIN_WIDTH);
 let rootResizeObserver = null;
@@ -1654,7 +1654,6 @@ defineExpose({
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
-  white-space: nowrap;
   padding: 2px 4px;
   margin: -2px -4px;
   border: 0;

@@ -59,8 +59,6 @@ export interface LauncherControllerOptions {
   hideMainWindow(): void
   /** 记录最近一次主动打开的窗口形态 */
   onShow?(): void
-  /** 悬浮条因失焦自动隐藏时通知宿主，用于防托盘点击瞬时回弹 */
-  onBlurHide?(): void
   /** 让主窗口跳到指定页面（hash 路由，如 /details/foo） */
   navigateMainWindow?(route: string): void
   panelBridge?: LauncherPanelBridge
@@ -390,11 +388,7 @@ export class LauncherController {
 
     window.on('blur', () => {
       if (!window.isDestroyed() && !isShowingNativeDialog(window)) {
-        const wasVisible = window.isVisible() || this.#frameSyncManager?.state === 'resuming'
         this.hide()
-        if (wasVisible) {
-          this.options.onBlurHide?.()
-        }
       }
     })
 

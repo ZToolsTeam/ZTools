@@ -10,7 +10,6 @@ import tls from 'node:tls'
 import type { CallerIdentity } from '../../../contracts/capabilities.js'
 import { errorCodes } from '../../../contracts/errors.js'
 import { DEFAULT_LOCALE, getResolvedLocale, t, type SupportedLocale } from '../../i18n/index.js'
-import { sortByNetworkInterfacePriority } from '../network-interface-priority.js'
 import {
   calculateDirectorySize,
   escapeHtml,
@@ -114,34 +113,6 @@ export interface NetworkHostDeps extends HostSystemCommands {
   lookupDns: (hostname: string) => Promise<{ address: string }>
   /** 系统 hosts 文件路径（旧接口只读取）；未注入时按当前平台取系统路径 */
   hostsPath: string | undefined
-  /** 读取网卡列表（默认使用 os.networkInterfaces，测试可注入替身） */
-  getNetworkInterfaces: () => ReturnType<typeof os.networkInterfaces>
-}
-
-function parseIpv4Prefix(cidr: string | null | undefined, netmask: string | undefined): number | null {
-  if (typeof cidr === 'string') {
-    const slash = cidr.lastIndexOf('/')
-    if (slash !== -1) {
-      const parsed = Number.parseInt(cidr.slice(slash + 1), 10)
-      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 32) return parsed
-    }
-  }
-  if (typeof netmask === 'string') {
-    const parts = netmask.split('.')
-    if (parts.length === 4) {
-      let bits = 0
-      for (const part of parts) {
-        let octet = Number.parseInt(part, 10)
-        if (!Number.isInteger(octet) || octet < 0 || octet > 255) return null
-        while (octet > 0) {
-          bits += octet & 1
-          octet >>= 1
-        }
-      }
-      return bits
-    }
-  }
-  return null
 }
 
 export class NetworkHostPluginHandler {
@@ -150,7 +121,6 @@ export class NetworkHostPluginHandler {
   readonly #probeTcp: TcpProbe
   readonly #lookupDns: NetworkHostDeps['lookupDns']
   readonly #hostsPathOverride: string | undefined
-  readonly #getNetworkInterfaces: NetworkHostDeps['getNetworkInterfaces']
   #lanShareStarting: Promise<void> | null = null
   readonly #lanShare: LanShareServerState = {
     server: null,
@@ -183,7 +153,6 @@ export class NetworkHostPluginHandler {
     this.#probeTcp = deps.probeTcp ?? ((host, port, timeoutMs) => this.#probeTcpEndpoint(host, port, timeoutMs))
     this.#lookupDns = deps.lookupDns ?? (hostname => dns.lookup(hostname))
     this.#hostsPathOverride = deps.hostsPath
-    this.#getNetworkInterfaces = deps.getNetworkInterfaces ?? (() => os.networkInterfaces())
   }
 
   async stop(): Promise<void> {
@@ -197,27 +166,15 @@ export class NetworkHostPluginHandler {
   }
 
   #buildLanShareStatus(extra: Record<string, unknown> = {}): Record<string, unknown> {
-    const nets = this.#getNetworkInterfaces()
-    const collected: Array<{ name: string; address: string; family: string; internal: boolean; prefix: number | null }> = []
+    const nets = os.networkInterfaces()
+    const interfaces: Array<{ name: string; address: string; family: string; internal: boolean }> = []
     for (const [name, addrs] of Object.entries(nets)) {
       for (const addr of addrs ?? []) {
         if (addr.family === 'IPv4' && !addr.internal) {
-          collected.push({
-            name,
-            address: addr.address,
-            family: 'IPv4',
-            internal: false,
-            prefix: parseIpv4Prefix(addr.cidr, addr.netmask)
-          })
+          interfaces.push({ name, address: addr.address, family: 'IPv4', internal: false })
         }
       }
     }
-    const interfaces: Array<{ name: string; address: string; family: string; internal: boolean }> =
-      sortByNetworkInterfacePriority(collected, item => ({
-        name: item.name,
-        address: item.address,
-        prefix: item.prefix
-      })).map(({ name, address, family, internal }) => ({ name, address, family, internal }))
     if (interfaces.length === 0) {
       interfaces.push({ name: 'Loopback', address: '127.0.0.1', family: 'IPv4', internal: true })
     }

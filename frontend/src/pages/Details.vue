@@ -181,28 +181,13 @@ const commentsCount = computed(() => {
     : loadedCommentsCount.value
 })
 
-// 本地已安装插件版本号（供版本扩展区块上报评论环境信息，避免 @edition 反向导入 stores/plugins 引发循环依赖）
-const installedPluginVersion = computed(() => {
-  const pid = String(pluginId.value || '').trim()
-  const installedList = Array.isArray(pluginsStore.installedPlugins)
-    ? pluginsStore.installedPlugins
-    : []
-  const localPlugin = pid
-    ? installedList.find(
-        (item) => item && String(item.pluginId || item.id || '').trim() === pid
-      )
-    : null
-  return String(localPlugin?.version || localPlugin?.currentVersion || '').trim()
-})
-
 // 传给版本附加区块的详情页上下文
 const sectionContext = computed(() => ({
   pluginId: pluginId.value,
   plugin: plugin.value,
   isInstalled: isInstalled.value,
   isRevoked: isRevoked.value,
-  commentsCount: commentsCount.value,
-  installedPluginVersion: installedPluginVersion.value
+  commentsCount: commentsCount.value
 }))
 
 function resetDetailsState() {

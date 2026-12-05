@@ -115,10 +115,6 @@ export enum Icon {
 export interface ImageSource {
   source: string;
   tintColor?: string;
-  /** 当 source 为图片地址且加载失败（或为空）时自动回退显示的默认图标 */
-  fallback?: Icon | string;
-  /** 渲染形态：默认 'icon'（常规小图标）；'thumbnail' 表示列表缩略图框（固定 48×32 圆角容器） */
-  variant?: "icon" | "thumbnail";
 }
 
 export type IconResolvable = Icon | string | ImageSource;

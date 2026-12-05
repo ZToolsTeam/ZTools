@@ -182,7 +182,11 @@ export async function switchWindowMode(targetMode, options = {}) {
       } else if (typeof window !== 'undefined' && window.ztools?.window?.setSize) {
         // 兼容单窗口降级或测试替身
         try {
-          await window.ztools.window.setSize(680, 440, true)
+          await window.ztools.window.setSize({
+            width: 680,
+            height: 440,
+            animate: true
+          })
         } catch (e) {
           console.warn('[WindowMode] 调整极客条窗口尺寸失败:', e)
         }
@@ -201,7 +205,11 @@ export async function switchWindowMode(targetMode, options = {}) {
       } else if (typeof window !== 'undefined' && window.ztools?.window?.setSize) {
         // 兼容单窗口降级或测试替身
         try {
-          await window.ztools.window.setSize(900, 600, true)
+          await window.ztools.window.setSize({
+            width: 900,
+            height: 600,
+            animate: true
+          })
         } catch (e) {
           console.warn('[WindowMode] 调整大窗口尺寸失败:', e)
         }

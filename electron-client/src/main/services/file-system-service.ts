@@ -23,7 +23,6 @@ import { resolvePathAccessBroker, type PathAccessBrokerContext } from '../platfo
 import { createPathSemanticsAdapter } from '../platform/path-semantics.js'
 import type { PathSemanticsAdapter } from '../platform/path-semantics.js'
 import { getResolvedLocale } from '../i18n/index.js'
-import type { PersistedPathGrantRecord, PersistedPathGrantStore } from './persisted-path-grant-store.js'
 
 const MAX_FILE_BYTES = 16 * 1024 * 1024
 const MAX_FILE_CHUNK_BYTES = 2 * 1024 * 1024
@@ -39,11 +38,9 @@ const MAX_RESULT_GRANTS_PER_CALLER = 20_000
 const RESULT_GRANT_CONCURRENCY = 16
 
 /**
- * 访问级别：
- * - trash 只给 shell_trash_item 使用：普通 write 授权，或满足条件的扫描 / 搜索 / 工具产物结果授权；
- * - reveal 只给 shell_open_path / shell_show_item_in_folder 使用：允许只读授权、结果授权，以及已实际写盘的另存为产物（不开放字节读取）。
+ * 访问级别。trash 只给 shell_trash_item 使用：普通 write 授权，或满足条件的扫描 / 搜索结果授权（见 #allowsResultTrash）。
  */
-type Access = 'read' | 'write' | 'trash' | 'reveal'
+type Access = 'read' | 'write' | 'trash'
 
 /** 宿主自己产生并返回给调用窗口的路径来源（结果授权） */
 export type ResultGrantSource =
@@ -56,14 +53,6 @@ export type ResultGrantSource =
   | 'system-path'
   | 'handoff'
   | 'clipboard'
-  | 'tool-output'
-  | 'dll-output'
-  | 'recent-project'
-  | 'app-launch'
-  | 'script-command'
-  | 'developer-extension'
-  | 'shortcut'
-  | 'diagnostic-log'
 
 export interface ResultGrantEntry {
   path: string
@@ -87,19 +76,12 @@ interface ResultGrant {
   expiresAt: number
 }
 
-const TRASH_RESULT_SOURCES: ReadonlySet<ResultGrantSource> = new Set(['search', 'dir-scan', 'tool-output'])
+const TRASH_RESULT_SOURCES: ReadonlySet<ResultGrantSource> = new Set(['search', 'dir-scan'])
 /**
  * 结果来自目录内容（用户或别的程序可以在里面放符号链接）的来源：结果本身是符号链接时不登记，
  * 否则一个指向 ~/.ssh、/etc 等处的链接就能让真实目标变得可读。
  */
-const LINK_CHECKED_SOURCES: ReadonlySet<ResultGrantSource> = new Set([
-  'search',
-  'dir-scan',
-  'screenshot',
-  'tool-output',
-  'dll-output',
-  'diagnostic-log'
-])
+const LINK_CHECKED_SOURCES: ReadonlySet<ResultGrantSource> = new Set(['search', 'dir-scan', 'screenshot'])
 
 /** 结果授权表的键：规范化后的真实路径；Windows（NTFS 默认不区分大小写）转小写，其余平台保持原样，查不中按未授权处理 */
 export function resultGrantKey(canonicalPath: string, platform: NodeJS.Platform = process.platform): string {
@@ -161,8 +143,6 @@ export interface FileSystemServiceOptions {
   /** 追加的回收站保护根（如宿主 userData / 业务数据目录） */
   protectedTrashRoots?: readonly string[]
   pathAccessBroker?: PathAccessBrokerContext
-  /** 受控持久化用户对话框路径授权书签存储 */
-  persistedGrants?: PersistedPathGrantStore
 }
 
 interface FileCapability {
@@ -202,8 +182,6 @@ interface PathGrant {
   expiresAt: number
   /** 仅另存为对话框签发：选择时目标已是普通文件，即用户已在系统对话框确认替换；单次有效，不随授权转交。 */
   replaceConfirmed?: boolean
-  /** 另存为授权在真正成功写盘后置为 true：仅允许 shell 定位/打开（reveal），严禁放开 filesystem_read_file 读回字节。 */
-  writtenConfirmed?: boolean
 }
 
 /** 宿主内部服务写入选项，不经 IPC 暴露。 */
@@ -479,34 +457,13 @@ export class FileSystemService {
     this.#resultGrants.clear()
     this.#currentDirectories.clear()
     this.#capabilities.clear()
-    await Promise.all([
-      ...[...this.#writeSessions.values()].map((session) => this.#cleanupWriteSession(session)),
-      this.options.persistedGrants?.stop()
-    ])
+    await Promise.all([...this.#writeSessions.values()].map((session) => this.#cleanupWriteSession(session)))
   }
 
-  async listPersistedGrants(pluginId?: string): Promise<PersistedPathGrantRecord[]> {
-    if (!this.options.persistedGrants) return []
-    return this.options.persistedGrants.listGrants(pluginId)
-  }
-
-  async clearPersistedGrants(filter?: { pluginId?: string; path?: string }): Promise<number> {
-    if (!this.options.persistedGrants) return 0
-    return this.options.persistedGrants.clearGrants(filter)
-  }
-
-  async grantOpenPath(
-    value: string,
-    caller: CallerIdentity,
-    options?: { persist?: boolean }
-  ): Promise<string | undefined> {
+  async grantOpenPath(value: string, caller: CallerIdentity): Promise<string | undefined> {
     const target = await this.#canonical(value, false)
     const stats = await fs.stat(target)
-    const isDir = stats.isDirectory()
-    await this.#grant(caller, target, isDir, true, false)
-    if (options?.persist === true) {
-      await this.#recordPersistedGrant(caller, target, isDir, true, false)
-    }
+    await this.#grant(caller, target, stats.isDirectory(), true, false)
     return stats.isFile() ? this.#issueFileCapability(target, caller, true) : undefined
   }
 
@@ -741,79 +698,6 @@ export class FileSystemService {
     return { transferred, dropped, revoke }
   }
 
-  /**
-   * 弹出声明式插件独立窗口且未显式声明 handoff.paths 时的兜底授权继承：
-   * - 仅转交源窗口中明确归属该 ownerPluginId 的有效结果授权（严格不转交未归属的窗口级 #grants 或其他插件结果，防止跨插件越权）；
-   * - 经系统对话框选定的路径已由按 pluginId 隔离的 PersistedPathGrantStore 自动覆盖独立窗口；
-   * - 支持加载失败时完整回滚。
-   */
-  async transferPluginGrants(
-    source: CallerIdentity,
-    targetWebContentsId: number,
-    ownerPluginId: string
-  ): Promise<GrantTransfer> {
-    if (source.type !== 'main') {
-      throw new ZToolsError(errorCodes.permissionDenied, 'Only host windows can transfer path grants')
-    }
-    const normalizedOwner = ownerPluginId.trim().toLowerCase()
-    if (!normalizedOwner) {
-      return { transferred: 0, dropped: 0, revoke: () => undefined }
-    }
-    this.#assertCallerAvailable(source)
-    const target = this.registry.get(targetWebContentsId)
-    if (!target || target.type !== 'main' || target.webContentsId === source.webContentsId) {
-      throw new ZToolsError(errorCodes.permissionDenied, 'Path grants can only be transferred to another host window')
-    }
-    this.#assertCallerAvailable(target)
-
-    const now = this.now()
-    const sourceResultTable = this.#resultGrants.get(source.webContentsId)
-    const resultCopies: Array<{ key: string; grant: ResultGrant }> = []
-    if (sourceResultTable) {
-      const ownerPrefix = `${normalizedOwner}\u0000`
-      for (const [key, grant] of sourceResultTable) {
-        if (grant.expiresAt <= now) continue
-        if (!key.startsWith(ownerPrefix)) continue
-        resultCopies.push({ key, grant: { ...grant, source: 'handoff' } })
-        if (resultCopies.length >= MAX_TRANSFER_PATHS) break
-      }
-    }
-
-    const addedResults: Array<{ key: string; inserted: ResultGrant; previous?: ResultGrant }> = []
-    const revoke = (): void => {
-      const table = this.#resultGrants.get(targetWebContentsId)
-      for (const { key, inserted, previous } of addedResults) {
-        if (table?.get(key) !== inserted) continue
-        if (previous) table.set(key, previous)
-        else table.delete(key)
-      }
-      addedResults.length = 0
-    }
-
-    try {
-      this.#assertCallerAvailable(source)
-      this.#assertCallerAvailable(target)
-      if (resultCopies.length > 0) {
-        const table = this.#resultGrants.get(targetWebContentsId) ?? new Map<string, ResultGrant>()
-        for (const { key, grant } of resultCopies) {
-          const previous = table.get(key)
-          const previousValid = previous && previous.expiresAt > now ? previous : undefined
-          if (previousValid && (previousValid.trash || !grant.trash)) continue
-          table.delete(key)
-          table.set(key, grant)
-          addedResults.push({ key, inserted: grant, ...(previousValid ? { previous: previousValid } : {}) })
-        }
-        this.#trimResultTable(table, now)
-        this.#resultGrants.set(targetWebContentsId, table)
-      }
-      this.#assertCallerAvailable(source)
-    } catch (error) {
-      revoke()
-      throw error
-    }
-    return { transferred: addedResults.length, dropped: 0, revoke }
-  }
-
   async grantSavePath(value: string, caller: CallerIdentity): Promise<string> {
     const target = await this.#canonical(value, true)
     // 系统另存为对话框选中已有文件时会先请用户确认替换；只在此时记录一次替换许可
@@ -830,18 +714,11 @@ export class FileSystemService {
     return this.#issueFileCapability(target, caller, false)
   }
 
-  async grantFolder(
-    value: string,
-    caller: CallerIdentity,
-    options?: { persist?: boolean }
-  ): Promise<void> {
+  async grantFolder(value: string, caller: CallerIdentity): Promise<void> {
     const target = await this.#canonical(value, false)
     const stats = await fs.stat(target)
     if (!stats.isDirectory()) throw new ZToolsError(errorCodes.invalidRequest, 'Grant target is not a directory')
     await this.#grant(caller, target, true, true, true)
-    if (options?.persist === true) {
-      await this.#recordPersistedGrant(caller, target, true, true, true)
-    }
   }
 
   async readFile(params: FileReadParams, caller: CallerIdentity, signal?: AbortSignal): Promise<{ success: true; content: string; size: number }> {
@@ -905,7 +782,6 @@ export class FileSystemService {
         if (confirmed) confirmed.replaceConfirmed = true
         throw error
       }
-      await this.#promoteWrittenSaveGrant(target, caller)
       return { success: true, size: data.byteLength }
     } catch (error) {
       throw fileFailure(error)
@@ -1341,7 +1217,6 @@ export class FileSystemService {
           this.#assertCallerAvailable(caller)
           if (session.cancelled || signal?.aborted) throw new ZToolsError(errorCodes.callerDestroyed, 'Chunked write was canceled')
         })
-        await this.#promoteWrittenSaveGrant(session.target, caller)
         return { success: true as const, size: session.totalSize }
       } catch (error) {
         throw fileFailure(error)
@@ -1389,14 +1264,14 @@ export class FileSystemService {
     this.#assertCallerAvailable(caller)
     if (await pathHasPrefixOnVolume(cache, target)) return target
 
-    // 结果授权：O(1) 精确查表；只放行读取、定位/打开与满足条件的回收站，写入一律回落到下面的普通授权
+    // 结果授权：O(1) 精确查表；只放行读取与满足条件的回收站，写入一律回落到下面的普通授权
     if (access !== 'write') {
       // 先查调用插件自己的结果，再查不属于任何插件的（宿主自身产生的）结果
       const owner = resultOwnerOf(caller)
       const resultGrant = (owner ? this.#lookupResultGrant(caller.webContentsId, target, owner) : undefined) ??
         this.#lookupResultGrant(caller.webContentsId, target, undefined)
       if (resultGrant) {
-        if (access === 'read' || access === 'reveal') return target
+        if (access === 'read') return target
         if (await this.#allowsResultTrash(resultGrant, caller, requested, target)) {
           this.#assertCallerAvailable(caller)
           return target
@@ -1409,69 +1284,14 @@ export class FileSystemService {
     this.#grants.set(caller.webContentsId, grants)
     let allowed = false
     for (const grant of grants) {
-      const permitted = access === 'read'
-        ? grant.read
-        : access === 'reveal'
-          ? grant.read || (grant.write && grant.writtenConfirmed === true)
-          : grant.write
-      if (!permitted) continue
+      if (access === 'read' ? !grant.read : !grant.write) continue
       if (grant.recursive ? await pathHasPrefixOnVolume(grant.path, target) : await samePathOnVolume(grant.path, target)) {
         allowed = true
         break
       }
     }
-    if (!allowed && this.options.persistedGrants) {
-      const owner = resultOwnerOf(caller)
-      if (owner) {
-        const persistedAccess = access === 'reveal' ? 'read' : access
-        const persisted = await this.options.persistedGrants.matchGrant(owner, target, persistedAccess)
-        this.#assertCallerAvailable(caller)
-        if (persisted) allowed = true
-      }
-    }
     if (!allowed) throw new ZToolsError(errorCodes.permissionDenied, 'Path is not authorized for the current window')
     return target
-  }
-
-  /**
-   * 写入成功后标记另存为（grantSavePath）授权已实际落盘：
-   * - 保持 read: false（严格遵守 write-only 红线，禁止渲染进程借另存为反向读回文件内容）；
-   * - 仅允许 shell_open_path / shell_show_item_in_folder（reveal）打开或定位用户刚保存的产物。
-   */
-  async #promoteWrittenSaveGrant(target: string, caller: CallerIdentity): Promise<void> {
-    const now = this.now()
-    const grants = this.#grants.get(caller.webContentsId)
-    if (!grants || grants.length === 0) return
-    for (const grant of grants) {
-      if (grant.expiresAt <= now || grant.recursive || grant.read || !grant.write) continue
-      if (await samePathOnVolume(grant.path, target)) {
-        grant.writtenConfirmed = true
-      }
-    }
-  }
-
-  /** 仅将主窗口声明式插件经由系统对话框显式选定的路径记入持久化书签 */
-  async #recordPersistedGrant(
-    caller: CallerIdentity,
-    canonicalTarget: string,
-    recursive: boolean,
-    read: boolean,
-    write: boolean
-  ): Promise<void> {
-    if (!this.options.persistedGrants) return
-    const owner = resultOwnerOf(caller)
-    if (!owner) return
-    try {
-      await this.options.persistedGrants.recordGrant({
-        pluginId: owner,
-        path: canonicalTarget,
-        recursive,
-        read,
-        write
-      })
-    } catch (error) {
-      console.warn('记录持久化路径授权书签失败', error)
-    }
   }
 
   /** Main-only route provenance; this does not authorize a reader or perform filesystem I/O. */

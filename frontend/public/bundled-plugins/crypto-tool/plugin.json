@@ -1,9 +1,9 @@
 {
   "id": "crypto-tool",
   "name": "编码与加密",
-  "version": "1.1.8",
+  "version": "1.1.7",
   "minAppVersion": "1.1.8.0",
-  "description": "支持 Base64 / URL / Unicode / Hex 编码互转、文本与本地文件 MD5 / SHA 哈希校验、AES 加解密、HMAC 计算与 UUID / ULID / NanoID 批量生成",
+  "description": "支持 Base64 / URL / Unicode / Hex 编码互转、MD5 / SHA 哈希计算、AES 加解密、HMAC 计算与 UUID 批量生成",
   "author": "ZTools Team",
   "entry": "dist/index.js",
   "icon": "icon.svg",
@@ -84,10 +84,7 @@
         "哈希",
         "散列",
         "摘要",
-        "hash",
-        "文件哈希",
-        "文件校验",
-        "sha256校验"
+        "hash"
       ]
     },
     {
@@ -137,9 +134,7 @@
         "uuid",
         "guid",
         "生成uuid",
-        "uuid v7",
-        "ulid",
-        "nanoid"
+        "uuid v7"
       ]
     }
   ],
@@ -150,8 +145,8 @@
   "defaultLocale": "zh-CN",
   "i18n": {
     "en-US": {
-      "name": "Codec & Crypto",
-      "description": "Encode/decode Base64, URL, Unicode, and Hex; compute text and local file MD5/SHA hashes and HMAC signatures; encrypt/decrypt with AES; and batch generate UUID v4/v7/v1, ULID, and NanoID.",
+      "name": "Codec",
+      "description": "Encode/decode Base64, URL, Unicode, and Hex; compute MD5/SHA hashes and HMAC signatures; encrypt/decrypt with AES; and batch generate UUID v4.",
       "keywords": [
         "base64",
         "url",
@@ -197,9 +192,7 @@
             "sha1",
             "sha256",
             "sha512",
-            "digest",
-            "file hash",
-            "checksum"
+            "digest"
           ]
         },
         "cipher-aes": {
@@ -242,9 +235,7 @@
             "guid",
             "generate uuid",
             "uuid v4",
-            "uuid v7",
-            "ulid",
-            "nanoid"
+            "uuid v7"
           ]
         }
       },

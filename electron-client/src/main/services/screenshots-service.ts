@@ -40,20 +40,11 @@ export interface ScreenshotSearchOptions {
   dateEnd?: number
 }
 
-export type ScreenshotThumbnailer = (
-  filePath: string,
-  maxSize: number
-) => Promise<string | null> | string | null
-
 export interface ScreenshotsServiceOptions {
   searchDirectories?: readonly string[]
-  /** ZTools 自身持久化截图目录（如 <dataRoot>/Screenshots），自动纳入默认扫描目录 */
-  appScreenshotsDir?: string
   maxScanLimit?: number
   /** 移入废纸篓 / 回收站；默认用 Electron shell.trashItem（测试可注入） */
   trashItem?: (filePath: string) => Promise<void>
-  /** 图片缩略图生成器（依赖 Electron nativeImage，由路由层或测试注入） */
-  thumbnailer?: ScreenshotThumbnailer
 }
 
 /** 扫描时跳过的目录（无权限、不是文件夹等），message 为给用户看的中文原因 */
@@ -72,10 +63,6 @@ export interface ScreenshotScanReport {
 
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.bmp', '.webp', '.heic', '.tiff'])
 const MACOS_DESKTOP_SCREENSHOT_NAME_RE = /^(screen\s*shot|screenshot|截屏|屏幕截图|cleanshot|ishot|xnip|snipaste)/i
-const DEFAULT_THUMBNAIL_MAX_SIZE = 128
-const MIN_THUMBNAIL_MAX_SIZE = 32
-const MAX_THUMBNAIL_MAX_SIZE = 256
-const MAX_THUMBNAIL_CACHE_ENTRIES = 300
 
 function screenshotReadError(error: unknown, target: string, kind: 'directory' | 'file'): ZToolsError {
   if (error instanceof ZToolsError) return error
@@ -119,123 +106,18 @@ export interface PasteLatestResult {
 
 export class ScreenshotsService {
   private customSearchDirs: string[] = []
-  private readonly appScreenshotsDir: string | undefined
   private readonly pinnedPaths = new Set<string>()
   private cache: ScreenshotRecord[] = []
   private cacheFailures: ScreenshotScanFailure[] = []
   private lastScanTime = 0
   private readonly trashItemImpl: ((filePath: string) => Promise<void>) | undefined
-  private thumbnailer: ScreenshotThumbnailer | undefined
-  private readonly thumbnailCache = new Map<string, string>()
   private readonly cacheTtlMs = 5000 // 5秒轻量缓存
 
   constructor(options: ScreenshotsServiceOptions = {}) {
     if (options.searchDirectories) {
       this.customSearchDirs = [...options.searchDirectories]
     }
-    this.appScreenshotsDir = typeof options.appScreenshotsDir === 'string' && options.appScreenshotsDir.trim()
-      ? path.resolve(options.appScreenshotsDir.trim())
-      : undefined
     this.trashItemImpl = options.trashItem
-    this.thumbnailer = options.thumbnailer
-  }
-
-  /**
-   * 注入图片缩略图生成器（依赖 Electron nativeImage，由路由层提供）。
-   */
-  public useThumbnailer(thumbnailer: ScreenshotThumbnailer | undefined): void {
-    this.thumbnailer = thumbnailer
-    if (!thumbnailer) {
-      this.thumbnailCache.clear()
-    }
-  }
-
-  /**
-   * 生成单张截图的轻量缩略图 DataURL；文件不存在、非常规文件或缩略图生成失败时返回 null。
-   */
-  public async getThumbnail(filePath: string, maxSize = DEFAULT_THUMBNAIL_MAX_SIZE): Promise<string | null> {
-    if (typeof filePath !== 'string' || !filePath || filePath.includes('\0') || !path.isAbsolute(filePath)) {
-      return null
-    }
-    if (!this.thumbnailer) return null
-
-    const clampedSize = Math.min(
-      MAX_THUMBNAIL_MAX_SIZE,
-      Math.max(MIN_THUMBNAIL_MAX_SIZE, Math.round(Number(maxSize) || DEFAULT_THUMBNAIL_MAX_SIZE))
-    )
-    const resolvedPath = path.resolve(filePath)
-
-    let stat: fs.Stats
-    try {
-      stat = await fs.promises.lstat(resolvedPath)
-    } catch {
-      this.evictThumbnailCacheForPath(resolvedPath)
-      return null
-    }
-    if (!stat.isFile() || stat.size <= 0) {
-      this.evictThumbnailCacheForPath(resolvedPath)
-      return null
-    }
-
-    const cacheKey = `${resolvedPath}|${stat.mtimeMs}|${stat.size}|${clampedSize}`
-    const cached = this.thumbnailCache.get(cacheKey)
-    if (cached) {
-      // 刷新 LRU 顺序
-      this.thumbnailCache.delete(cacheKey)
-      this.thumbnailCache.set(cacheKey, cached)
-      return cached
-    }
-
-    try {
-      const dataUrl = await this.thumbnailer(resolvedPath, clampedSize)
-      if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:image/')) {
-        return null
-      }
-      if (this.thumbnailCache.size >= MAX_THUMBNAIL_CACHE_ENTRIES) {
-        const oldestKey = this.thumbnailCache.keys().next().value
-        if (oldestKey !== undefined) {
-          this.thumbnailCache.delete(oldestKey)
-        }
-      }
-      this.thumbnailCache.set(cacheKey, dataUrl)
-      return dataUrl
-    } catch {
-      return null
-    }
-  }
-
-  /**
-   * 批量生成截图缩略图；单张失败只将该路径置为 null，不影响同批其它条目。
-   */
-  public async getThumbnails(
-    filePaths: readonly string[],
-    maxSize = DEFAULT_THUMBNAIL_MAX_SIZE
-  ): Promise<Record<string, string | null>> {
-    const result: Record<string, string | null> = {}
-    for (const rawPath of filePaths) {
-      if (typeof rawPath !== 'string' || !rawPath) continue
-      if (rawPath in result) continue
-      result[rawPath] = await this.getThumbnail(rawPath, maxSize)
-    }
-    return result
-  }
-
-  private evictThumbnailCacheForPath(resolvedPath: string): void {
-    const prefix = `${resolvedPath}|`
-    for (const key of this.thumbnailCache.keys()) {
-      if (key.startsWith(prefix)) {
-        this.thumbnailCache.delete(key)
-      }
-    }
-  }
-
-  /**
-   * 立即失效扫描缓存（如刚完成区域截图落盘时调用，避免 5 秒缓存屏蔽新文件）
-   */
-  public invalidateCache(): void {
-    this.cache = []
-    this.cacheFailures = []
-    this.lastScanTime = 0
   }
 
   /**
@@ -244,11 +126,6 @@ export class ScreenshotsService {
   public getDefaultLocations(): readonly string[] {
     const locations: string[] = []
     const home = process.env.USERPROFILE || process.env.HOME || os.homedir() || ''
-
-    // 优先纳入 ZTools 自身持久化截图目录（如 DataV2/Screenshots），确保区域截图刷新与重启后持续可查可删
-    if (this.appScreenshotsDir && fs.existsSync(this.appScreenshotsDir)) {
-      locations.push(this.appScreenshotsDir)
-    }
 
     if (process.platform === 'darwin') {
       try {
@@ -600,7 +477,6 @@ export class ScreenshotsService {
 
     this.cache = this.cache.filter(item => item.path !== filePath)
     this.pinnedPaths.delete(filePath)
-    this.evictThumbnailCacheForPath(path.resolve(filePath))
     return true
   }
 

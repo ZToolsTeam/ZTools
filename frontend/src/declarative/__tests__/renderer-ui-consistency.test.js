@@ -241,66 +241,6 @@ describe("列表选中、悬停与无障碍", () => {
     await wrapper.find(".decl-field-toggle .decl-checkbox").trigger("click");
     expect(log).toEqual([true]);
   });
-
-  it("工作台参数行内辅助动作按钮可点击触发，loading/disabled 状态下阻止重复触发", async () => {
-    let clickCount = 0;
-    const wrapper = mountView(() =>
-      List(
-        {
-          workbenchPanel: {
-            title: "录制参数",
-            fields: [
-              {
-                id: "wb-rec-source",
-                label: "采集源",
-                type: "select",
-                value: "win-1",
-                options: [{ label: "[窗口] 示例", value: "win-1" }],
-                action: {
-                  label: "刷新采集源",
-                  icon: "arrow-clockwise",
-                  loading: false,
-                  onAction: () => {
-                    clickCount += 1;
-                  }
-                }
-              },
-              {
-                id: "wb-busy-source",
-                label: "加载中源",
-                type: "select",
-                value: "",
-                options: [{ label: "暂无", value: "" }],
-                action: {
-                  label: "刷新中",
-                  icon: "arrow-clockwise",
-                  loading: true,
-                  onAction: () => {
-                    clickCount += 100;
-                  }
-                }
-              }
-            ]
-          },
-          subList: { items: [] }
-        },
-        []
-      )
-    );
-    await flush();
-    const activeBtn = wrapper.find('[data-decl-field-action-for="wb-rec-source"]');
-    expect(activeBtn.exists()).toBe(true);
-    expect(activeBtn.attributes("aria-label")).toBe("刷新采集源");
-    expect(activeBtn.attributes("disabled")).toBeUndefined();
-    await activeBtn.trigger("click");
-    expect(clickCount).toBe(1);
-
-    const busyBtn = wrapper.find('[data-decl-field-action-for="wb-busy-source"]');
-    expect(busyBtn.exists()).toBe(true);
-    expect(busyBtn.attributes("disabled")).toBeDefined();
-    await busyBtn.trigger("click");
-    expect(clickCount).toBe(1);
-  });
 });
 
 describe("ListAccessory", () => {

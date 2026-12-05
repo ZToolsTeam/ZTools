@@ -13,7 +13,6 @@ export type { CacheOptions, CacheSubscriber } from "./cache.js";
 export * from "./host-error.js";
 export * from "./secure-storage.js";
 export * from "./process.js";
-export * from "./screen.js";
 export {
   SUPPORTED_LOCALES,
   DEFAULT_LOCALE,

@@ -13,8 +13,6 @@ add_executable(ztools-win-helper
   rm_query_handler.hpp
   hotkey_probe_handler.hpp
   ddc_handler.hpp
-  selection_gesture_handler.hpp
-  icon_handler.hpp
 )
 
 target_include_directories(ztools-win-helper PRIVATE
@@ -27,9 +25,6 @@ target_link_libraries(ztools-win-helper PRIVATE
   oleaut32
   uuid
   propsys
-  shell32
-  gdi32
-  windowscodecs
   rstrtmgr
   user32
   dxva2

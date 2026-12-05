@@ -3,9 +3,7 @@ import type {
   MediaAudioCodec,
   MediaAudioFadeOption,
   MediaCaptureContainer,
-  MediaCaptureControls,
   MediaCaptureMode,
-  MediaCapturePauseResumeRequest,
   MediaCaptureRegion,
   MediaCaptureSourcesRequest,
   MediaCaptureStartRequest,
@@ -583,14 +581,10 @@ const CAPTURE_START_ALLOWED_KEYS = new Set([
   'includeSystemAudio',
   'includeMicrophone',
   'showCursor',
-  'region',
-  'controls'
+  'region'
 ])
 const CAPTURE_REGION_ALLOWED_KEYS = new Set(['x', 'y', 'width', 'height', 'scaleFactor'])
-const CAPTURE_CONTROLS_ALLOWED_KEYS = new Set(['interactive', 'hideCallerWindow', 'countdownSec'])
-const CAPTURE_COUNTDOWN_SECONDS: ReadonlySet<0 | 3 | 5> = new Set([0, 3, 5])
 const CAPTURE_STOP_ALLOWED_KEYS = new Set(['taskId'])
-const CAPTURE_PAUSE_RESUME_ALLOWED_KEYS = new Set(['taskId'])
 const CAPTURE_STATUS_ALLOWED_KEYS = new Set(['taskId'])
 const CAPTURE_MODES: ReadonlySet<MediaCaptureMode> = new Set(['fullscreen', 'window', 'region'])
 const CAPTURE_CONTAINERS: ReadonlySet<MediaCaptureContainer> = new Set(['mp4', 'webm', 'gif'])
@@ -657,51 +651,6 @@ function validateCaptureRegion(raw: unknown): MediaCaptureRegion {
   }
 }
 
-function validateCaptureControls(raw: unknown): MediaCaptureControls {
-  if (!isPlainObject(raw)) {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.policyViolation,
-      'controls must be an object',
-      { fields: ['controls'] }
-    )
-  }
-  rejectUnknownFields(raw, CAPTURE_CONTROLS_ALLOWED_KEYS, 'controls')
-  if (raw.interactive !== true) {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.policyViolation,
-      'controls.interactive must be true',
-      { fields: ['controls.interactive'] }
-    )
-  }
-  if (raw.hideCallerWindow !== undefined && typeof raw.hideCallerWindow !== 'boolean') {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.policyViolation,
-      'controls.hideCallerWindow must be a boolean',
-      { fields: ['controls.hideCallerWindow'] }
-    )
-  }
-  // 注意：countdownSec 允许为 0，必须严格使用 !== undefined 判空
-  let countdownSec: 0 | 3 | 5 | undefined
-  if (raw.countdownSec !== undefined) {
-    if (
-      typeof raw.countdownSec !== 'number' ||
-      !CAPTURE_COUNTDOWN_SECONDS.has(raw.countdownSec as 0 | 3 | 5)
-    ) {
-      throw createToolRuntimeError(
-        TOOL_RUNTIME_ERROR_CODES.policyViolation,
-        `Unsupported controls.countdownSec: ${String(raw.countdownSec)} (allowed: 0, 3, 5)`,
-        { fields: ['controls.countdownSec'] }
-      )
-    }
-    countdownSec = raw.countdownSec as 0 | 3 | 5
-  }
-  return {
-    interactive: true,
-    ...(raw.hideCallerWindow !== undefined ? { hideCallerWindow: raw.hideCallerWindow } : {}),
-    ...(countdownSec !== undefined ? { countdownSec } : {})
-  }
-}
-
 /** 校验 media.capture 开始录制请求 */
 export function validateMediaCaptureStartRequest(raw: unknown): MediaCaptureStartRequest {
   if (!isPlainObject(raw)) {
@@ -718,6 +667,13 @@ export function validateMediaCaptureStartRequest(raw: unknown): MediaCaptureStar
       { fields: ['taskId'] }
     )
   }
+  if (typeof raw.sourceId !== 'string' || raw.sourceId.trim().length === 0 || raw.sourceId.length > 256) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
+      'sourceId must be a non-empty string',
+      { fields: ['sourceId'] }
+    )
+  }
   if (typeof raw.mode !== 'string' || !CAPTURE_MODES.has(raw.mode as MediaCaptureMode)) {
     throw createToolRuntimeError(
       TOOL_RUNTIME_ERROR_CODES.policyViolation,
@@ -726,27 +682,6 @@ export function validateMediaCaptureStartRequest(raw: unknown): MediaCaptureStar
     )
   }
   const mode = raw.mode as MediaCaptureMode
-  const controls = raw.controls !== undefined ? validateCaptureControls(raw.controls) : undefined
-  const isInteractive = controls?.interactive === true
-
-  let sourceId: string | undefined
-  if (raw.sourceId !== undefined) {
-    if (typeof raw.sourceId !== 'string' || raw.sourceId.trim().length === 0 || raw.sourceId.length > 256) {
-      throw createToolRuntimeError(
-        TOOL_RUNTIME_ERROR_CODES.invalidRequest,
-        'sourceId must be a non-empty string',
-        { fields: ['sourceId'] }
-      )
-    }
-    sourceId = raw.sourceId.trim()
-  } else if (!isInteractive || mode === 'window') {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
-      'sourceId must be a non-empty string',
-      { fields: ['sourceId'] }
-    )
-  }
-
   assertValidToolPathSlotStructure(raw.output, 'output')
 
   if (raw.overwrite !== undefined && typeof raw.overwrite !== 'boolean') {
@@ -777,7 +712,7 @@ export function validateMediaCaptureStartRequest(raw: unknown): MediaCaptureStar
     }
   }
   const region = raw.region !== undefined ? validateCaptureRegion(raw.region) : undefined
-  if (mode === 'region' && region === undefined && !isInteractive) {
+  if (mode === 'region' && region === undefined) {
     throw createToolRuntimeError(
       TOOL_RUNTIME_ERROR_CODES.policyViolation,
       'mode="region" requires a valid region object',
@@ -787,7 +722,7 @@ export function validateMediaCaptureStartRequest(raw: unknown): MediaCaptureStar
 
   return {
     ...(raw.taskId !== undefined ? { taskId: raw.taskId } : {}),
-    ...(sourceId !== undefined ? { sourceId } : {}),
+    sourceId: raw.sourceId.trim(),
     mode,
     output: raw.output,
     ...(raw.overwrite !== undefined ? { overwrite: raw.overwrite } : {}),
@@ -796,8 +731,7 @@ export function validateMediaCaptureStartRequest(raw: unknown): MediaCaptureStar
     ...(raw.includeSystemAudio !== undefined ? { includeSystemAudio: raw.includeSystemAudio as boolean } : {}),
     ...(raw.includeMicrophone !== undefined ? { includeMicrophone: raw.includeMicrophone as boolean } : {}),
     ...(raw.showCursor !== undefined ? { showCursor: raw.showCursor as boolean } : {}),
-    ...(region !== undefined ? { region } : {}),
-    ...(controls !== undefined ? { controls } : {})
+    ...(region !== undefined ? { region } : {})
   }
 }
 
@@ -814,25 +748,6 @@ export function validateMediaCaptureStopRequest(raw: unknown): MediaCaptureStopR
     throw createToolRuntimeError(
       TOOL_RUNTIME_ERROR_CODES.invalidRequest,
       'media.capture stop requires a valid taskId',
-      { fields: ['taskId'] }
-    )
-  }
-  return { taskId: raw.taskId }
-}
-
-/** 校验 media.capture 暂停/恢复录制请求 */
-export function validateMediaCapturePauseResumeRequest(raw: unknown): MediaCapturePauseResumeRequest {
-  if (!isPlainObject(raw)) {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
-      'media.capture pause/resume request must be an object'
-    )
-  }
-  rejectUnknownFields(raw, CAPTURE_PAUSE_RESUME_ALLOWED_KEYS, 'media.capture.pauseResume')
-  if (typeof raw.taskId !== 'string' || !TASK_ID_REGEX.test(raw.taskId)) {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.invalidRequest,
-      'media.capture pause/resume requires a valid taskId',
       { fields: ['taskId'] }
     )
   }

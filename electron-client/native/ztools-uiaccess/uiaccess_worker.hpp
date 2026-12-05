@@ -208,7 +208,7 @@ public:
 #endif
 
     SelectedTextInfo info;
-    info.source = "uia_empty";
+    info.source = "none";
 
     if (!pAutomation_) return info;
 
@@ -216,9 +216,7 @@ public:
     HRESULT hr = pAutomation_->GetFocusedElement(&pFocused);
     if (FAILED(hr) || !pFocused) return info;
 
-    // 仅通过 UIA TextPattern 获取真实选区文本；
-    // 严禁退回到 ValuePattern / LegacyIAccessiblePattern，避免未选中时误读整个文本框内容，
-    // 无 UIA 选区场景统一返回空字符串并标注 uia_empty，由主进程执行剪贴板快照兜底。
+    // 1. Try TextPattern
     IUIAutomationTextPattern* pTextPattern = nullptr;
     hr = pFocused->GetCurrentPattern(UIA_TextPatternId, (IUnknown**)&pTextPattern);
     if (SUCCEEDED(hr) && pTextPattern) {
@@ -227,29 +225,62 @@ public:
       if (SUCCEEDED(hr) && pSelections) {
         int length = 0;
         pSelections->get_Length(&length);
-        std::string selected;
-        for (int i = 0; i < length; ++i) {
+        if (length > 0) {
           IUIAutomationTextRange* pRange = nullptr;
-          hr = pSelections->GetElement(i, &pRange);
+          hr = pSelections->GetElement(0, &pRange);
           if (SUCCEEDED(hr) && pRange) {
             BSTR bstr = nullptr;
-            if (SUCCEEDED(pRange->GetText(-1, &bstr)) && bstr) {
-              std::string part = WideToUtf8(bstr);
-              if (!part.empty()) {
-                selected += part;
-              }
+            pRange->GetText(-1, &bstr);
+            if (bstr) {
+              info.text = WideToUtf8(bstr);
+              info.source = "uia_text_pattern";
               SysFreeString(bstr);
+              pRange->Release();
+              pSelections->Release();
+              pTextPattern->Release();
+              pFocused->Release();
+              return info;
             }
             pRange->Release();
           }
         }
         pSelections->Release();
-        if (!selected.empty()) {
-          info.text = std::move(selected);
-          info.source = "uia_text_pattern";
-        }
       }
       pTextPattern->Release();
+    }
+
+    // 2. Try ValuePattern
+    IUIAutomationValuePattern* pValuePattern = nullptr;
+    hr = pFocused->GetCurrentPattern(UIA_ValuePatternId, (IUnknown**)&pValuePattern);
+    if (SUCCEEDED(hr) && pValuePattern) {
+      BSTR bstr = nullptr;
+      hr = pValuePattern->get_CurrentValue(&bstr);
+      if (SUCCEEDED(hr) && bstr) {
+        info.text = WideToUtf8(bstr);
+        info.source = "uia_value_pattern";
+        SysFreeString(bstr);
+        pValuePattern->Release();
+        pFocused->Release();
+        return info;
+      }
+      pValuePattern->Release();
+    }
+
+    // 3. Try LegacyIAccessiblePattern
+    IUIAutomationLegacyIAccessiblePattern* pLegacy = nullptr;
+    hr = pFocused->GetCurrentPattern(UIA_LegacyIAccessiblePatternId, (IUnknown**)&pLegacy);
+    if (SUCCEEDED(hr) && pLegacy) {
+      BSTR bstr = nullptr;
+      hr = pLegacy->get_CurrentValue(&bstr);
+      if (SUCCEEDED(hr) && bstr) {
+        info.text = WideToUtf8(bstr);
+        info.source = "legacy_iaccessible";
+        SysFreeString(bstr);
+        pLegacy->Release();
+        pFocused->Release();
+        return info;
+      }
+      pLegacy->Release();
     }
 
     pFocused->Release();

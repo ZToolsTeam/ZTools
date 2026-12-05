@@ -53,8 +53,6 @@ import { createImageDomain, type ImageDomainDriver } from './domains/image/index
 import {
   createMediaDomain,
   type MediaCaptureAdapter,
-  type MediaCaptureSessionManagerOptions,
-  type MediaCaptureUiPort,
   type MediaDomainDriver
 } from './domains/media/index.js'
 
@@ -108,8 +106,6 @@ export interface ToolRuntimeRegistryOptions {
   readonly concurrency?: ConcurrencyLimiterOptions
   readonly mediaDriver?: MediaDomainDriver
   readonly mediaCaptureAdapter?: MediaCaptureAdapter
-  readonly mediaCaptureUi?: MediaCaptureUiPort
-  readonly mediaCaptureOptions?: MediaCaptureSessionManagerOptions
   readonly downloadDriver?: DownloadDomainDriver
   readonly archiveDriver?: ArchiveDomainDriver
   readonly documentDriver?: DocumentDomainDriver
@@ -229,15 +225,6 @@ export class ToolRuntimeRegistry {
         ...(options.mediaDriver !== undefined ? { driver: options.mediaDriver } : {}),
         ...(options.mediaCaptureAdapter !== undefined
           ? { captureAdapter: options.mediaCaptureAdapter }
-          : {}),
-        ...(options.mediaCaptureUi !== undefined ? { captureUi: options.mediaCaptureUi } : {}),
-        ...(options.mediaCaptureOptions !== undefined || options.now !== undefined
-          ? {
-              captureOptions: {
-                ...(options.now !== undefined ? { now: options.now } : {}),
-                ...(options.mediaCaptureOptions ?? {})
-              }
-            }
           : {})
       }),
       createDownloadDomain(coreContext, {

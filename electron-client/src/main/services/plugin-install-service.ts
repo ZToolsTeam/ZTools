@@ -391,26 +391,14 @@ export class PluginInstallService implements PluginDirectoryProvider {
           : undefined
         const iconUrl = typeof stateValue?.icon_url === 'string' ? stateValue.icon_url : undefined
         const manifestRevoked = manifest.revoked === true
-        const staleDevRevoked = this.#allowDevDrafts && !manifestRevoked && stateValue?.revoked === true
-        if (staleDevRevoked) {
-          await this.#clearStaleDevRevokedState(manifest.id, manifest.enabled !== false)
-        }
-        const isRevoked = this.#allowDevDrafts
-          ? manifestRevoked
-          : Boolean(stateValue?.revoked || manifestRevoked)
-        const revokedReason = isRevoked
-          ? (this.#allowDevDrafts
-              ? (typeof manifest.revokedReason === 'string'
+        const isRevoked = Boolean(stateValue?.revoked || manifestRevoked)
+        const revokedReason = typeof stateValue?.revoked_reason === 'string'
+          ? stateValue.revoked_reason
+          : (typeof stateValue?.revokedReason === 'string'
+              ? stateValue.revokedReason
+              : (typeof manifest.revokedReason === 'string'
                   ? manifest.revokedReason
-                  : (typeof manifest.revoked_reason === 'string' ? manifest.revoked_reason : undefined))
-              : (typeof stateValue?.revoked_reason === 'string'
-                  ? stateValue.revoked_reason
-                  : (typeof stateValue?.revokedReason === 'string'
-                      ? stateValue.revokedReason
-                      : (typeof manifest.revokedReason === 'string'
-                          ? manifest.revokedReason
-                          : (typeof manifest.revoked_reason === 'string' ? manifest.revoked_reason : undefined)))))
-          : undefined
+                  : (typeof manifest.revoked_reason === 'string' ? manifest.revoked_reason : undefined)))
         const normalizedCategoryIds = resolvePluginCategoryIds(manifest)
         const normalizedCategoryId = normalizedCategoryIds.length === 1
           ? normalizedCategoryIds[0]
@@ -424,7 +412,7 @@ export class PluginInstallService implements PluginDirectoryProvider {
           ...safeManifest
         } = manifest
         const manifestDefaultEnabled = manifest.enabled !== false
-        const resolvedEnabled = this.#allowDevDrafts && (isRevoked || staleDevRevoked)
+        const resolvedEnabled = this.#allowDevDrafts && isRevoked
           ? manifestDefaultEnabled
           : (isRevoked ? false : (typeof stateValue?.enabled === 'boolean' ? stateValue.enabled : manifestDefaultEnabled))
         data.push({
@@ -571,47 +559,20 @@ export class PluginInstallService implements PluginDirectoryProvider {
     }
   }
 
-  /** 开发沙盒模式下，当本地源码 manifest 未标记下架但 plugin_state.json 残留历史下架态时同步清理 */
-  async #clearStaleDevRevokedState(pluginId: string, manifestDefaultEnabled: boolean): Promise<void> {
-    if (typeof this.#pluginState.update !== 'function') return
-    try {
-      await this.#pluginState.update(pluginId, (state) => {
-        if (state.revoked !== true) return
-        delete state.revoked
-        delete state.revoked_reason
-        delete state.revokedReason
-        delete state.revoked_at
-        if (state.enabled === false) {
-          state.enabled = manifestDefaultEnabled
-        }
-      })
-    } catch (error) {
-      console.warn(`清理开发沙盒插件 ${pluginId} 历史下架状态失败:`, error)
-    }
-  }
-
   async withPluginManifest<T>(
     pluginId: string,
     action: (manifest: PluginManifest, runtimeMetadata?: PluginManifestRuntimeMetadata) => Promise<T>
   ): Promise<T> {
     return this.#withPluginDirectory(pluginId, async (manifest, _pluginRoot, runtimeMetadata) => {
-      const manifestRevoked = manifest.revoked === true
       const rev = this.#pluginState.isRevoked ? await this.#pluginState.isRevoked(manifest.id) : { revoked: false }
-      const staleDevRevoked = this.#allowDevDrafts && !manifestRevoked && rev.revoked
-      if (staleDevRevoked) {
-        await this.#clearStaleDevRevokedState(manifest.id, manifest.enabled !== false)
-      }
-      const isRevoked = this.#allowDevDrafts ? manifestRevoked : (rev.revoked || manifestRevoked)
+      const isRevoked = rev.revoked || manifest.revoked === true
       if (isRevoked && !this.#allowDevDrafts) {
         const reason = rev.reason
           || (typeof manifest.revokedReason === 'string' ? manifest.revokedReason : undefined)
           || 'security or compliance risk'
         throw new ZToolsError(errorCodes.permissionDenied, `This plugin has been revoked and disabled: ${reason}`)
       }
-      if (
-        !(this.#allowDevDrafts && (isRevoked || staleDevRevoked)) &&
-        !(await this.#pluginState.isEnabled(manifest.id, manifest.enabled !== false))
-      ) {
+      if (!(this.#allowDevDrafts && isRevoked) && !(await this.#pluginState.isEnabled(manifest.id, manifest.enabled !== false))) {
         throw new ZToolsError(errorCodes.pluginNotFound, 'Plugin is disabled')
       }
       return action(manifest, runtimeMetadata)

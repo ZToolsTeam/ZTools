@@ -193,10 +193,6 @@ async function handleToggleCandidatePin(item) {
 
 async function executeCandidate(item) {
   if (!item) return
-  if (item.available === false) {
-    toastError?.(item.unavailableReason || t('launcher.pinnedItemUnavailable'))
-    return
-  }
   if (item.type === 'market-search') {
     isDropdownOpen.value = false
     emit('search', localValue.value)
@@ -213,28 +209,16 @@ async function executeCandidate(item) {
       if (copied === false) throw new Error(t('launcher.copyResultFailed'))
       toastSuccess?.(t('search.copiedResult', { answer: item.answer }))
     } else if (item.type === 'file') {
-      if (
-        item.isPinnedTile &&
-        item.pinKey &&
-        typeof window.__ztoolsLauncher?.openPanelItem === 'function'
-      ) {
-        // 置顶文件走主进程直放通道，避免冷启动未搜索过时受当前窗口路径授权表拦截
-        const res = await window.__ztoolsLauncher.openPanelItem(item.pinKey, 'pinned', '', 'open')
-        if (res === false || res?.success === false) {
-          throw new Error(resolveErrorMessage(res, 'launcher.openFileFailed'))
-        }
-      } else {
-        const bridge = typeof window.__ztoolsLauncher?.openPath === 'function'
-          ? window.__ztoolsLauncher
-          : window.ztools?.shell
-        if (typeof bridge?.openPath !== 'function') throw new Error(t('launcher.fileApiUnavailable'))
-        // 冷启动时用使用记录占位的程序：等程序列表返回、拿到打开授权后再打开
-        const target = item.pendingGrant ? await prepareItemForLaunch(item) : item
-        if (!target) throw new Error(t('launcher.appListUnavailable'))
-        const res = await bridge.openPath(target.path)
-        if (res !== true && res?.success !== true) {
-          throw new Error(resolveErrorMessage(res, 'launcher.openFileFailed'))
-        }
+      const bridge = typeof window.__ztoolsLauncher?.openPath === 'function'
+        ? window.__ztoolsLauncher
+        : window.ztools?.shell
+      if (typeof bridge?.openPath !== 'function') throw new Error(t('launcher.fileApiUnavailable'))
+      // 冷启动时用使用记录占位的程序：等程序列表返回、拿到打开授权后再打开
+      const target = item.pendingGrant ? await prepareItemForLaunch(item) : item
+      if (!target) throw new Error(t('launcher.appListUnavailable'))
+      const res = await bridge.openPath(target.path)
+      if (res !== true && res?.success !== true) {
+        throw new Error(resolveErrorMessage(res, 'launcher.openFileFailed'))
       }
     } else if (item.mode === 'no-view' && item.pluginId) {
       // 无界面命令直接执行并提示结果；打开页面视图只会得到一个空白的“未识别视图”页

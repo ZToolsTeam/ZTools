@@ -55,10 +55,7 @@ const revealedTargets: string[] = []
 
 const mockElectron = {
   app: {
-    getFileIcon: async () => ({
-      isEmpty: () => false,
-      toDataURL: () => 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
-    })
+    getFileIcon: async () => ({ toDataURL: () => 'data:image/png;base64,AA==' })
   },
   dialog: {
     showOpenDialog: async () => ({ canceled: true, filePaths: [] })
@@ -297,10 +294,7 @@ test('真实装配集成：读权限校验、路径规范化、符号链接拒�
   assert.equal(pinGreenRes.pinned, true)
   const realGreenExe = await fs.realpath(greenExe)
   assert.equal(pinGreenRes.pinnedEntries[0]?.available, true)
-  assert.match(
-    String(pinGreenRes.pinnedEntries[0]?.iconUrl ?? ''),
-    /^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]+={0,2}$/
-  )
+  assert.equal(pinGreenRes.pinnedEntries[0]?.iconUrl, 'data:image/png;base64,AA==')
   assert.equal(pinGreenRes.pinnedEntries[0]?.entry.path, realGreenExe)
 
   await superPanel.openPanelItem(pinGreenRes.pinKey, 'pinned', '', 'open')

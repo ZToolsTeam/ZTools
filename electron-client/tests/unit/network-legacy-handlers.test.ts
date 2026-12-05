@@ -50,11 +50,11 @@ test('局域网扫描旧接口：网卡枚举、arp 扫描与真实唤醒要求�
 test('主机与代理旧接口：读配置、查状态、设置与清除代理都要求更新插件，不再假装已启用或吞掉 Git 失败', async () => {
   await asWindows(async () => {
     const h = handler()
-    for (const fn of ['readConfig', 'parseSshConfigFile']) outdated(await h.handleSshProxyHelper(fn, { customConfigPath: '/etc/passwd' }) as Result, /请更新 SSH 与开发代理插件/)
+    for (const fn of ['readConfig', 'parseSshConfigFile']) outdated(await h.handleSshProxyHelper(fn, { customConfigPath: '/etc/passwd' }) as Result, /请更新主机与代理插件/)
     for (const fn of ['proxyStatus', 'getProxyStatus', 'setProxy', 'setDevToolsProxy', 'unsetProxy', 'unsetDevToolsProxy']) {
       // 带 mockListeningPorts 的旧模拟分支已删除：不能再假装代理已开启或端口在监听
       for (const params of [{}, { port: 7890 }, { skipPortProbe: true, skipSystemQuery: true }, { mockListeningPorts: [7890], applySystemGit: true, port: 7890 }, { mockListeningPorts: [7890, 0] }, { mockListeningPorts: [7890], port: 7890, requireListening: true }]) {
-        outdated(await h.handleSshProxyHelper(fn, params) as Result, /请更新 SSH 与开发代理插件/)
+        outdated(await h.handleSshProxyHelper(fn, params) as Result, /请更新主机与代理插件/)
       }
     }
     assert.equal((await h.handleSshProxyHelper('other', {}) as Result).success, false)
@@ -185,7 +185,7 @@ test('Hosts 旧接口：Windows 上写入一律拒绝（UNSUPPORTED_ACTION），
         for (const params of [{ content: '10.0.0.1 a.local\n' }, { content: '', skipFlushDns: true }, { content: 'x', simulateAccessDenied: true }, { content: 'x', customHostsPath: path.join(dir, 'other-hosts') }]) {
           const result = await h.handleHostsSwitcher(fn, params) as Result
           assert.equal(result.success, false); assert.equal(result.ok, false); assert.equal(result.errorCode, 'UNSUPPORTED_ACTION')
-          assert.equal(result.error, 'Windows 版 Hosts 切换正在重做，暂不支持写入系统 hosts')
+          assert.equal(result.error, 'Windows 版域名映射正在重做，暂不支持写入系统 hosts')
         }
       }
       assert.equal(await fs.readFile(hostsPath, 'utf8'), original, '系统 hosts 不能被改动')
