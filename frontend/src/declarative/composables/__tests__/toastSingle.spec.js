@@ -1,9 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { showToast, Toast } from '@ztools/declarative-ui'
+import { showToast, Toast, getDeclarativeBridge } from '@ztools/declarative-ui'
+
+const unmountCallbacks = vi.hoisted(() => [])
 
 vi.mock('ant-design-vue', () => ({ Modal: { confirm: vi.fn(() => ({ destroy() {} })) } }))
-// useDeclarativeStack 内部使用 onUnmounted，脱离组件调用时不需要真实生命周期
-vi.mock('vue', async (importOriginal) => ({ ...(await importOriginal()), onUnmounted: () => {} }))
+// 捕获 onUnmounted 回调以便精准验证组件卸载时的 Toast 清理与按引用解绑 Bridge
+vi.mock('vue', async (importOriginal) => ({
+  ...(await importOriginal()),
+  onUnmounted: (cb) => {
+    unmountCallbacks.push(cb)
+  }
+}))
 
 import { useDeclarativeStack } from '../useDeclarativeStack'
 
@@ -11,12 +18,25 @@ describe('声明式 Toast：同一时间只显示一条', () => {
   let toasts
   let pauseToastTimer
   let resumeToastTimer
+  let clearStack
+  let showStackToast
 
   beforeEach(() => {
+    unmountCallbacks.length = 0
     vi.useFakeTimers()
-    ;({ toasts, pauseToastTimer, resumeToastTimer } = useDeclarativeStack(null))
+    ;({
+      toasts,
+      pauseToastTimer,
+      resumeToastTimer,
+      clear: clearStack,
+      showToast: showStackToast
+    } = useDeclarativeStack(null))
   })
   afterEach(() => {
+    while (unmountCallbacks.length > 0) {
+      const cb = unmountCallbacks.pop()
+      cb?.()
+    }
     vi.useRealTimers()
   })
 
@@ -57,6 +77,16 @@ describe('声明式 Toast：同一时间只显示一条', () => {
     expect(toasts.value).toEqual([])
   })
 
+  it('旧提示悬停暂停期间窗口隐藏未触发 resume 时，弹出新提示仍正常自动消失', async () => {
+    await showToast({ style: Toast.Style.Success, title: '旧提示' })
+    pauseToastTimer()
+    // 模拟隐藏窗口丢失 mouseleave，未调用 resumeToastTimer，随后弹出新提示
+    await showToast({ style: Toast.Style.Success, title: '新提示' })
+    expect(toasts.value.map((t) => t.title)).toEqual(['新提示'])
+    vi.advanceTimersByTime(3000)
+    expect(toasts.value).toEqual([])
+  })
+
   it('加载提示单独存在时不会自动消失，插件 hide 后消失', async () => {
     const handle = await showToast({ style: Toast.Style.Animated, title: '正在扫描' })
     vi.advanceTimersByTime(10_000)
@@ -94,5 +124,46 @@ describe('声明式 Toast：同一时间只显示一条', () => {
     await showToast({ style: Toast.Style.Animated, title: '正在结束' })
     vi.advanceTimersByTime(5000)
     expect(toasts.value.map((t) => t.title)).toEqual(['正在结束'])
+  })
+
+  it('clear() 会同步清空当前 Toast 与倒计时定时器', async () => {
+    await showToast({ style: Toast.Style.Success, title: '等待清理' })
+    expect(toasts.value).toHaveLength(1)
+    clearStack()
+    expect(toasts.value).toEqual([])
+    vi.advanceTimersByTime(5000)
+    expect(toasts.value).toEqual([])
+  })
+
+  it('onUnmounted 后忽略残余 showToast/update/hide，且旧实例 A 晚卸载不误清后挂载实例 B 的 Bridge', async () => {
+    const unmountA = unmountCallbacks[0]
+    const handleA = showStackToast({ style: Toast.Style.Animated, title: '插件 A 加载中' })
+    expect(toasts.value.map((t) => t.title)).toEqual(['插件 A 加载中'])
+
+    // 新插件 B 先挂载，覆盖全局 Bridge
+    const stackB = useDeclarativeStack(null)
+    const bridgeB = getDeclarativeBridge()
+    expect(bridgeB).toBeTruthy()
+    await showToast({ style: Toast.Style.Success, title: '插件 B 正常提示' })
+    expect(stackB.toasts.value.map((t) => t.title)).toEqual(['插件 B 正常提示'])
+
+    // 旧插件 A 晚于 B 卸载：清空 A 自身 Toast，但绝不误清 B 的全局 Bridge
+    unmountA()
+    expect(toasts.value).toEqual([])
+    expect(getDeclarativeBridge()).toBe(bridgeB)
+
+    // A 卸载后再调用其 showToast 与旧句柄操作均静默忽略，不产生异常也不污染状态
+    const noopHandle = showStackToast({ style: Toast.Style.Failure, title: 'A 晚到异常' })
+    expect(noopHandle.id).toBe('')
+    expect(toasts.value).toEqual([])
+    handleA.update({ title: '篡改失败' })
+    handleA.hide()
+    expect(stackB.toasts.value.map((t) => t.title)).toEqual(['插件 B 正常提示'])
+
+    // B 自己卸载时，按引用匹配安全解绑全局 Bridge 为 null
+    const unmountB = unmountCallbacks[unmountCallbacks.length - 1]
+    unmountB()
+    expect(stackB.toasts.value).toEqual([])
+    expect(getDeclarativeBridge()).toBeNull()
   })
 })

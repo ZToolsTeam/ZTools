@@ -26,6 +26,7 @@ import { validateSshProxyRequest } from './ssh-proxy.js'
 import { validateTlsInspectRequest } from './tls-inspect.js'
 import type { AllowedMethod } from './capabilities.js'
 import { errorCodes, ZToolsError } from './errors.js'
+import { normalizeDialogFilters, type DialogFiltersInput } from './dialog-filters.js'
 import { isRuntimeCapabilityId } from './runtime-capability.js'
 import { MAX_TIMEOUT_MS } from './ipc.js'
 
@@ -128,7 +129,7 @@ export interface WindowDialogParams {
   title?: string
   defaultPath?: string
   defaultName?: string
-  filters?: string
+  filters?: DialogFiltersInput
   properties?: string[]
   timeout?: number
 }
@@ -352,6 +353,21 @@ export interface ScreenPointParams {
 export interface ScreenRectParams {
   rect: { x: number; y: number; width: number; height: number }
 }
+
+export const SCREEN_CAPTURE_ANNOTATION_TOOL_IDS = [
+  'rect',
+  'ellipse',
+  'arrow',
+  'line',
+  'brush',
+  'highlighter',
+  'mosaic',
+  'text',
+  'step',
+  'eraser'
+] as const
+
+export type AnnotationToolId = (typeof SCREEN_CAPTURE_ANNOTATION_TOOL_IDS)[number]
 
 export interface ScreenCaptureParams {
   rect?: ScreenRectParams['rect']
@@ -650,6 +666,16 @@ export interface SystemDiskUsageParams {
   drive?: string
 }
 
+export interface SystemListRecycleBinParams {
+  drives?: string[]
+}
+
+export interface SystemRestoreRecycleItemParams {
+  restoreToken: string
+  targetDir: string
+  fileName?: string
+}
+
 export interface DllPluginCallParams {
   plugin: string
   func: string
@@ -725,7 +751,7 @@ function validateDialogParams(params: Record<string, unknown>, kind: 'open' | 's
   rejectUnknownKeys(params, allowed)
   optionalString(params, 'title', 256)
   optionalString(params, 'defaultPath', 32 * 1024)
-  if (kind !== 'folder') optionalString(params, 'filters', 4096)
+  if (kind !== 'folder') normalizeDialogFilters(params.filters)
   if (kind === 'save') optionalString(params, 'defaultName', 1024)
   if (params.timeout !== undefined) requireInteger(params, 'timeout', { min: 1, max: MAX_TIMEOUT_MS })
   if (kind === 'open' && params.properties !== undefined) {
@@ -1956,6 +1982,29 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
     case 'system_list_common_folders':
       rejectUnknownKeys(params, [])
       return
+    case 'system_collect_diagnostic_logs':
+      rejectUnknownKeys(params, ['referenceTime'])
+      if (params.referenceTime !== undefined) {
+        if (typeof params.referenceTime !== 'number' || !Number.isFinite(params.referenceTime) || params.referenceTime < 0) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'Invalid referenceTime', { path: 'referenceTime' })
+        }
+      }
+      return
+    case 'filesystem_list_persisted_grants':
+      rejectUnknownKeys(params, ['pluginId'])
+      if (params.pluginId !== undefined) {
+        requireString(params, 'pluginId', { min: 1, max: 128 })
+      }
+      return
+    case 'filesystem_clear_persisted_grants':
+      rejectUnknownKeys(params, ['pluginId', 'path'])
+      if (params.pluginId !== undefined) {
+        requireString(params, 'pluginId', { min: 1, max: 128 })
+      }
+      if (params.path !== undefined) {
+        requireFilePath(params, 'path')
+      }
+      return
     case 'system_get_file_icon':
       rejectUnknownKeys(params, ['filePath'])
       requireFilePath(params, 'filePath')
@@ -2038,6 +2087,41 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
         }
       }
       return
+    case 'system_list_recycle_bin':
+      rejectUnknownKeys(params, ['drives'])
+      if (params.drives !== undefined) {
+        if (!Array.isArray(params.drives) || params.drives.length > 26) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'drives must be an array of at most 26 drive letters')
+        }
+        for (const item of params.drives) {
+          if (
+            typeof item !== 'string' ||
+            item.length < 1 ||
+            item.length > 16 ||
+            /[\u0000-\u001f\u007f]/.test(item) ||
+            !/^(?:\\\\[.?]\\)?[A-Za-z](?::[\\/]?)?$/.test(item.trim())
+          ) {
+            throw new ZToolsError(errorCodes.invalidRequest, 'drives contains an invalid drive identifier')
+          }
+        }
+      }
+      return
+    case 'system_restore_recycle_item': {
+      rejectUnknownKeys(params, ['restoreToken', 'targetDir', 'fileName'])
+      const token = requireString(params, 'restoreToken', { min: 16, max: 128 })
+      if (!/^[A-Za-z0-9_-]+$/.test(token)) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'restoreToken has invalid format')
+      }
+      const targetDir = requireString(params, 'targetDir', { min: 1, max: 4096 })
+      if (/[\u0000-\u001f\u007f]/.test(targetDir) || targetDir.trim().length === 0) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'targetDir is invalid')
+      }
+      optionalString(params, 'fileName', 255)
+      if (typeof params.fileName === 'string' && /[\u0000-\u001f\u007f]/.test(params.fileName)) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'fileName contains invalid control characters')
+      }
+      return
+    }
     case 'dllplugin_list':
       rejectUnknownKeys(params, [])
       return
@@ -2478,7 +2562,18 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       }
       return
     case 'clipboard_history_query':
-      rejectUnknownKeys(params, ['query', 'limit', 'offset'])
+      rejectUnknownKeys(params, ['search', 'format', 'pinnedOnly', 'limit', 'offset'])
+      optionalString(params, 'search', 1024)
+      optionalString(params, 'format', 64)
+      if (params.pinnedOnly !== undefined && typeof params.pinnedOnly !== 'boolean') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'pinnedOnly must be a boolean', { path: 'pinnedOnly' })
+      }
+      if (params.limit !== undefined) {
+        requireInteger(params, 'limit', { min: 0, max: 1000 })
+      }
+      if (params.offset !== undefined) {
+        requireInteger(params, 'offset', { min: 0, max: 1_000_000 })
+      }
       return
     case 'clipboard_history_restore':
       rejectUnknownKeys(params, ['id', 'paste'])
@@ -2488,8 +2583,11 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       }
       return
     case 'clipboard_history_toggle_pin':
+      rejectUnknownKeys(params, ['id'])
+      requireString(params, 'id', { min: 1, max: 64 })
+      return
     case 'clipboard_history_delete':
-      rejectUnknownKeys(params, ['id', 'pinned'])
+      rejectUnknownKeys(params, ['id'])
       requireString(params, 'id', { min: 1, max: 64 })
       return
     case 'clipboard_history_clear_unpinned':
@@ -2509,11 +2607,23 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       requireString(params, 'id', { min: 1, max: 64 })
       return
     case 'snippets_match_and_expand':
-      rejectUnknownKeys(params, ['text'])
-      requireString(params, 'text', { min: 1, max: 1024 })
+      rejectUnknownKeys(params, ['typedText', 'clipboardContent'])
+      requireString(params, 'typedText', { min: 1, max: 1024 })
+      optionalString(params, 'clipboardContent', 64 * 1024)
       return
     case 'snippets_import':
       rejectUnknownKeys(params, ['snippets'])
+      if (typeof params.snippets === 'string') {
+        if (Buffer.byteLength(params.snippets, 'utf8') > 2 * 1024 * 1024) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'snippets exceeds size limit', { path: 'snippets' })
+        }
+      } else if (Array.isArray(params.snippets)) {
+        if (params.snippets.length > 5000) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'snippets exceeds item limit', { path: 'snippets' })
+        }
+      } else {
+        throw new ZToolsError(errorCodes.invalidRequest, 'snippets must be a JSON string or array', { path: 'snippets' })
+      }
       return
     case 'snippets_export':
       rejectUnknownKeys(params, [])
@@ -2900,6 +3010,17 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
     case 'screenshots_scan':
       rejectUnknownKeys(params, ['query', 'limit', 'pinnedFirst', 'forceRefresh'])
       return
+    case 'screenshots_thumbnail':
+      rejectUnknownKeys(params, ['filePaths', 'maxSize'])
+      requireStringArray(params, 'filePaths', {
+        maxItems: 50,
+        maxItemLength: 4096,
+        maxBytes: 256 * 1024
+      })
+      if (params.maxSize !== undefined) {
+        requireInteger(params, 'maxSize', { min: 32, max: 256 })
+      }
+      return
     case 'screenshots_paste_latest':
       rejectUnknownKeys(params, [])
       return
@@ -3160,10 +3281,16 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
         'includeSystemAudio',
         'includeMicrophone',
         'showCursor',
-        'region'
+        'region',
+        'controls'
       ])
       return
     case 'tool_media_capture_stop':
+      rejectUnknownKeys(params, ['taskId'])
+      requireString(params, 'taskId', { min: 1, max: 128 })
+      return
+    case 'tool_media_capture_pause':
+    case 'tool_media_capture_resume':
       rejectUnknownKeys(params, ['taskId'])
       requireString(params, 'taskId', { min: 1, max: 128 })
       return
@@ -3186,8 +3313,12 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
         'compressionLevel',
         'password',
         'overwrite',
+        'excludeSensitive',
         'manifestJson'
       ])
+      if (params.excludeSensitive !== undefined && typeof params.excludeSensitive !== 'boolean') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'excludeSensitive must be a boolean', { path: 'excludeSensitive' })
+      }
       return
     case 'tool_document_pdf_inspect':
       rejectUnknownKeys(params, ['input', 'password', 'extractText', 'maxTextPages'])
@@ -3280,6 +3411,218 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
     case 'tool_download_transfer_status':
       rejectUnknownKeys(params, ['taskId'])
       if (params.taskId !== undefined) requireString(params, 'taskId', { min: 1, max: 128 })
+      return
+    case 'screen_pick_color':
+      rejectUnknownKeys(params, ['restoreWindow'])
+      if (params.restoreWindow !== undefined && typeof params.restoreWindow !== 'boolean') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'restoreWindow must be a boolean')
+      }
+      return
+    case 'screen_select_region':
+      rejectUnknownKeys(params, ['restoreWindow', 'autoFinishOnSelect'])
+      if (params.restoreWindow !== undefined && typeof params.restoreWindow !== 'boolean') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'restoreWindow must be a boolean', { path: 'restoreWindow' })
+      }
+      if (params.autoFinishOnSelect !== undefined && typeof params.autoFinishOnSelect !== 'boolean') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'autoFinishOnSelect must be a boolean', { path: 'autoFinishOnSelect' })
+      }
+      return
+    case 'screen_capture_region': {
+      rejectUnknownKeys(params, [
+        'restoreWindow',
+        'saveToFile',
+        'copyToClipboard',
+        'showToolbar',
+        'autoFinishOnSelect',
+        'allowResize',
+        'allowAnnotate',
+        'allowPin',
+        'allowOcr',
+        'tools',
+        'returnDataUrl'
+      ])
+      const booleanKeys = [
+        'restoreWindow',
+        'saveToFile',
+        'copyToClipboard',
+        'showToolbar',
+        'autoFinishOnSelect',
+        'allowResize',
+        'allowAnnotate',
+        'allowPin',
+        'allowOcr',
+        'returnDataUrl'
+      ] as const
+      for (const key of booleanKeys) {
+        if (params[key] !== undefined && typeof params[key] !== 'boolean') {
+          throw new ZToolsError(errorCodes.invalidRequest, `${key} must be a boolean`, { path: key })
+        }
+      }
+      if (params.tools !== undefined) {
+        const allowedTools = new Set<string>(SCREEN_CAPTURE_ANNOTATION_TOOL_IDS)
+        if (
+          !Array.isArray(params.tools) ||
+          params.tools.length === 0 ||
+          params.tools.length > 16 ||
+          params.tools.some((item) => typeof item !== 'string' || !allowedTools.has(item))
+        ) {
+          throw new ZToolsError(
+            errorCodes.invalidRequest,
+            'tools must be a non-empty array (<= 16) of valid annotation tool IDs',
+            { path: 'tools' }
+          )
+        }
+      }
+      return
+    }
+    case 'screen_pin_image': {
+      rejectUnknownKeys(params, ['path', 'dataUrl', 'rect', 'opacity'])
+      const hasPath = params.path !== undefined
+      const hasDataUrl = params.dataUrl !== undefined
+      if (hasPath === hasDataUrl) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'Exactly one of path or dataUrl must be provided')
+      }
+      if (hasPath) {
+        const rawPath = requireString(params, 'path', { min: 1, max: 32 * 1024 })
+        if (!rawPath.trim() || rawPath.includes('\0')) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'path is invalid', { path: 'path' })
+        }
+      }
+      if (hasDataUrl) {
+        const rawDataUrl = requireString(params, 'dataUrl', { min: 1, max: 24 * 1024 * 1024 })
+        if (!rawDataUrl.trim()) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'dataUrl is invalid', { path: 'dataUrl' })
+        }
+      }
+      if (params.rect !== undefined) {
+        validateScreenRect(params.rect, 'rect')
+      }
+      if (
+        params.opacity !== undefined &&
+        (typeof params.opacity !== 'number' || !Number.isFinite(params.opacity) || params.opacity < 0.25 || params.opacity > 1)
+      ) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'opacity must be a finite number in [0.25, 1]', { path: 'opacity' })
+      }
+      return
+    }
+    case 'screen_close_pinned_images': {
+      rejectUnknownKeys(params, ['pinId'])
+      if (params.pinId !== undefined) {
+        const pinId = requireString(params, 'pinId', { min: 1, max: 128 })
+        if (!pinId.trim()) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'pinId is invalid', { path: 'pinId' })
+        }
+      }
+      return
+    }
+    case 'hud_show':
+      rejectUnknownKeys(params, ['message', 'icon', 'durationMs'])
+      requireString(params, 'message', { min: 1, max: 1000 })
+      if (params.icon !== undefined) requireString(params, 'icon', { min: 1, max: 128 })
+      if (params.durationMs !== undefined && (typeof params.durationMs !== 'number' || !Number.isFinite(params.durationMs) || params.durationMs <= 0 || params.durationMs > 10_000)) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'durationMs must be a positive number <= 10000')
+      }
+      return
+    case 'translator_translate_selected':
+      rejectUnknownKeys(params, ['selectedText', 'sourceLanguage', 'targetLanguage', 'engine', 'interactive', 'hideWindow', 'restoreWindow', 'timeoutMs'])
+      if (params.selectedText !== undefined) requireString(params, 'selectedText', { min: 0, max: 50_000 })
+      if (params.sourceLanguage !== undefined) requireString(params, 'sourceLanguage', { min: 1, max: 32 })
+      if (params.targetLanguage !== undefined) requireString(params, 'targetLanguage', { min: 1, max: 32 })
+      if (params.engine !== undefined) requireString(params, 'engine', { min: 1, max: 16 })
+      if (params.interactive !== undefined && typeof params.interactive !== 'boolean') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'interactive must be a boolean')
+      }
+      if (params.hideWindow !== undefined && typeof params.hideWindow !== 'boolean') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'hideWindow must be a boolean')
+      }
+      if (params.restoreWindow !== undefined && typeof params.restoreWindow !== 'boolean') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'restoreWindow must be a boolean')
+      }
+      if (params.timeoutMs !== undefined && (typeof params.timeoutMs !== 'number' || !Number.isFinite(params.timeoutMs) || params.timeoutMs < 500 || params.timeoutMs > 180_000)) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'timeoutMs must be a finite number between 500 and 180000')
+      }
+      return
+    case 'translator_get_config':
+      rejectUnknownKeys(params, [])
+      return
+    case 'translator_set_config': {
+      rejectUnknownKeys(params, ['mode', 'enableOnline', 'onlineEndpoint', 'ai'])
+      if (params.mode !== undefined) {
+        if (!['auto', 'online', 'ai', 'offline'].includes(String(params.mode))) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'mode must be auto, online, ai, or offline')
+        }
+      }
+      if (params.enableOnline !== undefined && typeof params.enableOnline !== 'boolean') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'enableOnline must be a boolean')
+      }
+      if (params.onlineEndpoint !== undefined) {
+        requireString(params, 'onlineEndpoint', { min: 1, max: 1024 })
+        if (!/^https?:\/\//i.test(String(params.onlineEndpoint))) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'onlineEndpoint must start with http:// or https://')
+        }
+      }
+      if (params.ai !== undefined && params.ai !== null) {
+        if (typeof params.ai !== 'object' || Array.isArray(params.ai)) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'ai must be an object or null')
+        }
+        const aiObj = params.ai as Record<string, unknown>
+        rejectUnknownKeys(aiObj, ['baseUrl', 'apiKey', 'model'])
+        if (aiObj.baseUrl !== undefined) {
+          requireString(aiObj, 'baseUrl', { min: 1, max: 1024 })
+          if (!/^https?:\/\//i.test(String(aiObj.baseUrl))) {
+            throw new ZToolsError(errorCodes.invalidRequest, 'ai.baseUrl must start with http:// or https://')
+          }
+        }
+        if (aiObj.model !== undefined) {
+          requireString(aiObj, 'model', { min: 1, max: 256 })
+        }
+        if (aiObj.apiKey !== undefined) {
+          requireString(aiObj, 'apiKey', { min: 0, max: 1024 })
+        }
+      }
+      return
+    }
+    case 'translator_show_quick_popup':
+      rejectUnknownKeys(params, ['selectedText', 'targetLanguage', 'sourceLanguage', 'engine'])
+      if (params.selectedText !== undefined) requireString(params, 'selectedText', { min: 0, max: 50_000 })
+      if (params.targetLanguage !== undefined) requireString(params, 'targetLanguage', { min: 1, max: 32 })
+      if (params.sourceLanguage !== undefined) requireString(params, 'sourceLanguage', { min: 1, max: 32 })
+      if (params.engine !== undefined) requireString(params, 'engine', { min: 1, max: 16 })
+      return
+    case 'clipboard_stack_status':
+    case 'clipboard_stack_list':
+    case 'clipboard_stack_pop_and_paste':
+    case 'clipboard_stack_clear':
+    case 'system_cancel_shutdown':
+    case 'system_toggle_dark_mode':
+      rejectUnknownKeys(params, [])
+      return
+    case 'clipboard_stack_toggle_recording':
+      rejectUnknownKeys(params, ['enabled'])
+      if (params.enabled !== undefined && typeof params.enabled !== 'boolean') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'enabled must be a boolean')
+      }
+      return
+    case 'clipboard_stack_push':
+      rejectUnknownKeys(params, ['text', 'source'])
+      requireString(params, 'text', { min: 1, max: 100_000 })
+      if (params.source !== undefined) requireString(params, 'source', { min: 1, max: 32 })
+      return
+    case 'clipboard_stack_remove':
+      rejectUnknownKeys(params, ['id'])
+      requireString(params, 'id', { min: 1, max: 128 })
+      return
+    case 'clipboard_stack_set_order':
+      rejectUnknownKeys(params, ['order'])
+      if (params.order !== 'fifo' && params.order !== 'lifo') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'order must be fifo or lifo')
+      }
+      return
+    case 'shell_open_terminal':
+      rejectUnknownKeys(params, ['path', 'cwd', 'fullPath'])
+      if (params.path !== undefined) requireString(params, 'path', { min: 1, max: 4096 })
+      if (params.cwd !== undefined) requireString(params, 'cwd', { min: 1, max: 4096 })
+      if (params.fullPath !== undefined) requireString(params, 'fullPath', { min: 1, max: 4096 })
       return
     default: {
       const exhaustive: never = method

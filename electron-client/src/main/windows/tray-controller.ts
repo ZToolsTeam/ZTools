@@ -33,6 +33,8 @@ export interface TrayControllerOptions extends TrayControllerState {
   showMainWindow(): void
   /** 左键单击托盘时的切换动作（未传则回退到 showMainWindow） */
   togglePrimaryWindow?(): void
+  /** 左键双击托盘时的恢复拉起动作（未传则回退到 showMainWindow） */
+  restorePrimaryWindow?(): void
   /** 打开极客搜索框 (Launcher) */
   openLauncher?(): void
   /** 打开偏好设置页 (/advanced-settings) */
@@ -194,7 +196,13 @@ export class TrayController {
       })
     })
     tray.on('double-click', () => {
-      invokeSafely('tray-double-click', () => this.options.showMainWindow())
+      invokeSafely('tray-double-click', () => {
+        if (typeof this.options.restorePrimaryWindow === 'function') {
+          this.options.restorePrimaryWindow()
+        } else {
+          this.options.showMainWindow()
+        }
+      })
     })
   }
 

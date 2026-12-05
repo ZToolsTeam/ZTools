@@ -865,16 +865,38 @@ function buildPickedColorResultFromRaw(raw, fallbackX = 0, fallbackY = 0) {
     };
 }
 /**
- * 真实屏幕吸管取色（Win/macOS 双端统一，彻底移除 simulated 假色值）：
- * 1. 优先调用宿主 Declarative Bridge 的 pickScreenColor（原生像素放大镜吸管）
- * 2. 其次走真实 Electron Transport：screen_get_cursor_pos + ColorPickerPlugin.pickScreenPixel / screen_pick_color / screen_capture
+ * 真实跨平台全屏像素放大镜取色（Win/macOS 双端统一，零假实现）：
+ * 1. 优先调用宿主 Declarative Bridge 的 pickScreenColor（直连主进程 screen_pick_color 多屏放大镜遮罩）
+ * 2. 其次走真实 Electron Transport：screen_pick_color（兼容测试注入或独立调用）
  * 3. 当前环境不支持时诚实抛出 SCREEN_PICKER_UNAVAILABLE，绝不造假色值
  */
-export async function pickScreenColor(hostOverride) {
+export async function pickScreenColor(hostOverride, options) {
     const override = hostOverride && typeof hostOverride === "object" ? hostOverride : undefined;
+    const restoreWindow = options?.restoreWindow !== false;
+    // 1. 优先走插件沙箱自带 pluginSession 令牌的跨平台 screen_pick_color 原语
+    const hasTransport = Boolean(override || getWindowTransport());
+    if (hasTransport) {
+        const pickRes = await callScreenTransport("screen_pick_color", { restoreWindow }, override);
+        throwIfPermissionError(String(pickRes.error || pickRes.data?.error || ""), pickRes.data);
+        if (pickRes.data?.canceled || pickRes.data?.cancelled) {
+            throw createAbortError();
+        }
+        if (pickRes.ok && pickRes.data?.ok !== false) {
+            const picked = buildPickedColorResultFromRaw(pickRes.data, typeof pickRes.data?.x === "number" ? pickRes.data.x : 0, typeof pickRes.data?.y === "number" ? pickRes.data.y : 0);
+            if (picked)
+                return picked;
+        }
+        if (pickRes.errorCode !== "METHOD_NOT_AVAILABLE") {
+            throw new Error(pickRes.error || String(pickRes.data?.error || "") || converterStrings().errColorPickerFailed);
+        }
+    }
+    // 2. 兼容老宿主或单测注入的 Declarative Bridge pickScreenColor
     const bridge = getDeclarativeBridge();
     if (!override && bridge && typeof bridge.pickScreenColor === "function") {
-        const res = await bridge.pickScreenColor();
+        const res = await bridge.pickScreenColor({ restoreWindow });
+        if (res === null || res === undefined) {
+            throw createAbortError();
+        }
         const resObj = asColorPayload(res);
         if (resObj?.cancelled || resObj?.canceled) {
             throw createAbortError();
@@ -885,46 +907,9 @@ export async function pickScreenColor(hostOverride) {
             return picked;
         throw new Error(String(resObj?.error || converterStrings().errColorPickerFailed));
     }
-    const hasTransport = Boolean(override || getWindowTransport());
-    if (!hasTransport) {
-        const unavailable = new Error(converterStrings().errScreenPickerUnavailable);
-        unavailable.code = "SCREEN_PICKER_UNAVAILABLE";
-        throw unavailable;
-    }
-    const cursorRes = await callScreenTransport("screen_get_cursor_pos", {}, override);
-    const cursorX = typeof cursorRes.data?.x === "number" ? cursorRes.data.x : 0;
-    const cursorY = typeof cursorRes.data?.y === "number" ? cursorRes.data.y : 0;
-    const dllRes = await callScreenTransport("dllplugin_call", { plugin: "ColorPickerPlugin", func: "pickScreenPixel", params: { x: cursorX, y: cursorY } }, override);
-    throwIfPermissionError(String(dllRes.error || dllRes.data?.error || ""), dllRes.data);
-    if (dllRes.ok && dllRes.data?.ok !== false) {
-        const picked = buildPickedColorResultFromRaw(dllRes.data, cursorX, cursorY);
-        if (picked)
-            return picked;
-    }
-    const pickRes = await callScreenTransport("screen_pick_color", { x: cursorX, y: cursorY }, override);
-    throwIfPermissionError(String(pickRes.error || pickRes.data?.error || ""), pickRes.data);
-    if (pickRes.ok && pickRes.data?.ok !== false) {
-        const picked = buildPickedColorResultFromRaw(pickRes.data, cursorX, cursorY);
-        if (picked)
-            return picked;
-    }
-    const capRes = await callScreenTransport("screen_capture", { mode: "color", x: cursorX, y: cursorY }, override);
-    throwIfPermissionError(String(capRes.error || capRes.data?.error || ""), capRes.data);
-    if (capRes.ok && capRes.data?.ok !== false) {
-        const picked = buildPickedColorResultFromRaw(capRes.data, cursorX, cursorY);
-        if (picked)
-            return picked;
-    }
-    const allUnavailable = dllRes.errorCode === "METHOD_NOT_AVAILABLE" &&
-        pickRes.errorCode === "METHOD_NOT_AVAILABLE" &&
-        capRes.errorCode === "METHOD_NOT_AVAILABLE";
-    if (allUnavailable) {
-        const unavailable = new Error(converterStrings().errScreenPickerUnavailable);
-        unavailable.code = "SCREEN_PICKER_UNAVAILABLE";
-        throw unavailable;
-    }
-    const errMsg = dllRes.error || pickRes.error || capRes.error || converterStrings().errColorPickerFailed;
-    throw new Error(errMsg);
+    const unavailable = new Error(converterStrings().errScreenPickerUnavailable);
+    unavailable.code = "SCREEN_PICKER_UNAVAILABLE";
+    throw unavailable;
 }
 const HISTORY_STORAGE_KEY = "color_picker_history";
 function sanitizeHistory(list) {

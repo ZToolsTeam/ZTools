@@ -70,13 +70,6 @@ export function validateArchiveExtractRequest(raw: unknown): ArchiveExtractReque
       { fields: ['overwrite'] }
     )
   }
-  if (raw.excludeSensitive !== undefined && typeof raw.excludeSensitive !== 'boolean') {
-    throw createToolRuntimeError(
-      TOOL_RUNTIME_ERROR_CODES.policyViolation,
-      'excludeSensitive must be a boolean',
-      { fields: ['excludeSensitive'] }
-    )
-  }
 
   let entries: string[] | undefined
   if (raw.entries !== undefined) {
@@ -214,6 +207,13 @@ export function validateArchiveCreateRequest(raw: unknown): ArchiveCreateRequest
       TOOL_RUNTIME_ERROR_CODES.policyViolation,
       'overwrite must be a boolean',
       { fields: ['overwrite'] }
+    )
+  }
+  if (raw.excludeSensitive !== undefined && typeof raw.excludeSensitive !== 'boolean') {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'excludeSensitive must be a boolean',
+      { fields: ['excludeSensitive'] }
     )
   }
   const manifestJson = raw.manifestJson !== undefined ? validateManifestJson(raw.manifestJson) : undefined

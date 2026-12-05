@@ -23,7 +23,7 @@ export class ShellService {
   ) {}
 
   async openPath(params: ShellPathParams, caller: CallerIdentity): Promise<{ success: true }> {
-    const target = await this.#resolve(params.fullPath, caller, 'read', false)
+    const target = await this.#resolve(params.fullPath, caller, 'reveal', false)
     const stats = await this.#stat(target)
     if (!stats.isFile() && !stats.isDirectory()) {
       throw new ZToolsError(errorCodes.shellError, 'Only regular files or directories can be opened')
@@ -49,7 +49,7 @@ export class ShellService {
   }
 
   async showItemInFolder(params: ShellPathParams, caller: CallerIdentity): Promise<{ success: true }> {
-    const target = await this.#resolve(params.fullPath, caller, 'read', true)
+    const target = await this.#resolve(params.fullPath, caller, 'reveal', true)
     try {
       const stats = await fs.stat(target)
       if (stats.isDirectory()) {
@@ -105,7 +105,7 @@ export class ShellService {
   async #resolve(
     value: string,
     caller: CallerIdentity,
-    access: 'read' | 'write' | 'trash',
+    access: 'read' | 'write' | 'trash' | 'reveal',
     allowMissing: boolean
   ): Promise<string> {
     if (value.toLowerCase().startsWith('ztools://file/')) {

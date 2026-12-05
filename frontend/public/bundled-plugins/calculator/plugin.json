@@ -1,7 +1,7 @@
 {
   "id": "calculator",
   "name": "计算器",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "输入算式即时计算，内置科学函数、9 大类单位换算（长度/质量/面积/体积/速度/角度/存储/能量/温度，含市制）、多币种实时汇率（含黄金/比特币）、人民币大写与中文数字双向转换和日期推算",
   "author": "ZTools Team",
   "entry": "dist/index.js",

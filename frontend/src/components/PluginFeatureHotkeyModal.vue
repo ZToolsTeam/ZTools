@@ -1,13 +1,13 @@
 <script setup>
 import HotkeyCaptureField from '@/components/HotkeyCaptureField.vue'
 import { RcDialog } from '@/components/base'
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { storeToRefs } from 'pinia'
 import { usePluginsStore } from '@/stores/plugins'
 import { useAppI18n } from '@/i18n'
 import { resolveErrorMessage } from '@/utils/errorMessage'
-import { getHotkey, openPlugin as apiOpenPlugin } from '@/api/apiserver'
+import { getHotkey } from '@/api/apiserver'
 import {
   getHotkeyHostCapabilities,
   getHotkeyRuleDescription,
@@ -29,9 +29,6 @@ import {
 
 const emit = defineEmits(['update:count', 'closed'])
 const { t, locale } = useAppI18n()
-
-const SCREENSHOT_SETTINGS_KEY = 'settings:preferences'
-const SCREENSHOT_LEGACY_SETTINGS_KEY = 'settings:hideWindow'
 
 const pluginsStore = usePluginsStore()
 const { installedPlugins } = storeToRefs(pluginsStore)
@@ -57,16 +54,6 @@ const recordingItemId = ref('')
 const recordingText = ref('')
 const recordingIsKeys = ref(false)
 const featureHotkeyMap = ref({})
-const screenshotSettings = ref(createDefaultScreenshotSettings())
-
-function createDefaultScreenshotSettings() {
-  return {
-    outputFormat: 'png',
-    hideWindow: false,
-    selectedWindow: '',
-    selectedScreenIndexes: []
-  }
-}
 
 const getTriggerList = (result) => result?.data || result || []
 
@@ -98,80 +85,12 @@ const getItemStatusBadge = (itemId) => {
   return null
 }
 
-const getItemStatusText = (item) => {
-  if (item.pluginId === 'screenshot') {
-    return t('hotkey.featureModal.statusScreenshot')
-  }
-  if (item.dynamic) {
-    return t('hotkey.featureModal.statusDynamic')
-  }
-
-  return t('hotkey.featureModal.statusOcr')
-}
-
-const openPlugin = async (pluginId) => {
-  try {
-    const result = await apiOpenPlugin(pluginId)
-    if (!result?.success) {
-      message.error(t('hotkey.featureModal.openPluginFailed', { reason: resolveErrorMessage(result, 'common.unknownError') }))
-    }
-  } catch (error) {
-    message.error(t('hotkey.featureModal.openPluginFailed', { reason: resolveErrorMessage(error, 'common.unknownError') }))
-  }
-}
-
-const loadScreenshotSettings = async () => {
-  const nextSettings = createDefaultScreenshotSettings()
-
-  try {
-    if (!window.ztools?.db) {
-      screenshotSettings.value = nextSettings
-      return
-    }
-
-    window.ztools.db.setPluginId('screenshot')
-    const settings = await window.ztools.db.get(SCREENSHOT_SETTINGS_KEY)
-    if (settings && typeof settings === 'object') {
-      if (
-        settings.outputFormat === 'png' ||
-        settings.outputFormat === 'jpg' ||
-        settings.outputFormat === 'bmp'
-      ) {
-        nextSettings.outputFormat = settings.outputFormat
-      }
-      if (typeof settings.hideWindow === 'boolean') {
-        nextSettings.hideWindow = settings.hideWindow
-      }
-      if (typeof settings.selectedWindow === 'string') {
-        nextSettings.selectedWindow = settings.selectedWindow
-      }
-      if (Array.isArray(settings.selectedScreenIndexes)) {
-        nextSettings.selectedScreenIndexes = settings.selectedScreenIndexes.filter((item) =>
-          Number.isInteger(item)
-        )
-      }
-    } else {
-      const legacySettings = await window.ztools.db.get(
-        SCREENSHOT_LEGACY_SETTINGS_KEY
-      )
-      if (legacySettings?.hideWindow === true) {
-        nextSettings.hideWindow = true
-      }
-    }
-  } catch (error) {
-    console.warn('加载 screenshot 设置失败:', error)
-  }
-
-  screenshotSettings.value = nextSettings
-}
-
+/** 区域截图热键显式携带 featureCode，由宿主直接派发到截图历史插件的 capture-region no-view 命令 */
 const buildScreenshotActionParams = (item) => {
   return {
     source: SCREENSHOT_HOTKEY_SOURCE,
     captureMode: item.captureMode,
-    outputFormat: screenshotSettings.value.outputFormat,
-    openFolder: false,
-    hideWindow: screenshotSettings.value.hideWindow
+    featureCode: item.featureCode
   }
 }
 
@@ -227,11 +146,12 @@ const loadFeatureHotkeys = async () => {
 
     const result = await window.ztools.trigger.list()
     const triggers = getTriggerList(result)
+    const visibleItemIds = new Set(featureHotkeyItems.value.map((item) => item.id))
     const nextMap = {}
 
     for (const trigger of triggers) {
       const item = getPluginFeatureHotkeyItemByTrigger(trigger, featureHotkeyItems.value)
-      if (!item || isDeprecatedPluginFeatureHotkeyItem(item)) continue
+      if (!item || isDeprecatedPluginFeatureHotkeyItem(item) || !visibleItemIds.has(item.id)) continue
 
       const enabled = trigger?.enabled !== false
       const effectiveEnabled = enabled && trigger?.effectiveEnabled !== false
@@ -264,7 +184,7 @@ const cleanupDeprecatedScreenshotHotkeys = async () => {
 
 const loadData = async () => {
   await cleanupDeprecatedScreenshotHotkeys()
-  await Promise.all([loadFeatureHotkeys(), loadScreenshotSettings()])
+  await loadFeatureHotkeys()
 }
 
 const show = async () => {
@@ -287,11 +207,8 @@ const handleCancel = () => {
   hide()
 }
 
-const startRecording = async (item) => {
+const startRecording = (item) => {
   if (loadingItemId.value) return
-  if (item.pluginId === 'screenshot') {
-    await loadScreenshotSettings()
-  }
   recordingItemId.value = item.id
   recordingText.value = ''
   recordingIsKeys.value = false
@@ -311,6 +228,21 @@ const stopRecording = (restoreFocus = false) => {
 
 onBeforeUnmount(() => {
   stopRecording(false)
+})
+
+// 插件卸载或列表变动后，立即收敛正在录制的条目及已配置映射，避免已隐藏插件残留计数
+watch(featureHotkeyItems, (items) => {
+  const visibleItemIds = new Set(items.map((item) => item.id))
+  if (recordingItemId.value && !visibleItemIds.has(recordingItemId.value)) {
+    stopRecording(false)
+  }
+  const currentEntries = Object.entries(featureHotkeyMap.value)
+  if (currentEntries.length === 0) return
+  const filteredEntries = currentEntries.filter(([itemId]) => visibleItemIds.has(itemId))
+  if (filteredEntries.length !== currentEntries.length) {
+    featureHotkeyMap.value = Object.fromEntries(filteredEntries)
+    emit('update:count', filteredEntries.length)
+  }
 })
 
 const getGlobalWakeHotkey = async () => {
@@ -371,10 +303,6 @@ const registerHotkey = async (item, hotkeyStr) => {
   if (!window.ztools?.trigger?.register) {
     message.error(t('hotkey.featureModal.unavailable'))
     return false
-  }
-
-  if (item.pluginId === 'screenshot') {
-    await loadScreenshotSettings()
   }
 
   if (!canApplyItem(item, true)) {
@@ -539,6 +467,9 @@ defineExpose({ show, hide, configuredCount })
     </div>
 
     <div class="feature-hotkey-list">
+      <div v-if="featureHotkeyItems.length === 0" class="feature-empty-tip">
+        {{ t('hotkey.featureModal.emptyList') }}
+      </div>
       <div
         v-for="item in featureHotkeyItems"
         :key="item.id"
@@ -559,14 +490,6 @@ defineExpose({ show, hide, configuredCount })
                 {{ getItemStatusBadge(item.id).text }}
               </span>
             </div>
-            <button
-              v-if="item.pluginId === 'screenshot'"
-              type="button"
-              class="open-plugin-link"
-              @click="openPlugin('screenshot')"
-            >
-              {{ t('hotkey.featureModal.openPluginConfig') }}
-            </button>
           </div>
           <div class="feature-desc">{{ item.description }}</div>
         </div>
@@ -708,13 +631,11 @@ defineExpose({ show, hide, configuredCount })
   color: var(--rc-text-secondary);
 }
 
-.open-plugin-link {
-  padding: 0;
-  border: none;
-  background: transparent;
-  font-size: var(--rc-fs-small);
-  color: var(--rc-accent-text);
-  cursor: pointer;
+.feature-empty-tip {
+  text-align: center;
+  color: var(--rc-text-secondary);
+  padding: 32px 0;
+  font-size: var(--rc-fs-body);
 }
 
 @media (max-width: 720px) {

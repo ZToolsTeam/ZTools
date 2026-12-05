@@ -3,6 +3,7 @@ import { TOOL_RUNTIME_ERROR_CODES } from '../../../../contracts/tool-runtime/com
 import {
   MEDIA_DOMAIN_ID,
   MEDIA_PRIMITIVE_IDS,
+  type MediaCapturePauseResumeResponse,
   type MediaCaptureSourcesResponse,
   type MediaCaptureStartResponse,
   type MediaCaptureStatusResponse,
@@ -18,9 +19,15 @@ import {
   type ToolRuntimeCoreContext
 } from '../../core/domain-types.js'
 import { createToolRuntimeError } from '../../core/errors.js'
-import { MediaCaptureSessionManager, type MediaCaptureAdapter } from './capture.js'
+import {
+  MediaCaptureSessionManager,
+  type MediaCaptureAdapter,
+  type MediaCaptureSessionManagerOptions,
+  type MediaCaptureUiPort
+} from './capture.js'
 import type { MediaDomainDriver, ResolvedMediaTranscodeJob } from './driver.js'
 import {
+  validateMediaCapturePauseResumeRequest,
   validateMediaCaptureSourcesRequest,
   validateMediaCaptureStartRequest,
   validateMediaCaptureStatusRequest,
@@ -59,9 +66,17 @@ async function enforceCapturePermission(
 export function createMediaDomainRegistration(
   core: ToolRuntimeCoreContext,
   driver: MediaDomainDriver,
-  captureAdapter?: MediaCaptureAdapter
+  captureAdapter?: MediaCaptureAdapter,
+  captureUi?: MediaCaptureUiPort,
+  captureOptions?: MediaCaptureSessionManagerOptions
 ): ToolDomainRegistration {
-  const captureManager = new MediaCaptureSessionManager(core, driver, captureAdapter)
+  const captureManager = new MediaCaptureSessionManager(
+    core,
+    driver,
+    captureAdapter,
+    captureUi,
+    captureOptions
+  )
 
   const handleProbe = async (
     params: unknown,
@@ -208,7 +223,7 @@ export function createMediaDomainRegistration(
     return captureManager.start(
       {
         taskId: validated.taskId ?? `capture_${Date.now()}`,
-        sourceId: validated.sourceId,
+        ...(validated.sourceId !== undefined ? { sourceId: validated.sourceId } : {}),
         mode: validated.mode,
         outputPath: resolvedOutput.resolvedPath,
         overwrite: validated.overwrite === true,
@@ -217,7 +232,8 @@ export function createMediaDomainRegistration(
         includeSystemAudio: validated.includeSystemAudio === true,
         includeMicrophone: validated.includeMicrophone === true,
         showCursor: validated.showCursor !== false,
-        ...(validated.region !== undefined ? { region: validated.region } : {})
+        ...(validated.region !== undefined ? { region: validated.region } : {}),
+        ...(validated.controls !== undefined ? { controls: validated.controls } : {})
       },
       caller,
       auth,
@@ -233,6 +249,24 @@ export function createMediaDomainRegistration(
     await enforceCapturePermission(caller, core.manifests)
     const validated = validateMediaCaptureStopRequest(params)
     return captureManager.stop(validated.taskId, caller, signal)
+  }
+
+  const handleCapturePause = async (
+    params: unknown,
+    caller: CallerIdentity
+  ): Promise<MediaCapturePauseResumeResponse> => {
+    await enforceCapturePermission(caller, core.manifests)
+    const validated = validateMediaCapturePauseResumeRequest(params)
+    return captureManager.pause(validated.taskId, caller)
+  }
+
+  const handleCaptureResume = async (
+    params: unknown,
+    caller: CallerIdentity
+  ): Promise<MediaCapturePauseResumeResponse> => {
+    await enforceCapturePermission(caller, core.manifests)
+    const validated = validateMediaCapturePauseResumeRequest(params)
+    return captureManager.resume(validated.taskId, caller)
   }
 
   const handleCaptureStatus = async (
@@ -259,6 +293,8 @@ export function createMediaDomainRegistration(
       tool_media_capture_sources: handleCaptureSources,
       tool_media_capture_start: handleCaptureStart,
       tool_media_capture_stop: handleCaptureStop,
+      tool_media_capture_pause: handleCapturePause,
+      tool_media_capture_resume: handleCaptureResume,
       tool_media_capture_status: handleCaptureStatus
     },
     getCapabilityStatus: async (primitiveId) => {
@@ -285,7 +321,7 @@ export function createMediaDomainRegistration(
     getOptionalExtensions: (primitiveId) => {
       const prim = assertMediaPrimitive(primitiveId)
       if (prim === MEDIA_PRIMITIVE_IDS.capture) {
-        return isDesktopSupported ? ['screen', 'window', 'region'] : []
+        return isDesktopSupported ? ['interactive', 'pause'] : []
       }
       return driver.getOptionalExtensions?.(prim) ?? []
     },

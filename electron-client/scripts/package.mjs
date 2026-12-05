@@ -10,7 +10,6 @@ import {
   getWindowsArtifactRoot,
   loadWindowsNativeTrustBundle,
   NATIVE_TRUST_RESOURCE_FILES,
-  OCR_MODEL_RESOURCE_DIRECTORY,
   resolveWindowsNativeSidecarSources,
   resolveWindowsReleaseVersion,
   REVOKED_DEV_NATIVE_TRUST_KEY_IDS,
@@ -19,10 +18,10 @@ import {
   WINDOWS_ELECTRON_VERSION,
   WINDOWS_NAPI_RS_CANVAS_VERSION,
   WINDOWS_ONNXRUNTIME_WEB_VERSION,
-  WINDOWS_PDFJS_DIST_VERSION
+  WINDOWS_PDFJS_DIST_VERSION,
+  WINDOWS_REMOVED_WEBGPU_BINARIES
 } from './windows-package-contract.mjs'
 import { hasCommercialMainSource } from './edition-output.mjs'
-import { ensureOcrModels } from './fetch-ocr-models.mjs'
 import { stageWindowsPathAccessBroker } from './windows-path-access-broker.mjs'
 import { assertWindowsExecutableBranding } from './windows-executable-branding.mjs'
 
@@ -72,7 +71,20 @@ function prunePackagedApplication(applicationPath) {
     fs.rmSync(target)
     removedLocaleCount += 1
   }
-  return { removedLocaleCount, removedLocaleBytes }
+  let removedWebgpuCount = 0
+  let removedWebgpuBytes = 0
+  for (const binaryName of WINDOWS_REMOVED_WEBGPU_BINARIES) {
+    const target = path.join(applicationPath, binaryName)
+    if (!fs.existsSync(target)) continue
+    const stat = fs.lstatSync(target)
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error(`预期裁剪的 WebGPU 组件不是普通文件: ${binaryName}`)
+    }
+    removedWebgpuBytes += stat.size
+    fs.rmSync(target)
+    removedWebgpuCount += 1
+  }
+  return { removedLocaleCount, removedLocaleBytes, removedWebgpuCount, removedWebgpuBytes }
 }
 
 if (packageJson.devDependencies.electron !== electronVersion) throw new Error('Electron 版本未精确锁定')
@@ -99,8 +111,7 @@ if (
 ) {
   throw new Error('商业构建必须至少包含一把 usage="native" 的原生信任公钥')
 }
-// 文字识别模型（约 21 MB）：下载并按固定 SHA-256 校验，缺失或不一致直接失败
-const ocrModelDirectory = await ensureOcrModels()
+// 文字识别模型已改为首次使用时按需从 cdn.ztools.cn/models/ 下载（离线自动回退系统 WinRT OCR），不再打入离线安装包。
 
 const applicationPaths = await packager(createWindowsPackagerOptions({
   clientRoot: root,
@@ -124,7 +135,9 @@ for (const applicationPath of applicationPaths) {
   const pruneResult = prunePackagedApplication(applicationPath)
   console.log(
     `已删除 ${pruneResult.removedLocaleCount} 个未使用语言包 ` +
-    `(${(pruneResult.removedLocaleBytes / 1048576).toFixed(2)} MB)`
+    `(${(pruneResult.removedLocaleBytes / 1048576).toFixed(2)} MB)，` +
+    `已裁剪 ${pruneResult.removedWebgpuCount} 个未使用 WebGPU 组件 ` +
+    `(${(pruneResult.removedWebgpuBytes / 1048576).toFixed(2)} MB)`
   )
   const applicationExecutable = path.join(applicationPath, 'ZTools.exe')
   assertWindowsExecutableBranding(applicationExecutable, { icon: applicationIcon, version: effectiveVersion })
@@ -152,8 +165,6 @@ for (const applicationPath of applicationPaths) {
       fs.writeFileSync(destPath, `${sourceEntry.text}\n`, 'utf8')
     }
   }
-  const ocrDirectory = path.join(applicationPath, ...OCR_MODEL_RESOURCE_DIRECTORY.split('/'))
-  fs.cpSync(ocrModelDirectory, ocrDirectory, { recursive: true })
   fs.copyFileSync(serviceSource, path.join(applicationPath, 'ZToolsService.exe'))
   const manifest = createWindowsApplicationManifest({
     appVersion: effectiveVersion,

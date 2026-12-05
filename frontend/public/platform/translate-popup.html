@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>划词翻译</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      color: #f8fafc;
+    }
+    .card {
+      width: calc(100% - 12px);
+      height: calc(100% - 12px);
+      margin: 6px;
+      border-radius: 12px;
+      background: rgba(18, 22, 31, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .header {
+      -webkit-app-region: drag;
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 12px;
+      color: rgba(226, 232, 240, 0.8);
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.09);
+      font-size: 11px;
+      color: #cbd5e1;
+    }
+    .body {
+      flex: 1;
+      padding: 12px 14px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .source {
+      font-size: 12px;
+      color: rgba(148, 163, 184, 0.95);
+      line-height: 1.45;
+      max-height: 44px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .result {
+      font-size: 14px;
+      line-height: 1.55;
+      color: #f8fafc;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .error {
+      color: #fca5a5;
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    .footer {
+      padding: 8px 12px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    button {
+      -webkit-app-region: no-drag;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.08);
+      color: #f1f5f9;
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { background: rgba(255, 255, 255, 0.16); }
+    button.primary {
+      background: #2563eb;
+      border-color: #3b82f6;
+      color: #ffffff;
+    }
+    button.primary:hover { background: #1d4ed8; }
+    button:disabled { opacity: 0.45; cursor: default; }
+  </style>
+  <script src="ztools://web/platform/translate-popup.js" defer></script>
+</head>
+<body>
+  <div class="card">
+    <div class="header">
+      <span id="title">划词翻译</span>
+      <span id="engine" class="badge">准备中</span>
+    </div>
+    <div class="body">
+      <div id="source" class="source"></div>
+      <div id="result" class="result">正在抓取选中文本并翻译…</div>
+    </div>
+    <div class="footer">
+      <button id="openFull" type="button">完整窗口</button>
+      <button id="copyBtn" class="primary" type="button" disabled>复制译文 · Enter</button>
+    </div>
+  </div>
+</body>
+</html>

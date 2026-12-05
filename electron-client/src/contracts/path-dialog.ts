@@ -1,8 +1,9 @@
 import { errorCodes, ZToolsError } from './errors.js'
+import { normalizeDialogFilters, type DialogFiltersInput } from './dialog-filters.js'
 
 export interface ReferenceDialogOptions {
   title?: string
-  filters?: string
+  filters?: DialogFiltersInput
   defaultName?: string
   properties?: readonly ('openFile' | 'openDirectory' | 'multiSelections')[]
   access?: 'read' | 'read-write'
@@ -16,11 +17,15 @@ export function parseReferenceDialog(value: unknown, mode: 'open' | 'save' | 'fo
     mode === 'save' ? ['title', 'filters', 'defaultName'] : ['title', 'access']
   if (Object.keys(v).some(key => !allowed.includes(key))) throw invalid()
   const result: ReferenceDialogOptions = {}
-  for (const key of ['title', 'filters', 'defaultName'] as const) {
+  for (const key of ['title', 'defaultName'] as const) {
     if (v[key] !== undefined) {
       if (typeof v[key] !== 'string' || Buffer.byteLength(v[key]) > 4096 || v[key].includes('\0')) throw invalid()
       result[key] = v[key]
     }
+  }
+  if (v.filters !== undefined) {
+    normalizeDialogFilters(v.filters)
+    result.filters = v.filters as DialogFiltersInput
   }
   if (result.defaultName !== undefined && (!result.defaultName || result.defaultName === '.' || result.defaultName === '..' ||
       result.defaultName.includes('/') || (platform === 'win32' && /[\\:\x00-\x1f]/.test(result.defaultName)) || /^\.ztools-save-/i.test(result.defaultName))) throw invalid()

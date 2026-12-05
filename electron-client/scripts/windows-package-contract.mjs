@@ -3,8 +3,15 @@ import fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { assertPeMachine, PE_MACHINE_X64 } from './windows-pe-architecture.mjs'
 import { ONNXRUNTIME_WEB_IGNORED_PATHS, ONNXRUNTIME_WEB_PACKAGED_FILES, ONNXRUNTIME_WEB_UNPACK_DIR, ONNXRUNTIME_WEB_VERSION, pruneOnnxRuntimeDependencies } from './onnxruntime-package-contract.mjs'
+import { SHARED_DEPENDENCY_IGNORED_PATHS, SHARED_FORBIDDEN_PACKAGED_PATTERNS, pruneSharedRuntimeDependencies } from './dependency-package-contract.mjs'
 
-export { ONNXRUNTIME_WEB_PACKAGED_FILES }
+export { ONNXRUNTIME_WEB_PACKAGED_FILES, SHARED_FORBIDDEN_PACKAGED_PATTERNS }
+
+/** Windows Electron 应用目录中未使用的 WebGPU 着色器编译器（打包后主动裁剪） */
+export const WINDOWS_REMOVED_WEBGPU_BINARIES = Object.freeze([
+  'dxcompiler.dll',
+  'dxil.dll'
+])
 
 export const WINDOWS_TARGET = Object.freeze({
   platform: 'win32',
@@ -250,7 +257,8 @@ const ignoredWindowsPackagingPaths = [
   /^\/node_modules\/pdfjs-dist\/node_modules\/@napi-rs(?:\/|$)/,
   // 排除非 win32-x64-msvc 平台的 @napi-rs/canvas-* 平台子包误入 Windows 产物
   /^\/node_modules\/@napi-rs\/canvas-(?!win32-x64-msvc(?:\/|$))/,
-  ...ONNXRUNTIME_WEB_IGNORED_PATHS
+  ...ONNXRUNTIME_WEB_IGNORED_PATHS,
+  ...SHARED_DEPENDENCY_IGNORED_PATHS
 ]
 
 export function getWindowsArtifactRoot(clientRoot, artifactVersion) {
@@ -367,7 +375,7 @@ export function createWindowsPackagerOptions({ clientRoot, outputRoot, applicati
       : {}),
     // onnxruntime-web 的工作线程要从真实文件加载 wasm 运行时，@napi-rs/canvas 需将 .node 与同目录 icudtl.dat 一并解到 asar 外
     asar: { unpack: '**/{.**,**}/**/*.node', unpackDir: `{**/node_modules/exiftool-vendored.*,${ONNXRUNTIME_WEB_UNPACK_DIR},${NAPI_RS_CANVAS_UNPACK_DIR}}` },
-    afterPrune: [pruneOnnxRuntimeDependencies],
+    afterPrune: [pruneOnnxRuntimeDependencies, pruneSharedRuntimeDependencies],
     overwrite: false,
     prune: true,
     ignore: [...ignoredWindowsPackagingPaths]

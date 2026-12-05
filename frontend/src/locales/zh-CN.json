@@ -439,6 +439,10 @@
     "errorHiddenTitle": "该插件暂未开放",
     "errorHiddenDesc": "这个插件还在完善中，完成真实功能验收后才会开放。",
     "errorUnsupportedTitle": "当前系统暂不可用",
+    "errorVersionIncompatibleTitle": "需要升级 ZTools",
+    "versionIncompatibleDesc": "当前客户端版本 {current} 低于插件要求 {min}",
+    "unknownVersion": "未知版本",
+    "goToCheckUpdate": "前往检查更新",
     "errorNotFoundTitle": "未找到指定的声明式应用",
     "errorNotFoundDesc": "插件「{id}」没有注册或加载失败。",
     "handoffRestoreFailed": "未能恢复弹出前的内容",
@@ -971,9 +975,9 @@
           "description": "触发后打开 OCR，并立即进入截图识别。"
         },
         "screenshot_region": {
-          "pluginName": "截图工具",
+          "pluginName": "截屏与贴图",
           "featureName": "区域截图",
-          "description": "直接进入框选截图，并覆盖插件缓存中的上一张截图。"
+          "description": "直接进入框选截图，截取后自动复制到剪贴板。"
         },
         "screenshot_screen": {
           "pluginName": "截图工具",
@@ -991,12 +995,8 @@
       "title": "功能快捷键管理",
       "tipTitle": "功能快捷键设置",
       "tipDesc": "为插件内置功能设置全局热键，触发时将直接执行对应动作。",
-      "openPluginConfig": "打开插件配置",
+      "emptyList": "暂无已安装插件的可配置功能",
       "clickToRecord": "点击录入",
-      "statusScreenshot": "触发时直接执行截图并存入缓存",
-      "statusDynamic": "触发时直接打开该插件功能",
-      "statusOcr": "触发时直接启动并进入截图识别",
-      "openPluginFailed": "打开插件失败: {reason}",
       "conflictFeature": "该快捷键与「{plugin} - {feature}」冲突",
       "conflictLaunch": "该快捷键与该插件的启动快捷键冲突",
       "conflictOther": "该快捷键与 {plugin} 的其他快捷键冲突",

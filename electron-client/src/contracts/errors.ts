@@ -11,6 +11,7 @@ export const errorCodes = {
   networkError: 'NETWORK_ERROR',
   responseTooLarge: 'RESPONSE_TOO_LARGE',
   fileError: 'FILE_ERROR',
+  fileNotFound: 'FILE_NOT_FOUND',
   fileTooLarge: 'FILE_TOO_LARGE',
   fileAlreadyExists: 'FILE_ALREADY_EXISTS',
   fileWriteOutcomeUnknown: 'FILE_WRITE_OUTCOME_UNKNOWN',

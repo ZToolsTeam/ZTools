@@ -16,6 +16,13 @@ const userDialogMethods = new Set([
   'window_show_select_folder_dialog'
 ])
 
+/** 交互式全屏遮罩操作（放大镜取色 / 屏幕框选）：允许用户从容交互，默认 3 分钟超时 */
+const interactiveScreenMethods = new Set([
+  'screen_pick_color',
+  'screen_select_region',
+  'screen_capture_region'
+])
+
 const longRunningToolMethods = new Set([
   'tool_runtime_ensure',
   'tool_download_stream_probe',
@@ -44,6 +51,7 @@ const largeRequestMethods = new Set([
   'filesystem_write_file_chunk',
   'filesystem_write_cache_chunk',
   'clipboard_copy_image',
+  'screen_pin_image',
   'db_compare_and_set',
   'db_put',
   'db_batch',
@@ -115,9 +123,16 @@ export function parseRequest(value: unknown): ZToolsRequest {
     throw new ZToolsError(errorCodes.invalidRequest, 'Invalid pluginSession')
   }
   // 系统文件对话框与长耗时薄原语由主进程自行管控取消与超时，不能被普通 IPC 的 10 秒默认超时截断。
+  // 交互式划词（translator_translate_selected + interactive: true）与全屏取色/框选一致，默认给予 3 分钟充裕交互时长。
   // 调用方显式设置的时限仍按原规则校验并保留。
+  const isInteractiveSelectionTranslate =
+    value.method === 'translator_translate_selected' &&
+    isRecord(value.params) &&
+    value.params.interactive === true
   const timeoutMs = value.timeoutMs === undefined && (userDialogMethods.has(value.method) || longRunningToolMethods.has(value.method))
     ? INFINITE_TIMEOUT
+    : value.timeoutMs === undefined && (interactiveScreenMethods.has(value.method) || isInteractiveSelectionTranslate)
+      ? 180_000
     : value.timeoutMs === undefined && value.method === 'wifi_get_password'
       ? 35_000 // 留出 30 秒系统授权和结果传输时间。
       : value.timeoutMs === undefined && value.method === 'wifi_get_profiles'

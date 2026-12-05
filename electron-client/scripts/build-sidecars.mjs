@@ -129,6 +129,8 @@ export function buildMacosIndexerSidecar(sourceDir = path.join(nativeDir, 'ztool
     '-I', sourceDir,
     '-I', sharedDir,
     mainCpp,
+    '-Wl,-dead_strip',
+    '-Wl,-x',
     '-o', outBinary
   ], {
     encoding: 'utf8',
@@ -188,7 +190,8 @@ function getWindowsSidecarSpecs() {
     'audio_handler.hpp',
     'rm_query_handler.hpp',
     'hotkey_probe_handler.hpp',
-    'ddc_handler.hpp'
+    'ddc_handler.hpp',
+    'selection_gesture_handler.hpp'
   ]
     .map(file => path.join(winHelperDir, file))
     .concat(sharedRpc)

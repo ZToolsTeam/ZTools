@@ -233,6 +233,95 @@ describe('工作台搜索子命令到宿主加载链路', () => {
     expect(mocks.load).not.toHaveBeenCalled()
   })
 
+  it('置顶文件条目优先通过 openPanelItem 主进程直放通道打开，不走 openPath', async () => {
+    const pinnedFile = {
+      key: 'file:C:\\Docs\\pinned.pdf',
+      type: 'file',
+      name: 'pinned.pdf',
+      path: 'C:\\Docs\\pinned.pdf',
+      isPinnedTile: true,
+      pinned: true,
+      pinKey: 'file:c:\\docs\\pinned.pdf'
+    }
+    const openPanelItem = vi.fn().mockResolvedValue({ success: true })
+    const openPath = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { openPanelItem, openPath }
+    await prepare(pinnedFile, true)
+    mocks.keys.search.Enter()
+    await flushPromises()
+    expect(openPanelItem).toHaveBeenCalledWith('file:c:\\docs\\pinned.pdf', 'pinned', '', 'open')
+    expect(openPath).not.toHaveBeenCalled()
+    expect(mocks.error).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    [false, '打开文件失败'],
+    [{ success: false, error: { message: '置顶目标不存在' } }, '置顶目标不存在'],
+    [new Error('面板通道异常'), '面板通道异常']
+  ])('置顶文件通过 openPanelItem 失败 %j 时提示本地化或实际错误', async (result, message) => {
+    const pinnedFile = {
+      key: 'file:C:\\Docs\\missing.pdf',
+      type: 'file',
+      name: 'missing.pdf',
+      path: 'C:\\Docs\\missing.pdf',
+      isPinnedTile: true,
+      pinned: true,
+      pinKey: 'file:c:\\docs\\missing.pdf'
+    }
+    const openPanelItem = result instanceof Error
+      ? vi.fn().mockRejectedValue(result)
+      : vi.fn().mockResolvedValue(result)
+    window.__ztoolsLauncher = { openPanelItem, openPath: vi.fn() }
+    await prepare(pinnedFile, true)
+    mocks.keys.search.Enter()
+    await flushPromises()
+    expect(openPanelItem).toHaveBeenCalledWith('file:c:\\docs\\missing.pdf', 'pinned', '', 'open')
+    expect(mocks.error).toHaveBeenCalledWith(message)
+    expect(mocks.success).not.toHaveBeenCalled()
+  })
+
+  it('不可用的置顶文件条目直接提示不可用原因，不触发打开桥接', async () => {
+    const unavailablePinnedFile = {
+      key: 'file:C:\\Docs\\gone.pdf',
+      type: 'file',
+      name: 'gone.pdf',
+      path: 'C:\\Docs\\gone.pdf',
+      isPinnedTile: true,
+      pinned: true,
+      pinKey: 'file:c:\\docs\\gone.pdf',
+      available: false,
+      unavailableReason: '文件「gone.pdf」已不存在或被移动'
+    }
+    const openPanelItem = vi.fn().mockResolvedValue({ success: true })
+    const openPath = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { openPanelItem, openPath }
+    await prepare(unavailablePinnedFile, true)
+    mocks.keys.search.Enter()
+    await flushPromises()
+    expect(openPanelItem).not.toHaveBeenCalled()
+    expect(openPath).not.toHaveBeenCalled()
+    expect(mocks.error).toHaveBeenCalledWith('文件「gone.pdf」已不存在或被移动')
+  })
+
+  it('缺少 openPanelItem 时置顶文件回退至原有 openPath 打开链路', async () => {
+    const pinnedFile = {
+      key: 'file:C:\\Docs\\legacy.pdf',
+      type: 'file',
+      name: 'legacy.pdf',
+      path: 'C:\\Docs\\legacy.pdf',
+      isPinnedTile: true,
+      pinned: true,
+      pinKey: 'file:c:\\docs\\legacy.pdf'
+    }
+    const openPath = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { openPath }
+    await prepare(pinnedFile, true)
+    mocks.keys.search.Enter()
+    await flushPromises()
+    expect(openPath).toHaveBeenCalledWith('C:\\Docs\\legacy.pdf')
+    expect(mocks.error).not.toHaveBeenCalled()
+  })
+
   it('输入只更新下拉候选，不会自己跳到插件市场；最后一条固定是「在插件市场搜索」，选它才跳', async () => {
     await prepare()
     await vi.advanceTimersByTimeAsync(1000)

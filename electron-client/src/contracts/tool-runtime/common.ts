@@ -103,6 +103,18 @@ export interface ToolProgressEvent {
   /** 失败态下建议向用户展示的操作引导 */
   readonly userAction?: ToolRuntimeUserAction
   readonly message?: string
+  /** 媒体采集等细分会话状态（不扩展 phase 枚举以保持跨域兼容） */
+  readonly captureState?: string
+  /** 有效运行时长（毫秒，例如录制不含暂停的有效时长） */
+  readonly durationMs?: number
+  /** 任务完成后对应的已授权输出文件路径 */
+  readonly outputPath?: string
+  /** 输出文件字节数 */
+  readonly outputBytes?: number
+  /** 录制会话当前生效的系统声音开关 */
+  readonly includeSystemAudio?: boolean
+  /** 录制会话当前生效的麦克风开关 */
+  readonly includeMicrophone?: boolean
   readonly timestamp: number
 }
 

@@ -28,8 +28,21 @@ watch(() => props.item?.icon, () => {
   iconFailed.value = false
 })
 
+/** 校验是否为合法图片图标地址（兼容 https/ztools/非空 SVG UTF-8 与有效 base64 Data URL，拦截空载荷） */
 function isImageIcon(icon) {
-  return typeof icon === 'string' && /^(https?:|data:image\/|ztools:)/.test(icon)
+  if (typeof icon !== 'string' || !icon) return false
+  if (/^(https?:|ztools:)/i.test(icon)) return true
+  if (/^data:image\/svg\+xml;utf8,.+/i.test(icon)) return true
+  return /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon|svg\+xml);base64,[A-Za-z0-9+/]{4,}={0,2}$/i.test(icon)
+}
+
+/** 判断条目是否应直出原生系统图标（已安装应用、系统工具、普通 .exe / .lnk 文件） */
+function usesNativeIcon(item) {
+  return Boolean(
+    item?.isApplication ||
+    item?.type === 'system-tool' ||
+    (item?.type === 'file' && !item?.isDir && /\.(exe|lnk)$/i.test(String(item?.fileName || item?.name || item?.path || '')))
+  )
 }
 </script>
 
@@ -37,7 +50,7 @@ function isImageIcon(icon) {
   <div class="launcher-row" :class="{ 'is-active': active }">
     <span class="launcher-marker" aria-hidden="true"></span>
     <img
-      v-if="item.isApplication && isImageIcon(item.icon) && !iconFailed"
+      v-if="usesNativeIcon(item) && isImageIcon(item.icon) && !iconFailed"
       :src="item.icon"
       class="launcher-app-icon"
       alt=""
@@ -47,7 +60,7 @@ function isImageIcon(icon) {
       v-else
       :glyph="resolveItemGlyph(item)"
       :fallback-glyph="resolveKeywordGlyph(item.name || item.title)"
-      :src="!item.isApplication && isImageIcon(item.icon) ? item.icon : ''"
+      :src="!usesNativeIcon(item) && isImageIcon(item.icon) ? item.icon : ''"
       :size="28"
     />
     <div class="launcher-row-text">

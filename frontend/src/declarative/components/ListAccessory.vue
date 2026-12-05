@@ -59,8 +59,9 @@ const tagStyle = computed(() => {
 
 <style scoped>
 .decl-acc {
-  display: inline-flex;
-  align-items: center;
+  /* 使用 inline-block 确保 text-overflow: ellipsis 正常生效，避免 inline-flex 下文字被硬裁切 */
+  display: inline-block;
+  vertical-align: middle;
   max-width: 180px;
   padding: 1px 6px;
   border-radius: var(--rc-radius-sm);

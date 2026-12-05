@@ -253,4 +253,198 @@ describe('悬浮条本地程序列表：程序随按键当场出结果，文件�
     state.search('微信')
     expect(names(state)).toEqual(['微信多开'])
   })
+
+  it('延迟返回应用图标后，filteredItems 产生新引用并响应更新（覆盖 withPinState 浅拷贝场景）', async () => {
+    let resolveIcon
+    getFileIcon.mockImplementationOnce(() => new Promise((resolve) => { resolveIcon = resolve }))
+    // 固定微信以强制触发 withPinState 返回浅拷贝新对象
+    window.__ztoolsLauncher.getPanelData = vi.fn().mockResolvedValue({
+      items: [],
+      pinnedEntries: [
+        {
+          pinKey: 'file:/Applications/WeChat.app',
+          entry: { kind: 'file', path: '/Applications/WeChat.app', name: '微信', isDir: true, isApplication: true },
+          available: true
+        }
+      ]
+    })
+
+    const state = create()
+    await settle()
+    state.search('wechat')
+    await settle()
+
+    const beforeList = state.filteredItems.value
+    const beforeItem = beforeList.find((item) => item.path === '/Applications/WeChat.app')
+    expect(beforeItem).toBeTruthy()
+    expect(beforeItem.pinned).toBe(true)
+    expect(beforeItem.icon).toBe('')
+
+    resolveIcon('data:image/png;base64,aWNvbg==')
+    await settle()
+
+    const afterList = state.filteredItems.value
+    const afterItem = afterList.find((item) => item.path === '/Applications/WeChat.app')
+    expect(afterList).not.toBe(beforeList)
+    expect(afterItem).not.toBe(beforeItem)
+    expect(afterItem?.icon).toBe('data:image/png;base64,aWNvbg==')
+  })
+
+  it('普通文件结果中的 .exe/.lnk 触发 getFileIcon 并响应更新，非 .exe/.lnk 文件（如 .csv/.txt）不触发', async () => {
+    let resolveExeIcon
+    let resolveLnkIcon
+    getFileIcon.mockImplementation((filePath) => {
+      if (filePath.endsWith('geek.exe')) return new Promise((resolve) => { resolveExeIcon = resolve })
+      if (filePath.endsWith('tool.lnk')) return new Promise((resolve) => { resolveLnkIcon = resolve })
+      return Promise.resolve('data:image/png;base64,aWNvbg==')
+    })
+
+    fileResponses.set('工具', [
+      fileRecord('geek.exe', 'D:\\Tools'),
+      fileRecord('tool.lnk', 'D:\\Tools'),
+      fileRecord('工具清单.csv', 'D:\\Docs'),
+      fileRecord('工具说明.txt', 'D:\\Docs')
+    ])
+
+    const state = create()
+    await settle()
+    getFileIcon.mockClear()
+
+    state.search('工具')
+    await flushFiles()
+
+    const calledPaths = getFileIcon.mock.calls.map(([p]) => p)
+    expect(calledPaths).toContain('D:\\Tools/geek.exe')
+    expect(calledPaths).toContain('D:\\Tools/tool.lnk')
+    expect(calledPaths.some((p) => p.endsWith('.csv') || p.endsWith('.txt'))).toBe(false)
+
+    const beforeList = state.filteredItems.value
+    resolveExeIcon('data:image/png;base64,ZXhlSWNvbg==')
+    resolveLnkIcon('data:image/png;base64,bG5rSWNvbg==')
+    await settle()
+
+    expect(state.filteredItems.value).not.toBe(beforeList)
+    expect(state.filteredItems.value.find((item) => item.fileName === 'geek.exe')?.icon).toBe('data:image/png;base64,ZXhlSWNvbg==')
+    expect(state.filteredItems.value.find((item) => item.fileName === 'tool.lnk')?.icon).toBe('data:image/png;base64,bG5rSWNvbg==')
+    expect(state.filteredItems.value.find((item) => item.fileName === '工具清单.csv')?.icon).toBe('')
+    expect(state.filteredItems.value.find((item) => item.fileName === '工具说明.txt')?.icon).toBe('')
+  })
+
+  it('空载荷 data:image/png;base64, 被严格拦截且不写入 item.icon', async () => {
+    getFileIcon.mockResolvedValue('data:image/png;base64,')
+    const state = create()
+    await settle()
+
+    state.search('wechat')
+    await settle()
+
+    const wechat = state.filteredItems.value.find((item) => item.path === '/Applications/WeChat.app')
+    expect(wechat).toBeTruthy()
+    expect(wechat.icon).toBe('')
+  })
+
+  it('中文系统工具（含英文 altNames）成功去重英文开始菜单快捷方式 Task Manager.lnk', async () => {
+    searchFiles.mockImplementation(async (query, _limit, options) => {
+      if (options?.scope === 'applications') {
+        return {
+          scope: 'applications',
+          files: [
+            ...APPS,
+            {
+              name: 'Task Manager.lnk',
+              display_name: 'Task Manager',
+              path: 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\System Tools\\Task Manager.lnk',
+              kind: 'application',
+              is_dir: false,
+              size: 1024,
+              mtime: 1
+            }
+          ]
+        }
+      }
+      return { files: fileResponses.get(query) ?? [], ...(options?.scope ? { scope: options.scope } : {}) }
+    })
+    window.__ztoolsLauncher.getPanelData = vi.fn().mockResolvedValue({
+      items: [
+        {
+          id: 'taskmgr',
+          type: 'system_tool',
+          name: '任务管理器',
+          altNames: ['Task Manager'],
+          keywords: ['taskmgr', 'task manager'],
+          iconUrl: 'data:image/png;base64,dGFza21ncg=='
+        }
+      ],
+      pinnedEntries: []
+    })
+
+    const state = create()
+    await settle()
+
+    state.search('Task Manager')
+    await settle()
+
+    const matchedTools = state.filteredItems.value.filter(
+      (item) => item.name === '任务管理器' || item.name === 'Task Manager'
+    )
+    expect(matchedTools).toHaveLength(1)
+    expect(matchedTools[0].type).toBe('system-tool')
+    expect(matchedTools[0].name).toBe('任务管理器')
+    expect(matchedTools[0].icon).toBe('data:image/png;base64,dGFza21ncg==')
+  })
+
+  it('窗口获得焦点触发 refreshApplications 后已解析的应用图标不丢失', async () => {
+    const state = create()
+    await settle()
+
+    state.search('wechat')
+    await settle()
+    expect(state.filteredItems.value[0].icon).toBe('data:image/png;base64,aWNvbg==')
+
+    // 推进超过 5s 节流间隔后触发窗口焦点刷新，验证已解析图标完整保留且不重复请求
+    getFileIcon.mockClear()
+    await vi.advanceTimersByTimeAsync(5001)
+    window.dispatchEvent(new Event('focus'))
+    await settle()
+
+    const wechat = state.filteredItems.value.find((item) => item.path === '/Applications/WeChat.app')
+    expect(wechat?.icon).toBe('data:image/png;base64,aWNvbg==')
+    expect(getFileIcon).not.toHaveBeenCalled()
+  })
+
+  it('图标拉取失败后在 30s 冷却期内不重试，冷却期满后允许重试恢复', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    let attempt = 0
+    getFileIcon.mockImplementation(async (filePath) => {
+      if (filePath.includes('System Settings')) {
+        attempt++
+        if (attempt === 1) throw new Error('temporary icon error')
+        return 'data:image/png;base64,cmVjb3ZlcmVk'
+      }
+      return 'data:image/png;base64,aWNvbg=='
+    })
+
+    const state = create()
+    await settle()
+
+    state.search('设置')
+    await settle()
+    expect(attempt).toBe(1)
+    expect(state.filteredItems.value.find((item) => item.isApplication && item.name === '系统设置')?.icon).toBe('')
+
+    // 冷却期（< 30s）内再次搜索不重试
+    await vi.advanceTimersByTimeAsync(15_000)
+    state.search('xtsz')
+    await settle()
+    expect(attempt).toBe(1)
+
+    // 冷却期（> 30s）满后再次搜索自动重试并成功展示图标
+    await vi.advanceTimersByTimeAsync(16_000)
+    state.search('设置')
+    await settle()
+    expect(attempt).toBe(2)
+    expect(state.filteredItems.value.find((item) => item.isApplication && item.name === '系统设置')?.icon).toBe(
+      'data:image/png;base64,cmVjb3ZlcmVk'
+    )
+  })
 })

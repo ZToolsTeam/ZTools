@@ -5,6 +5,11 @@ import {
 import type { CallerIdentity } from '../../contracts/capabilities.js'
 import { t } from '../i18n/index.js'
 import { readMacosApplicationIconCached } from '../platform/macos/application-icon.js'
+import {
+  readWindowsIconCached,
+  syncWindowsPinnedIconTargets,
+  triggerWindowsTierRefresh
+} from '../platform/windows/application-icon.js'
 import type { ConfigService } from '../services/config-service.js'
 import type { PluginStateProvider } from '../services/plugin-state-service.js'
 import type { SystemToolsProvider } from '../services/system-tools-service.js'
@@ -52,9 +57,17 @@ export class SuperPanelController {
         ...(options.resolveAuthorizedReadPath ? { resolveAuthorizedReadPath: options.resolveAuthorizedReadPath } : {}),
         revealPath: options.revealPath ?? ((target) => shell.showItemInFolder(target)),
         readMacosApplicationIcon: options.readMacosApplicationIcon ?? readMacosApplicationIconCached,
+        ...(process.platform === 'win32'
+          ? {
+              syncPinnedIconTargets: syncWindowsPinnedIconTargets,
+              refreshStalePinnedIcons: (targets: readonly string[]) => triggerWindowsTierRefresh('pinned', targets)
+            }
+          : {}),
         ...(options.onChanged ? { onChanged: options.onChanged } : {})
       },
-      async (target) => (await app.getFileIcon(target, { size: 'large' })).toDataURL(),
+      process.platform === 'win32'
+        ? (target) => readWindowsIconCached(target, { tier: 'pinned' })
+        : async (target) => (await app.getFileIcon(target, { size: 'large' })).toDataURL(),
       options.systemTools
     )
   }

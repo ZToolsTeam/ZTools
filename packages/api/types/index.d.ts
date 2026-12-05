@@ -377,19 +377,37 @@ export interface WindowAPI {
   sendCloseConfirmResult(result: AnyRecord): Promise<unknown>
 }
 
+export interface DialogFileFilter {
+  name: string
+  extensions: string[]
+}
+
+export type DialogOpenProperty =
+  | 'openFile'
+  | 'openDirectory'
+  | 'multiSelections'
+  | 'showHiddenFiles'
+  | 'createDirectory'
+  | 'promptToCreate'
+  | 'noResolveAliases'
+  | 'treatPackageAsDirectory'
+  | 'dontAddToRecent'
+
 export interface DialogOptions extends AnyRecord {
   title?: string
   defaultPath?: string
   defaultName?: string
-  filters?: string
-  properties?: string[]
+  /** 支持管道字符串（如 "Images|*.png;*.jpg"）或 Electron 标准 FileFilter[] 数组 */
+  filters?: string | DialogFileFilter[]
+  properties?: DialogOpenProperty[]
 }
 
 export interface DialogResult extends AnyRecord {
   canceled: boolean
   filePath?: string
+  fileUrl?: string
   folderPath?: string
-  filePaths?: Array<string | { path: string }>
+  filePaths?: Array<string | { path: string; fileUrl?: string }>
 }
 
 export interface WindowBounds { x: number; y: number; width: number; height: number }
@@ -524,11 +542,108 @@ export interface DLLPluginInfo extends AnyRecord { name?: string; pluginName?: s
 
 export interface ScreenRectangle { x: number; y: number; width: number; height: number }
 export interface ScreenReferenceCapture { reference: ReadFileReference; fileUrl: string; size: number; width: number; height: number }
+export interface ScreenPickColorResult {
+  ok: boolean
+  canceled?: boolean
+  hex?: string
+  rgb?: { r: number; g: number; b: number }
+  hsl?: { h: number; s: number; l: number }
+  x?: number
+  y?: number
+  displayId?: number
+  error?: string
+}
+export interface ScreenSelectRegionResult {
+  ok: boolean
+  canceled?: boolean
+  rect?: ScreenRectangle
+  displayId?: number
+  scaleFactor?: number
+  error?: string
+}
+export type ScreenAnnotationToolId =
+  | 'rect'
+  | 'ellipse'
+  | 'arrow'
+  | 'line'
+  | 'brush'
+  | 'highlighter'
+  | 'mosaic'
+  | 'text'
+  | 'step'
+  | 'eraser'
+export type ScreenCaptureRegionAction = 'confirm' | 'copy' | 'save-as' | 'pin' | 'ocr'
+export interface ScreenCaptureRegionOptions {
+  restoreWindow?: boolean
+  showToolbar?: boolean
+  autoFinishOnSelect?: boolean
+  allowResize?: boolean
+  allowAnnotate?: boolean
+  allowPin?: boolean
+  allowOcr?: boolean
+  tools?: ScreenAnnotationToolId[]
+  copyToClipboard?: boolean
+  saveToFile?: boolean
+  returnDataUrl?: boolean
+  signal?: AbortSignal
+}
+export interface ScreenCaptureRegionResult {
+  ok: boolean
+  canceled?: boolean
+  path?: string
+  savedAsPath?: string
+  fileSize?: number
+  rect?: ScreenRectangle
+  width?: number
+  height?: number
+  displayId?: number
+  scaleFactor?: number
+  copied?: boolean
+  clipboardError?: string
+  annotated?: boolean
+  dataUrl?: string
+  action?: ScreenCaptureRegionAction
+  pinned?: boolean
+  pinId?: string
+  ocrText?: string
+  ocrEmpty?: boolean
+  ocrError?: string
+  error?: string
+}
+export interface ScreenPinImageOptions {
+  path?: string
+  dataUrl?: string
+  rect?: ScreenRectangle
+  opacity?: number
+  signal?: AbortSignal
+}
+export interface ScreenPinImageResult {
+  ok: boolean
+  pinId?: string
+  width?: number
+  height?: number
+  error?: string
+}
+export interface ScreenClosePinnedImagesResult {
+  ok: boolean
+  closedCount: number
+  error?: string
+}
 export interface ScreenAPI {
   capture(rect?: ScreenRectangle, callback?: (image: string) => void, options?: { signal?: AbortSignal }): Promise<string>
   captureReference(rect?: ScreenRectangle, options?: { signal?: AbortSignal }): Promise<ScreenReferenceCapture>
   /** Interactive single-display DIP selection; undefined means the user dismissed it. */
   captureRegionReference(options?: { signal?: AbortSignal }): Promise<ScreenReferenceCapture | undefined>
+  /** Interactive cross-platform screen color picker with pixel magnifier overlay. */
+  pickColor?(options?: { restoreWindow?: boolean; signal?: AbortSignal }): Promise<ScreenPickColorResult>
+  /** Interactive cross-platform screen region selector returning DIP coordinates and scaleFactor. */
+  selectRegion?(options?: { restoreWindow?: boolean; autoFinishOnSelect?: boolean; signal?: AbortSignal }): Promise<ScreenSelectRegionResult>
+  /** Interactive cross-platform screen region capture with optional resize & annotation toolbar. */
+  captureInteractiveRegion?(options?: ScreenCaptureRegionOptions): Promise<ScreenCaptureRegionResult>
+  /** Pin a local image file or data URL as an always-on-top floating screen overlay. */
+  pinImage?(options: ScreenPinImageOptions): Promise<ScreenPinImageResult>
+  /** Close a specific pinned image overlay by pinId, or all overlays when omitted. */
+  closePinnedImages?(options?: { pinId?: string; signal?: AbortSignal }): Promise<ScreenClosePinnedImagesResult>
   captureFullScreen(options?: { signal?: AbortSignal }): Promise<string>
   captureRegion(x: number, y: number, width: number, height: number, options?: { signal?: AbortSignal }): Promise<string>
   getCursorScreenPoint(): Promise<{ x: number; y: number }>
@@ -538,7 +653,7 @@ export interface ScreenAPI {
   getDisplayNearestPoint(point: { x: number; y: number }): Promise<unknown>
   getDisplayMatching(rect: ScreenRectangle): Promise<unknown>
 }
-export interface ShellAPI { openPath(path: string): Promise<any>; trashItem(path: string): Promise<any>; showItemInFolder(path: string): Promise<any>; openExternal(url: string): Promise<any>; beep(): Promise<any>; exec(command: string): Promise<any> }
+export interface ShellAPI { openPath(path: string): Promise<any>; trashItem(path: string): Promise<any>; showItemInFolder(path: string): Promise<any>; openExternal(url: string): Promise<any>; openTerminal?(path: string): Promise<any>; beep(): Promise<any>; exec(command: string): Promise<any> }
 export interface NetworkAPI { request(options: AnyRecord): Promise<any>; httpRequest(options: AnyRecord): Promise<any>; get(url: string, options?: AnyRecord): Promise<any>; post(url: string, body: unknown, options?: AnyRecord): Promise<any>; put(url: string, body: unknown, options?: AnyRecord): Promise<any>; delete(url: string, options?: AnyRecord): Promise<any>; download(url: string, savePath: string, options?: AnyRecord): Promise<any>; upload(url: string, filePath: string, options?: AnyRecord): Promise<any>; setCookie(cookie: AnyRecord): Promise<any>; getCookie(url: string): Promise<any>; clearCookies(): Promise<any>; setProxy(proxy: AnyRecord): Promise<any> }
 export interface ProcessSummary {
   pid: number; name: string; path: string; cpuUsage: number; memoryUsage: number

@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { SHARED_FORBIDDEN_PACKAGED_PATTERNS } from './dependency-package-contract.mjs'
 
 const REQUIRED_ARCHITECTURES = Object.freeze(['arm64', 'x86_64'])
 export const MACOS_CANVAS_UNIVERSAL_ADDON =
@@ -11,6 +12,9 @@ export const MACOS_CANVAS_UNIVERSAL_ADDON =
 const FORBIDDEN_NESTED_PDFJS_NAPI_RS_REGEX = /(?:^|\/)pdfjs-dist\/node_modules\/@napi-rs(?:\/|$)/i
 const FORBIDDEN_SINGLE_ARCH_CANVAS_REGEX =
   /(?:^|\/)node_modules\/@napi-rs\/canvas-(?!darwin-universal(?:\/|$))[^/]+(?:\/|$)/i
+const FORBIDDEN_WINDOWS_EXIFTOOL_REGEX = /(?:^|\/)node_modules\/exiftool-vendored\.exe(?:\/|$)/i
+const MACOS_LPROJ_PATH_REGEX = /^Contents\/(?:Frameworks\/Electron Framework\.framework\/Versions\/A\/)?Resources\/([^/]+\.lproj)(?:\/|$)/
+const MACOS_ALLOWED_LOCALE_DIRS = new Set(['en.lproj', 'zh_CN.lproj', 'zh-Hans.lproj'])
 const MAC_NATIVE_LOAD_PROOF_UNAVAILABLE = 'MAC_NATIVE_SAME_OBJECT_PROOF_UNAVAILABLE'
 const MAC_NATIVE_GROUP_INCOMPLETE = 'MAC_NATIVE_GROUP_INCOMPLETE_UNAVAILABLE'
 const MAC_NATIVE_GROUP_INVALID_MODE = 'MAC_NATIVE_GROUP_MODE_INVALID'
@@ -154,18 +158,45 @@ function defaultListAsarEntries(asarPath) {
   return listPackage(asarPath)
 }
 
+function assertNoSpecificForbiddenPath(normalizedPath, displayLocation, rawPath) {
+  if (FORBIDDEN_NESTED_PDFJS_NAPI_RS_REGEX.test(normalizedPath)) {
+    throw new Error(`${displayLocation} 包含禁止的嵌套依赖 pdfjs-dist/node_modules/@napi-rs: ${rawPath}`)
+  }
+  if (FORBIDDEN_SINGLE_ARCH_CANVAS_REGEX.test(normalizedPath)) {
+    throw new Error(`${displayLocation} 包含禁止的单架构 @napi-rs/canvas 子包残留: ${rawPath}`)
+  }
+  if (FORBIDDEN_WINDOWS_EXIFTOOL_REGEX.test(normalizedPath)) {
+    throw new Error(`${displayLocation} 包含禁止的 Windows 平台依赖 exiftool-vendored.exe: ${rawPath}`)
+  }
+}
+
+function assertNoSharedForbiddenPath(normalizedPath, displayLocation, rawPath) {
+  for (const pattern of SHARED_FORBIDDEN_PACKAGED_PATTERNS) {
+    if (pattern.test(normalizedPath)) {
+      throw new Error(`${displayLocation} 包含禁止的冗余依赖文件: ${rawPath}`)
+    }
+  }
+}
+
 /**
  * 校验 macOS Universal 产物中 @napi-rs/canvas 的 skia.darwin-universal.node 存在且通过双切片审计，
- * 并硬断言 bundle 目录及 app.asar 均不存在 pdfjs-dist/node_modules/@napi-rs 嵌套残留或单架构子包残留。
+ * 并硬断言 bundle 目录及 app.asar 均不存在 pdfjs-dist/node_modules/@napi-rs 嵌套残留、单架构子包残留、
+ * 冗余依赖文件或未裁剪的多余 .lproj 本地化目录。
  */
 function inspectCanvasAndNestedDependencies({ fsApi, root, entries, machoFiles, listAsarEntries }) {
-  for (const relativePath of entries.keys()) {
-    const normalized = relativePath.replaceAll('\\', '/')
-    if (FORBIDDEN_NESTED_PDFJS_NAPI_RS_REGEX.test(normalized)) {
-      throw new Error(`bundle 包含禁止的嵌套依赖 pdfjs-dist/node_modules/@napi-rs: ${relativePath}`)
-    }
-    if (FORBIDDEN_SINGLE_ARCH_CANVAS_REGEX.test(normalized)) {
-      throw new Error(`bundle 包含禁止的单架构 @napi-rs/canvas 子包残留: ${relativePath}`)
+  const normalizedBundlePaths = [...entries.keys()].map((relativePath) => ({
+    raw: relativePath,
+    normalized: relativePath.replaceAll('\\', '/')
+  }))
+  // 先执行精确阻断规则（避免父目录如 pdfjs-dist/node_modules 先命中通用规则而掩盖 @napi-rs 嵌套告警）
+  for (const { raw, normalized } of normalizedBundlePaths) {
+    assertNoSpecificForbiddenPath(normalized, 'bundle', raw)
+  }
+  for (const { raw, normalized } of normalizedBundlePaths) {
+    assertNoSharedForbiddenPath(normalized, 'bundle', raw)
+    const lprojMatch = MACOS_LPROJ_PATH_REGEX.exec(normalized)
+    if (lprojMatch && !MACOS_ALLOWED_LOCALE_DIRS.has(lprojMatch[1])) {
+      throw new Error(`bundle 包含未裁剪的多余本地化目录 (${lprojMatch[1]}): ${raw}`)
     }
   }
 
@@ -182,14 +213,15 @@ function inspectCanvasAndNestedDependencies({ fsApi, root, entries, machoFiles, 
     if (!Array.isArray(asarEntries)) {
       throw new Error('app.asar 条目清单无效')
     }
-    for (const rawEntry of asarEntries) {
-      const normalized = String(rawEntry).replaceAll('\\', '/')
-      if (FORBIDDEN_NESTED_PDFJS_NAPI_RS_REGEX.test(normalized)) {
-        throw new Error(`app.asar 包含禁止的嵌套依赖 pdfjs-dist/node_modules/@napi-rs: ${rawEntry}`)
-      }
-      if (FORBIDDEN_SINGLE_ARCH_CANVAS_REGEX.test(normalized)) {
-        throw new Error(`app.asar 包含禁止的单架构 @napi-rs/canvas 子包残留: ${rawEntry}`)
-      }
+    const normalizedAsarEntries = asarEntries.map((rawEntry) => ({
+      raw: rawEntry,
+      normalized: String(rawEntry).replaceAll('\\', '/')
+    }))
+    for (const { raw, normalized } of normalizedAsarEntries) {
+      assertNoSpecificForbiddenPath(normalized, 'app.asar', raw)
+    }
+    for (const { raw, normalized } of normalizedAsarEntries) {
+      assertNoSharedForbiddenPath(normalized, 'app.asar', raw)
     }
   }
 

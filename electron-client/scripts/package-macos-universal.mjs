@@ -22,6 +22,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { verifyMacosUniversalBundle } from './verify-macos-universal.mjs'
 import { ONNXRUNTIME_WEB_IGNORED_PATHS, ONNXRUNTIME_WEB_UNPACK_DIR, pruneOnnxRuntimeDependencies } from './onnxruntime-package-contract.mjs'
+import { SHARED_DEPENDENCY_IGNORED_PATHS, pruneSharedRuntimeDependencies } from './dependency-package-contract.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const packageJson = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
@@ -82,8 +83,12 @@ const ignoredMacPackagingPaths = [
   /^\/node_modules\/pdfjs-dist\/node_modules\/@napi-rs(?:\/|$)/,
   // 仅放行 darwin-x64 / darwin-arm64 子包用于 afterPrune 阶段 lipo 合成，排除其他平台子包
   /^\/node_modules\/@napi-rs\/canvas-(?!darwin-(?:x64|arm64)(?:\/|$))/,
+  // macOS 仅使用 exiftool-vendored.pl，排除 Windows 平台的 exiftool-vendored.exe
+  /^\/node_modules\/exiftool-vendored\.exe(?:\/|$)/,
   // 文字识别用系统 Vision；公式识别用 onnxruntime-web，只带运行需要的文件（与 Windows 相同）
-  ...ONNXRUNTIME_WEB_IGNORED_PATHS
+  ...ONNXRUNTIME_WEB_IGNORED_PATHS,
+  // 双端共用依赖瘦身裁剪规则（docx/sql.js/pdfjs-dist 白名单、ExifTool 冗余文件等）
+  ...SHARED_DEPENDENCY_IGNORED_PATHS
 ]
 
 function errorMessage(error) {
@@ -444,7 +449,7 @@ export function createMacUniversalPackagerOptions({ sourceRoot, outputRoot, appB
     },
     // onnxruntime-web 的工作线程要从真实文件加载 wasm 运行时，@napi-rs/canvas 原生绑定目录同步解到 asar 外
     asar: { unpack: '**/{.**,**}/**/*.node', unpackDir: `{**/node_modules/exiftool-vendored.*,${ONNXRUNTIME_WEB_UNPACK_DIR},${NAPI_RS_CANVAS_UNPACK_DIR}}` },
-    afterPrune: [pruneOnnxRuntimeDependencies, canvasUniversalHook],
+    afterPrune: [pruneOnnxRuntimeDependencies, pruneSharedRuntimeDependencies, canvasUniversalHook],
     // 打包器会把包内 package.json 的 version 改成 appVersion（三段式 Info.plist 版本），
     // 丢掉第 4 位后 app.getVersion() 与签名预检都会对不上；打 asar 前改回四段式完整版本
     ...(appPackageVersion ? { beforeAsar: [restorePackagedAppVersion(appPackageVersion)] } : {}),
@@ -594,6 +599,53 @@ function validatedResourcesRoot(fsApi, appBundlePath) {
 
   const canonicalResourcesPath = fsApi.realpathSync(resourcesPath)
   return canonicalResourcesPath
+}
+
+export const MACOS_ALLOWED_LOCALE_DIRS = Object.freeze([
+  'en.lproj',
+  'zh_CN.lproj',
+  'zh-Hans.lproj'
+])
+
+/**
+ * 清理 macOS .app bundle 中除英文与简体中文外的冗余 .lproj 本地化目录。
+ * 仅操作真实目录（Electron Framework.framework/Versions/A/Resources 与 Contents/Resources），
+ * 严禁删除或跟随任何符号链接，避免破坏 Framework 签名与版本链接结构。
+ */
+export function pruneMacosLocales(appPath, fsApi = fs) {
+  if (typeof appPath !== 'string' || !path.isAbsolute(appPath)) {
+    throw new Error('pruneMacosLocales 需要 .app bundle 的绝对路径')
+  }
+  const resolvedApp = path.resolve(appPath)
+  const appStats = fsApi.lstatSync(resolvedApp)
+  if (!appStats.isDirectory() || appStats.isSymbolicLink()) {
+    throw new Error(`macOS .app bundle 必须是真实目录: ${resolvedApp}`)
+  }
+
+  const allowed = new Set(MACOS_ALLOWED_LOCALE_DIRS)
+  const targetResourceDirs = [
+    path.join(resolvedApp, 'Contents', 'Frameworks', 'Electron Framework.framework', 'Versions', 'A', 'Resources'),
+    path.join(resolvedApp, 'Contents', 'Resources')
+  ]
+  const removed = []
+
+  for (const resourceDir of targetResourceDirs) {
+    if (!fsApi.existsSync(resourceDir)) continue
+    const dirStats = fsApi.lstatSync(resourceDir)
+    // 只处理真实目录，跳过符号链接（如 Electron Framework.framework/Resources -> Versions/Current/Resources）
+    if (!dirStats.isDirectory() || dirStats.isSymbolicLink()) continue
+
+    for (const entry of fsApi.readdirSync(resourceDir, { withFileTypes: true })) {
+      if (!entry.name.endsWith('.lproj')) continue
+      if (allowed.has(entry.name)) continue
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue
+      const target = path.join(resourceDir, entry.name)
+      fsApi.rmSync(target, { recursive: true, force: true })
+      removed.push(path.relative(resolvedApp, target).replaceAll(path.sep, '/'))
+    }
+  }
+
+  return { removed }
 }
 
 export function writeMacLocalizationResources(fsApi, appBundlePath) {
@@ -820,6 +872,8 @@ export async function stageMacUniversal({
   fsApi.chmodSync(indexerHelperPath, 0o755)
   createNetworkBundle({ executable: networkNative.executable, bundlePath: path.join(appBundlePath, NETWORK_HELPER_BUNDLE),
     bundleId: networkBundleId(validatedBundleId), minimumOs, fsApi })
+  // 在最终验包与签名之前清理多余的 Electron/App .lproj 本地化目录，保留 en / zh_CN / zh-Hans
+  pruneMacosLocales(appBundlePath, fsApi)
   const verification = verifyBundle({ bundlePath: appBundlePath, minimumOs })
   const normalizedMachoFiles = Array.isArray(verification?.machoFiles)
     ? verification.machoFiles.map((file) => file.replaceAll('\\', '/'))

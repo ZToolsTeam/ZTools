@@ -248,6 +248,18 @@ export interface WorkbenchFieldOption {
   value: string;
 }
 
+export interface WorkbenchFieldAction {
+  /** 按钮名称（带图标时作为 tooltip / aria-label；无图标时展示紧凑文字） */
+  label: string;
+  /** 可选内置语义图标（如 Icon.ArrowClockwise） */
+  icon?: IconResolvable;
+  /** 执行中状态（自动禁用并展示旋转反馈） */
+  loading?: boolean;
+  /** 是否禁用 */
+  disabled?: boolean;
+  onAction: () => void;
+}
+
 export interface WorkbenchFieldItem {
   id: string;
   label: string;
@@ -256,6 +268,8 @@ export interface WorkbenchFieldItem {
   options?: WorkbenchFieldOption[];
   badge?: string;
   onChange?: (val: any) => void;
+  /** 可选行内辅助动作按钮（如采集源下拉框右侧的刷新按钮） */
+  action?: WorkbenchFieldAction;
 }
 
 export interface WorkbenchPreviewMetric {

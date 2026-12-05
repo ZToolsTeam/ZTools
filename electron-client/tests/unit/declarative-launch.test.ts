@@ -100,6 +100,14 @@ test('declarative-launch 纯函数能准确识别声明式入口、featureCode�
   assert.equal(resolveDeclarativeFeatureCode('archive-manager', { featureCode: ' archive-create ' }), 'archive-create')
   assert.equal(resolveDeclarativeFeatureCode('ocr', { source: 'ocr_capture_hotkey', autoCapture: true }), 'ocr-region')
   assert.equal(resolveDeclarativeFeatureCode('base64image', {}), '')
+  // 旧版「截图工具 / 区域截图」热键兼容映射到截图历史插件的 capture-region
+  assert.equal(
+    resolveDeclarativeFeatureCode('screenshot', { source: 'screenshot_capture_hotkey', captureMode: 'region', outputFormat: 'png' }),
+    'capture-region'
+  )
+  // 已废弃的全屏/窗口模式不映射，且非 screenshot 插件不串用该 source
+  assert.equal(resolveDeclarativeFeatureCode('screenshot', { source: 'screenshot_capture_hotkey', captureMode: 'screen' }), '')
+  assert.equal(resolveDeclarativeFeatureCode('ocr', { source: 'screenshot_capture_hotkey', captureMode: 'region' }), '')
 
   const ocrManifest = {
     id: 'ocr',

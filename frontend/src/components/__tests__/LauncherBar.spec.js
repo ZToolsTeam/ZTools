@@ -49,34 +49,49 @@ function restorePinnedEntriesImpl(snapshot) {
   pinned.value = snapshot.map((r) => byKey.get(r.pinKey)).filter(Boolean)
 }
 
-vi.mock('@/composables/useCommandSearch', async importOriginal => ({
-  ...await importOriginal(),
-  normalizePluginFeatures: () => [],
-  useCommandSearch: () => ({
-    query: searchQuery,
-    isSearching: searching,
-    fileSearchError: searchError,
-    fileSearchDegraded: ref(false),
-    fileResults: ref([]),
-    filteredItems: computed(() => items.value),
-    pinnedEntries: pinnedEntriesRef,
-    pinnedItems: computed(() => pinned.value),
-    setItemPinned: (...args) => setItemPinnedMock(...args),
-    toggleItemPin: (...args) => toggleItemPinMock(...args),
-    reorderPinned: (...args) => reorderPinnedMock(...args),
-    swapPinnedKeys: (...args) => swapPinnedKeysImpl(...args),
-    restorePinnedEntries: (...args) => restorePinnedEntriesImpl(...args),
-    refreshPanelData: vi.fn().mockResolvedValue(),
-    prepareItemForLaunch: (...args) => prepareItemForLaunchMock(...args),
-    search: vi.fn(),
-    clearSearch: () => { searchQuery.value = '' },
-    recordUsage: vi.fn(),
-    highlightParts: item => [{ text: item?.name || item?.title || '', hit: false }]
-  })
-}))
+let useRealCommandSearch = false
+
+vi.mock('@/composables/useCommandSearch', async importOriginal => {
+  const actual = await importOriginal()
+  return {
+    ...actual,
+    normalizePluginFeatures: (...args) =>
+      useRealCommandSearch ? actual.normalizePluginFeatures(...args) : [],
+    useCommandSearch: (...args) => {
+      if (useRealCommandSearch) return actual.useCommandSearch(...args)
+      return {
+        query: searchQuery,
+        isSearching: searching,
+        fileSearchError: searchError,
+        fileSearchDegraded: ref(false),
+        fileResults: ref([]),
+        filteredItems: computed(() => items.value),
+        pinnedEntries: pinnedEntriesRef,
+        pinnedItems: computed(() => pinned.value),
+        setItemPinned: (...callArgs) => setItemPinnedMock(...callArgs),
+        toggleItemPin: (...callArgs) => toggleItemPinMock(...callArgs),
+        reorderPinned: (...callArgs) => reorderPinnedMock(...callArgs),
+        swapPinnedKeys: (...callArgs) => swapPinnedKeysImpl(...callArgs),
+        restorePinnedEntries: (...callArgs) => restorePinnedEntriesImpl(...callArgs),
+        refreshPanelData: vi.fn().mockResolvedValue(),
+        prepareItemForLaunch: (...callArgs) => prepareItemForLaunchMock(...callArgs),
+        search: vi.fn(),
+        clearSearch: () => { searchQuery.value = '' },
+        recordUsage: vi.fn(),
+        highlightParts: item => [{ text: item?.name || item?.title || '', hit: false }]
+      }
+    }
+  }
+})
 const openPlugin = vi.fn().mockResolvedValue({ success: true })
 vi.mock('@/stores/plugins', () => ({
-  usePluginsStore: () => ({ init: vi.fn().mockResolvedValue(), openPlugin, isBundledHidden: () => false })
+  BUNDLED_VISIBILITY_SIGNAL: 'ztools_bundled_visibility',
+  usePluginsStore: () => ({
+    init: vi.fn().mockResolvedValue(),
+    openPlugin,
+    isBundledHidden: () => false,
+    installedPlugins: []
+  })
 }))
 const switchWindowMode = vi.fn()
 vi.mock('@/utils/windowMode', () => ({
@@ -1346,6 +1361,160 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
       expect(wrapper.vm.$.setupState.displayItems.every((item) => item.badge === 'Plugin' && item.badgeQuiet === true)).toBe(true)
     } finally {
       setI18nLocale(prevLocale)
+      wrapper.unmount()
+    }
+  })
+})
+
+describe('LauncherBar 原生图标异步响应式更新与系统工具直出展示', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    items.value = []
+    pinned.value = []
+    pinnedEntriesRef.value = []
+    searching.value = false
+    searchError.value = ''
+    searchQuery.value = ''
+  })
+
+  afterEach(() => {
+    useRealCommandSearch = false
+    delete window.__ztoolsLauncher
+    delete window.ztools
+    vi.restoreAllMocks()
+    document.body.innerHTML = ''
+  })
+
+  it('真实挂载下同类应用命中 isUniformResultType 时，异步图标延迟返回后不按键自动渲染 launcher-app-icon', async () => {
+    useRealCommandSearch = true
+    const deferred = new Map()
+    const searchFiles = vi.fn(async (_q, _limit, options) => {
+      if (options?.scope === 'applications') {
+        return {
+          scope: 'applications',
+          files: [
+            {
+              name: 'WeChat.lnk',
+              display_name: '微信',
+              path: 'C:\\Apps\\WeChat.lnk',
+              kind: 'application',
+              is_dir: false,
+              size: 1024,
+              mtime: 2
+            },
+            {
+              name: 'WeCom.lnk',
+              display_name: '企业微信',
+              path: 'C:\\Apps\\WeCom.lnk',
+              kind: 'application',
+              is_dir: false,
+              size: 1024,
+              mtime: 1
+            }
+          ]
+        }
+      }
+      return { files: [], scope: 'files' }
+    })
+    const getFileIcon = vi.fn((filePath) => new Promise((resolve) => {
+      deferred.set(filePath, resolve)
+    }))
+    window.__ztoolsLauncher = {
+      searchFiles,
+      getPanelData: vi.fn().mockResolvedValue({ items: [], pinnedEntries: [] })
+    }
+    window.ztools = { sys: { getFileIcon } }
+
+    const { wrapper } = await mountLauncher()
+    try {
+      await wrapper.find('#launcherQuery').setValue('微信')
+      await flushPromises()
+
+      // 确认命中 2 个同类应用且触发 isUniformResultType 浅拷贝分支，此时图标尚未返回
+      expect(wrapper.findAll('.launcher-row')).toHaveLength(2)
+      expect(wrapper.vm.$.setupState.isUniformResultType).toBe(true)
+      expect(wrapper.findAll('img.launcher-app-icon')).toHaveLength(0)
+
+      // 不再次输入按键，直接完成异步图标拉取
+      const wechatIcon = 'data:image/png;base64,d2VjaGF0'
+      const wecomIcon = 'data:image/png;base64,d2Vjb20='
+      deferred.get('C:\\Apps\\WeChat.lnk')?.(wechatIcon)
+      deferred.get('C:\\Apps\\WeCom.lnk')?.(wecomIcon)
+      await flushPromises()
+
+      const imgs = wrapper.findAll('img.launcher-app-icon')
+      expect(imgs).toHaveLength(2)
+      expect(imgs.map((el) => el.attributes('src'))).toEqual([wechatIcon, wecomIcon])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('system-tool 携带有效图标时原图直出（无 RcSquircle 包裹），图标为空或无效 base64 时回退 RcSquircle', async () => {
+    const validIcon = 'data:image/png;base64,dGFza21ncg=='
+    items.value = [
+      {
+        key: 'system-tool:taskmgr',
+        id: 'taskmgr',
+        type: 'system-tool',
+        panelItemType: 'system_tool',
+        name: '任务管理器',
+        icon: validIcon
+      },
+      {
+        key: 'system-tool:terminal',
+        id: 'terminal',
+        type: 'system-tool',
+        panelItemType: 'system_tool',
+        name: '终端',
+        icon: ''
+      },
+      {
+        key: 'system-tool:cmd',
+        id: 'cmd',
+        type: 'system-tool',
+        panelItemType: 'system_tool',
+        name: '命令提示符',
+        icon: 'data:image/png;base64,'
+      }
+    ]
+    seedPinnedItems([
+      {
+        key: 'system-tool:taskmgr',
+        id: 'taskmgr',
+        type: 'system-tool',
+        panelItemType: 'system_tool',
+        name: '任务管理器',
+        icon: validIcon,
+        pinned: true
+      }
+    ])
+
+    const { wrapper } = await mountLauncher()
+    try {
+      const rows = wrapper.findAll('.launcher-row')
+      expect(rows).toHaveLength(3)
+
+      // 有效图标的 system-tool 直出 <img class="launcher-app-icon">，无 RcSquircle 底块
+      const taskmgrImg = rows[0].find('img.launcher-app-icon')
+      expect(taskmgrImg.exists()).toBe(true)
+      expect(taskmgrImg.attributes('src')).toBe(validIcon)
+      expect(rows[0].find('.rc-squircle-container').exists()).toBe(false)
+
+      // 图标为空时回退 RcSquircle
+      expect(rows[1].find('img.launcher-app-icon').exists()).toBe(false)
+      expect(rows[1].find('.rc-squircle-container').exists()).toBe(true)
+
+      // 空载荷 data:image/png;base64, 同样回退 RcSquircle
+      expect(rows[2].find('img.launcher-app-icon').exists()).toBe(false)
+      expect(rows[2].find('.rc-squircle-container').exists()).toBe(true)
+
+      // 首屏固定磁贴里的 system-tool 也原图直出
+      const tileImg = wrapper.find('.launcher-pinned-tile img.launcher-pinned-app-icon')
+      expect(tileImg.exists()).toBe(true)
+      expect(tileImg.attributes('src')).toBe(validIcon)
+    } finally {
       wrapper.unmount()
     }
   })

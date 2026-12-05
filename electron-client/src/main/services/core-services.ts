@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { ConfigService } from './config-service.js'
@@ -18,6 +19,7 @@ import { resolveNormalizedRuntimePlatformAndArch } from '../platform/runtime-arc
 import { FrecencyRankingService } from './frecency-ranking-service.js'
 import { HudService } from './hud-service.js'
 import { ClipboardHistoryService } from './clipboard-history-service.js'
+import { PasteStackService } from './paste-stack-service.js'
 import { SnippetsService } from './snippets-service.js'
 import { FileSearchService } from './file-search-service.js'
 import { WindowManagementService } from './window-management-service.js'
@@ -32,7 +34,7 @@ import { NavigationService } from './navigation-service.js'
 import { WebBrowserService } from './web-browser-service.js'
 import { GeekToolsService } from './geek-tools-service.js'
 import { EmojiService } from './emoji-service.js'
-import { TranslatorService } from './translator-service.js'
+import { TranslatorService, type TranslatorConfig } from './translator-service.js'
 import { NotesService } from './notes-service.js'
 import { WindowsRunService } from './windows-run-service.js'
 import { TaskbarService } from './taskbar-service.js'
@@ -56,6 +58,7 @@ export interface CoreServices {
   frecency: FrecencyRankingService
   hud: HudService
   clipboardHistory: ClipboardHistoryService
+  pasteStack: PasteStackService
   snippets: SnippetsService
   fileSearch: FileSearchService
   windowManagement: WindowManagementService
@@ -177,6 +180,9 @@ export function createCoreServices(
   const clipboardHistory = new ClipboardHistoryService({
     dbPath: path.join(dataRoot, 'clipboard_history.sqlite')
   })
+  const pasteStack = new PasteStackService({
+    storageFilePath: path.join(dataRoot, 'paste_stack.json')
+  })
   const snippets = new SnippetsService({
     dbPath: path.join(dataRoot, 'snippets.sqlite'),
     onSnippetsChanged: (items) => {
@@ -207,8 +213,22 @@ export function createCoreServices(
     dbPath: path.join(dataRoot, 'focus.sqlite'),
     hudService: hud
   })
+  const nativeInputInjection = nativeInput as unknown as {
+    injectKeyCombo?: (keys: string) => Promise<unknown>
+  } | null
   const screenAwareness = new ScreenAwarenessService({
-    sidecarManager: sidecars
+    sidecarManager: sidecars,
+    sendCopyShortcut: effectivePlatform === 'win32' && typeof nativeInputInjection?.injectKeyCombo === 'function'
+      ? async () => {
+          try {
+            await nativeInputInjection.injectKeyCombo!('CTRL+C')
+            return true
+          } catch (err) {
+            console.warn('[ScreenAwareness] Windows CTRL+C injection failed:', err)
+            return false
+          }
+        }
+      : undefined
   })
   const dictation = new DictationService({
     dbPath: path.join(dataRoot, 'dictation.sqlite'),
@@ -229,13 +249,33 @@ export function createCoreServices(
     clipboardHistory
   })
   const emoji = new EmojiService()
-  const translator = new TranslatorService()
+  const translatorConfigPath = path.join(dataRoot, 'translator_config.json')
+  let initialTranslatorConfig: Partial<TranslatorConfig> | undefined
+  try {
+    const raw = readFileSync(translatorConfigPath, 'utf8')
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') {
+      initialTranslatorConfig = parsed as Partial<TranslatorConfig>
+    }
+  } catch {
+    // 首次运行或无历史翻译配置时使用默认值
+  }
+  const translator = new TranslatorService({
+    initialConfig: initialTranslatorConfig,
+    onConfigChanged: (cfg) => {
+      void fs.writeFile(translatorConfigPath, JSON.stringify(cfg, null, 2), 'utf8').catch((err) => {
+        console.warn('[core-services] 保存翻译配置失败:', err)
+      })
+    }
+  })
   const notes = new NotesService({
     dbPath: path.join(dataRoot, 'notes.sqlite')
   })
   const windowsRun = new WindowsRunService()
   const taskbar = new TaskbarService({ hudService: hud })
-  const screenshots = new ScreenshotsService()
+  const screenshots = new ScreenshotsService({
+    appScreenshotsDir: path.join(dataRoot, 'Screenshots')
+  })
   const applications = new ApplicationsService()
   const dictionary = new DictionaryService()
   return {
@@ -252,6 +292,7 @@ export function createCoreServices(
     frecency,
     hud,
     clipboardHistory,
+    pasteStack,
     snippets,
     fileSearch,
     windowManagement,

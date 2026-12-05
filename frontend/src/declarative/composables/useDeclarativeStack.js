@@ -1,9 +1,19 @@
 import { confirmDialog } from "@/utils/confirmDialog";
 import { ref, computed, shallowRef, onUnmounted, toRaw, h } from "vue";
-import { setDeclarativeBridge, renderDeclarativeRoot, getComponentFactory } from "@ztools/declarative-ui";
+import { setDeclarativeBridge, getDeclarativeBridge, renderDeclarativeRoot, getComponentFactory } from "@ztools/declarative-ui";
 import { createScreenColorPicker } from "../screenColorPicker.js";
 import { getHostMethods } from "../hostMethods.js";
-import { createHostClipboardBridge, markPageBridgeInstalled } from "../hostClipboardBridge.js";
+import {
+  buildCaptureScreenRegionPayload,
+  buildPinScreenImagePayload,
+  buildSelectScreenRegionPayload,
+  createHostClipboardBridge,
+  markPageBridgeInstalled,
+  unwrapCaptureScreenRegionResult,
+  unwrapClosePinnedImagesResult,
+  unwrapPinScreenImageResult,
+  unwrapSelectScreenRegionResult
+} from "../hostClipboardBridge.js";
 import { t } from "@/i18n";
 
 export { assertClipboardText } from "../hostClipboardBridge.js";
@@ -105,7 +115,10 @@ export function showInAppConfirm(options = {}) {
  * @param {object|null} [options.handoffSeed] 独立窗口交接来的 usePopoutState 初值：只给第一次挂载的根页面用一次
  */
 export function useDeclarativeStack(initialRoot, options = {}) {
-  const screenColorPicker = createScreenColorPicker();
+  const screenColorPicker = createScreenColorPicker(
+    () => globalThis.EyeDropper,
+    () => getHostMethods()
+  );
   const onOverlayClosed = typeof options?.onOverlayClosed === "function" ? options.onOverlayClosed : null;
   const captureViewState = typeof options?.captureViewState === "function" ? options.captureViewState : null;
   let pendingHandoffSeed =
@@ -177,8 +190,26 @@ export function useDeclarativeStack(initialRoot, options = {}) {
     scheduleToastHide(activeToastId, activeToastStyle, toastRemainingMs);
   }
 
+  function clearAllToasts() {
+    clearToastTimer();
+    toasts.value = [];
+    activeToastId = null;
+    activeToastStyle = null;
+    toastPaused = false;
+    toastRemainingMs = 0;
+  }
+
+  function createNoopToastHandle() {
+    return {
+      id: "",
+      update: () => {},
+      hide: () => {}
+    };
+  }
+
   let toastSeq = 0;
   function showToast(options) {
+    if (disposed) return createNoopToastHandle();
     const id = "toast_" + (++toastSeq).toString(36);
     const toastItem = {
       id,
@@ -187,12 +218,15 @@ export function useDeclarativeStack(initialRoot, options = {}) {
       style: options.style
     };
 
+    // 弹出新提示时重置悬停暂停态，避免窗口隐藏丢失 mouseleave 导致新提示永不自动消失
+    toastPaused = false;
     toasts.value = [toastItem];
     scheduleToastHide(id, options.style);
 
     return {
       id,
       update: (u) => {
+        if (disposed) return;
         const item = toasts.value.find((t) => t.id === id);
         if (!item) return;
         Object.assign(item, u);
@@ -202,6 +236,7 @@ export function useDeclarativeStack(initialRoot, options = {}) {
         }
       },
       hide: () => {
+        if (disposed) return;
         hideToast(id);
       }
     };
@@ -212,11 +247,7 @@ export function useDeclarativeStack(initialRoot, options = {}) {
     if (idx !== -1) {
       toasts.value.splice(idx, 1);
       if (toasts.value.length === 0) {
-        clearToastTimer();
-        activeToastId = null;
-        activeToastStyle = null;
-        toastPaused = false;
-        toastRemainingMs = 0;
+        clearAllToasts();
       }
     }
   }
@@ -224,6 +255,7 @@ export function useDeclarativeStack(initialRoot, options = {}) {
   function clear() {
     screenColorPicker.cancel();
     closeAllConfirms();
+    clearAllToasts();
     while (stack.value.length > 0) {
       const item = stack.value.pop();
       const rawItem = toRaw(item);
@@ -384,14 +416,66 @@ export function useDeclarativeStack(initialRoot, options = {}) {
   };
 
   markPageBridgeInstalled();
-  setDeclarativeBridge({
+  const bridgeInstance = {
     showToast,
     navigation: {
       push,
       pop
     },
     ...createHostClipboardBridge(getElectronMethods),
-    pickScreenColor: () => screenColorPicker.pick(),
+    pickScreenColor: (pickOptions) => screenColorPicker.pick(pickOptions),
+    selectScreenRegion: async (selectOptions = {}) => {
+      const methods = getElectronMethods();
+      if (!methods?.screen_select_region) {
+        throw new Error("Screen region selection requires ZTools desktop host");
+      }
+      const res = await methods.screen_select_region(buildSelectScreenRegionPayload(selectOptions));
+      return unwrapSelectScreenRegionResult(res);
+    },
+    captureScreenRegion: async (captureOptions = {}) => {
+      const methods = getElectronMethods();
+      if (!methods?.screen_capture_region) {
+        throw new Error("Screen region capture requires ZTools desktop host");
+      }
+      const res = await methods.screen_capture_region(buildCaptureScreenRegionPayload(captureOptions));
+      return unwrapCaptureScreenRegionResult(res);
+    },
+    pinScreenImage: async (pinOptions) => {
+      const payload = buildPinScreenImagePayload(pinOptions);
+      const methods = getElectronMethods();
+      if (!methods?.screen_pin_image) {
+        throw new Error("Screen pin image requires ZTools desktop host");
+      }
+      const res = await methods.screen_pin_image(payload);
+      return unwrapPinScreenImageResult(res);
+    },
+    closePinnedImages: async (pinId) => {
+      let normalizedPinId;
+      if (pinId !== undefined) {
+        if (typeof pinId !== "string" || pinId.trim().length === 0) {
+          throw new Error("Screen closePinnedImages pinId must be a non-empty string when provided");
+        }
+        normalizedPinId = pinId.trim();
+      }
+      const methods = getElectronMethods();
+      if (!methods?.screen_close_pinned_images) {
+        throw new Error("Closing pinned images requires ZTools desktop host");
+      }
+      const res = await methods.screen_close_pinned_images(normalizedPinId ? { pinId: normalizedPinId } : {});
+      return unwrapClosePinnedImagesResult(res);
+    },
+    showHUD: async (title, icon) => {
+      const methods = getElectronMethods();
+      if (methods?.hud_show) {
+        try {
+          await methods.hud_show({ message: String(title ?? ""), ...(icon ? { icon } : {}) });
+          return;
+        } catch (err) {
+          console.warn("[DeclarativeStack] hud_show 调用失败，降级为 Toast:", err);
+        }
+      }
+      showToast({ style: "SUCCESS", title: String(title ?? "") });
+    },
     manageWindow: async (action) => {
       const methods = getElectronMethods();
       if (methods?.window_manage_action) {
@@ -502,7 +586,8 @@ export function useDeclarativeStack(initialRoot, options = {}) {
         }
       }
     }
-  });
+  };
+  setDeclarativeBridge(bridgeInstance);
 
   if (initialRoot) {
     push(initialRoot);
@@ -510,8 +595,12 @@ export function useDeclarativeStack(initialRoot, options = {}) {
 
   onUnmounted(() => {
     disposed = true;
-    clearToastTimer();
+    clearAllToasts();
     clear();
+    // 按当前实例引用比对解绑，避免后挂载的新插件 B 被旧插件 A 晚卸载时误清
+    if (typeof getDeclarativeBridge === "function" && getDeclarativeBridge() === bridgeInstance) {
+      setDeclarativeBridge(null);
+    }
   });
 
   return {
