@@ -68,6 +68,7 @@ export interface ScreenRecordOverlayWindow {
   showInactive?: () => void
   focus(): void
   blur(): void
+  isFocused?: () => boolean
   setFocusable(focusable: boolean): void
   setIgnoreMouseEvents(ignore: boolean, options?: { forward?: boolean }): void
   setContentProtection(enable: boolean): void
@@ -114,6 +115,8 @@ interface OverlayWindowEntry {
   pngBytes: Uint8Array | undefined
   ready: boolean
   readonly passthroughOnly: boolean
+  focusable: boolean
+  recordingPassthroughApplied: boolean
 }
 
 const DEFAULT_SELECT_TIMEOUT_MS = 180_000
@@ -498,6 +501,7 @@ export class InteractiveScreenRecordOverlay {
     const expectedClosing = new WeakSet<ScreenRecordOverlayWindow>()
     let toolbarWindow: ScreenRecordOverlayWindow | undefined
     let toolbarReady = false
+    let toolbarFocusable = false
     let phase: RecordOverlayPhase = options.mode === 'region' ? 'selecting' : 'armed'
     let targetDisplay: RecordOverlayDisplayLike | undefined
     let currentRegion: RecordDisplayRegion | undefined
@@ -600,14 +604,31 @@ export class InteractiveScreenRecordOverlay {
       includeMicrophone: update.includeMicrophone ?? includeMicrophone
     })
 
+    const blurWindowIfFocused = (win: ScreenRecordOverlayWindow, wasFocusable: boolean) => {
+      if (!wasFocusable) return
+      // 仅在窗口当前确实持有焦点时才 blur，避免 Windows 下对无焦点窗口调 Deactivate 误伤前台输入窗口
+      if (typeof win.isFocused === 'function') {
+        if (win.isFocused()) {
+          win.blur()
+        }
+        return
+      }
+      win.blur()
+    }
+
     const applyRecordingPassthroughToOverlays = () => {
       for (const entry of overlayEntries.values()) {
         if (entry.win.isDestroyed()) continue
-        entry.win.blur()
-        entry.win.setFocusable(false)
+        if (entry.recordingPassthroughApplied) continue
+        blurWindowIfFocused(entry.win, entry.focusable)
+        if (entry.focusable) {
+          entry.win.setFocusable(false)
+          entry.focusable = false
+        }
         // 录制态边框窗必须纯穿透，严禁传 { forward: true }，保证零鼠标 IPC
         entry.win.setIgnoreMouseEvents(true)
         entry.win.setAlwaysOnTop(true, 'screen-saver', 1)
+        entry.recordingPassthroughApplied = true
       }
     }
 
@@ -636,9 +657,10 @@ export class InteractiveScreenRecordOverlay {
     const ensureToolbarWindow = (focusable: boolean) => {
       if (closed) return
       if (toolbarWindow && !toolbarWindow.isDestroyed()) {
-        if (!focusable) {
-          toolbarWindow.blur()
+        if (!focusable && toolbarFocusable) {
+          blurWindowIfFocused(toolbarWindow, toolbarFocusable)
           toolbarWindow.setFocusable(false)
+          toolbarFocusable = false
           toolbarWindow.setAlwaysOnTop(true, 'screen-saver', 1)
         }
         return
@@ -654,6 +676,7 @@ export class InteractiveScreenRecordOverlay {
       })
       toolbarWindow = win
       toolbarReady = false
+      toolbarFocusable = focusable
       this.#windows.add(win)
 
       win.once('closed', () => {
@@ -661,6 +684,7 @@ export class InteractiveScreenRecordOverlay {
         if (toolbarWindow === win) {
           toolbarWindow = undefined
           toolbarReady = false
+          toolbarFocusable = false
         }
         if (!closed && !expectedClosing.has(win) && (phase === 'selecting' || phase === 'armed')) {
           void closeSession().finally(() => {
@@ -1017,6 +1041,7 @@ export class InteractiveScreenRecordOverlay {
       overlayEntries.clear()
       toolbarWindow = undefined
       toolbarReady = false
+      toolbarFocusable = false
 
       closePromise = Promise.allSettled(windowsToDestroy.map(win => destroyWindowSafe(win))).then(() => {
         if (this.#activeSession?.close === closeSession) {
@@ -1060,7 +1085,9 @@ export class InteractiveScreenRecordOverlay {
         pixelHeight: snap?.pixelHeight ?? Math.round(display.bounds.height * display.scaleFactor),
         pngBytes: snap?.pngBytes,
         ready: false,
-        passthroughOnly
+        passthroughOnly,
+        focusable,
+        recordingPassthroughApplied: passthroughOnly
       }
       overlayEntries.set(win, entry)
 
@@ -1182,12 +1209,17 @@ export class InteractiveScreenRecordOverlay {
               const oldToolbar = toolbarWindow
               toolbarWindow = undefined
               toolbarReady = false
+              toolbarFocusable = false
               void destroyWindowSafe(oldToolbar)
             }
             const focusable = !options.avoidStealingFocus
             for (const entry of overlayEntries.values()) {
               if (entry.win.isDestroyed()) continue
-              entry.win.setFocusable(focusable)
+              entry.recordingPassthroughApplied = false
+              if (entry.focusable !== focusable) {
+                entry.win.setFocusable(focusable)
+                entry.focusable = focusable
+              }
               entry.win.setIgnoreMouseEvents(false)
               entry.win.setAlwaysOnTop(true, 'screen-saver', 1)
               entry.win.webContents.send(SCREEN_RECORD_OVERLAY_STATE_CHANNEL, message)
@@ -1195,13 +1227,24 @@ export class InteractiveScreenRecordOverlay {
           } else {
             for (const entry of overlayEntries.values()) {
               if (entry.win.isDestroyed()) continue
-              entry.win.setFocusable(false)
-              entry.win.setIgnoreMouseEvents(true)
-              entry.win.setAlwaysOnTop(true, 'screen-saver', 1)
+              if (!entry.recordingPassthroughApplied) {
+                blurWindowIfFocused(entry.win, entry.focusable)
+                if (entry.focusable) {
+                  entry.win.setFocusable(false)
+                  entry.focusable = false
+                }
+                entry.win.setIgnoreMouseEvents(true)
+                entry.win.setAlwaysOnTop(true, 'screen-saver', 1)
+                entry.recordingPassthroughApplied = true
+              }
               entry.win.webContents.send(SCREEN_RECORD_OVERLAY_STATE_CHANNEL, message)
             }
             if (toolbarWindow && !toolbarWindow.isDestroyed()) {
-              toolbarWindow.setFocusable(!options.avoidStealingFocus)
+              const nextToolbarFocusable = !options.avoidStealingFocus
+              if (toolbarFocusable !== nextToolbarFocusable) {
+                toolbarWindow.setFocusable(nextToolbarFocusable)
+                toolbarFocusable = nextToolbarFocusable
+              }
               if (toolbarReady) {
                 toolbarWindow.webContents.send(SCREEN_RECORD_OVERLAY_STATE_CHANNEL, message)
               }

@@ -17,34 +17,44 @@ const STDIN_PS_BOOTSTRAP_ENCODED = Buffer.from(
   'utf16le'
 ).toString('base64')
 
-export interface RunWinPowerShellStdinOptions {
+export interface RunWinProcessStdinOptions {
   /** 执行超时（毫秒），默认 20_000 */
   readonly timeoutMs?: number
   /** stdout / stderr 各自允许的最大字节上限，默认 12 MiB */
   readonly maxBufferBytes?: number
+  /** 报错信息中的进程名称标签 */
+  readonly label?: string
+  /** 是否对超时定时器调用 unref */
+  readonly unrefTimer?: boolean
 }
 
+export type RunWinPowerShellStdinOptions = Pick<RunWinProcessStdinOptions, 'timeoutMs' | 'maxBufferBytes'>
+
 /**
- * 通过 UTF-8 stdin 向 Windows PowerShell 传递脚本文本并收集 UTF-8 stdout，
- * 完整支持 AbortSignal 取消、超时终止与缓冲区上限保护。
+ * 通用 Windows 受控子进程 UTF-8 stdin 执行封装：
+ * 完整支持 AbortSignal 取消、超时终止、stdout/stderr 缓冲区上限保护与非零退出码收口。
  */
-export async function runWinPowerShellStdin(
-  script: string,
-  signal: AbortSignal,
-  options: RunWinPowerShellStdinOptions = {}
+export async function runWinProcessStdin(
+  executable: string,
+  args: readonly string[],
+  stdinText: string,
+  signal?: AbortSignal,
+  options: RunWinProcessStdinOptions = {}
 ): Promise<string> {
-  signal.throwIfAborted()
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new Error(`${options.label ?? 'Process'} execution aborted`)
+  }
   const timeoutMs = options.timeoutMs ?? 20_000
   const maxBufferBytes = options.maxBufferBytes ?? 12 * 1024 * 1024
-  const systemRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows'
-  const psExe = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const label = options.label ?? path.win32.basename(executable)
 
   return new Promise<string>((resolve, reject) => {
-    const child = spawn(
-      psExe,
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', STDIN_PS_BOOTSTRAP_ENCODED],
-      { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
-    )
+    const child = spawn(executable, [...args], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe']
+    })
 
     const stdoutChunks: Buffer[] = []
     const stderrChunks: Buffer[] = []
@@ -55,7 +65,7 @@ export async function runWinPowerShellStdin(
 
     const cleanup = (): void => {
       clearTimeout(timer)
-      signal.removeEventListener('abort', onAbort)
+      signal?.removeEventListener('abort', onAbort)
     }
 
     const fail = (err: Error): void => {
@@ -81,19 +91,22 @@ export async function runWinPowerShellStdin(
     }
 
     const onAbort = (): void => {
-      const reason = signal.reason instanceof Error ? signal.reason : new Error('PowerShell execution aborted')
+      const reason = signal?.reason instanceof Error ? signal.reason : new Error(`${label} execution aborted`)
       terminateWith(reason)
     }
-    signal.addEventListener('abort', onAbort, { once: true })
+    signal?.addEventListener('abort', onAbort, { once: true })
 
     const timer = setTimeout(() => {
-      terminateWith(new Error(`PowerShell execution timed out after ${timeoutMs}ms`))
+      terminateWith(new Error(`${label} timed out after ${timeoutMs}ms`))
     }, timeoutMs)
+    if (options.unrefTimer) {
+      timer.unref?.()
+    }
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdoutBytes += chunk.byteLength
       if (stdoutBytes > maxBufferBytes) {
-        terminateWith(new Error(`PowerShell stdout exceeded maxBuffer (${maxBufferBytes} bytes)`))
+        terminateWith(new Error(`${label} stdout exceeded maxBuffer (${maxBufferBytes} bytes)`))
         return
       }
       stdoutChunks.push(chunk)
@@ -102,7 +115,7 @@ export async function runWinPowerShellStdin(
     child.stderr.on('data', (chunk: Buffer) => {
       stderrBytes += chunk.byteLength
       if (stderrBytes > maxBufferBytes) {
-        terminateWith(new Error(`PowerShell stderr exceeded maxBuffer (${maxBufferBytes} bytes)`))
+        terminateWith(new Error(`${label} stderr exceeded maxBuffer (${maxBufferBytes} bytes)`))
         return
       }
       stderrChunks.push(chunk)
@@ -131,8 +144,8 @@ export async function runWinPowerShellStdin(
         fail(
           new Error(
             detail
-              ? `PowerShell exited with code ${code ?? 'null'}: ${detail}`
-              : `PowerShell exited with code ${code ?? 'null'}`
+              ? `${label} exited with code ${code ?? 'null'}: ${detail}`
+              : `${label} exited with code ${code ?? 'null'}`
           )
         )
         return
@@ -140,6 +153,30 @@ export async function runWinPowerShellStdin(
       succeed(stdoutText)
     })
 
-    child.stdin.end(script, 'utf8')
+    child.stdin.end(stdinText, 'utf8')
   })
+}
+
+/**
+ * 通过 UTF-8 stdin 向 Windows PowerShell 传递脚本文本并收集 UTF-8 stdout，
+ * 完整支持 AbortSignal 取消、超时终止与缓冲区上限保护。
+ */
+export async function runWinPowerShellStdin(
+  script: string,
+  signal: AbortSignal,
+  options: RunWinPowerShellStdinOptions = {}
+): Promise<string> {
+  const systemRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows'
+  const psExe = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  return runWinProcessStdin(
+    psExe,
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', STDIN_PS_BOOTSTRAP_ENCODED],
+    script,
+    signal,
+    {
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.maxBufferBytes !== undefined ? { maxBufferBytes: options.maxBufferBytes } : {}),
+      label: 'PowerShell'
+    }
+  )
 }

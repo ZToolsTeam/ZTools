@@ -5,6 +5,7 @@ import {
   parseWin32WindowSourceHwnd,
   prepareWin32WindowRecordTarget,
   projectWindowRectToDisplayRegion,
+  verifyWin32WindowSourceAlive,
   type WindowTargetDisplayLike
 } from '../../src/main/platform/windows/window-record-target.js'
 
@@ -166,5 +167,150 @@ describe('window-record-target（窗口录制目标置前与边框测算）', ()
     })
     assert.equal(cancelledRes, undefined)
     assert.equal(psCalledAfterAbort, false)
+  })
+
+  it('prepareWin32WindowRecordTarget：优先调用原生 ztools-win-helper 跳过 PowerShell，销毁直接返回且故障可回退', async () => {
+    const controller = new AbortController()
+    let helperCalls = 0
+    let helperActivateArg: boolean | undefined
+    let psCalls = 0
+
+    // 1. 原生 helper 可用且成功 -> 绝不调用 PowerShell
+    const nativeRes = await prepareWin32WindowRecordTarget('window:7788:0', controller.signal, {
+      platform: 'win32',
+      resolveWinHelperPath: () => 'C:\\ztools\\ztools-win-helper.exe',
+      runWinHelper: async (_exe, hwnd, activate) => {
+        helperCalls += 1
+        helperActivateArg = activate
+        assert.equal(hwnd, 7788)
+        return JSON.stringify({
+          alive: true,
+          activated: true,
+          iconic: false,
+          left: 300,
+          top: 150,
+          right: 1800,
+          bottom: 1050
+        })
+      },
+      runPowerShell: async () => {
+        psCalls += 1
+        return '{}'
+      },
+      toDipRect: (physical) => ({
+        x: Math.round(physical.x / 1.5),
+        y: Math.round(physical.y / 1.5),
+        width: Math.round(physical.width / 1.5),
+        height: Math.round(physical.height / 1.5)
+      }),
+      getAllDisplays: () => [DISPLAY_PRIMARY],
+      getPrimaryDisplay: () => DISPLAY_PRIMARY
+    })
+    assert.equal(helperCalls, 1)
+    assert.equal(helperActivateArg, true)
+    assert.equal(psCalls, 0, '原生侧车成功时严禁再触发 PowerShell')
+    assert.deepEqual(nativeRes, {
+      displayId: '1',
+      scaleFactor: 1.5,
+      localRect: { x: 200, y: 100, width: 1000, height: 600 },
+      globalRect: { x: 200, y: 100, width: 1000, height: 600 }
+    })
+
+    // 2. 原生 helper 明确判定窗口已销毁（alive: false）-> 直接返回 undefined，绝不浪费时间回退 PowerShell
+    const deadRes = await prepareWin32WindowRecordTarget('window:7788:0', controller.signal, {
+      platform: 'win32',
+      resolveWinHelperPath: () => 'C:\\ztools\\ztools-win-helper.exe',
+      runWinHelper: async () => JSON.stringify({ alive: false }),
+      runPowerShell: async () => {
+        psCalls += 1
+        return '{}'
+      },
+      getAllDisplays: () => [DISPLAY_PRIMARY]
+    })
+    assert.equal(deadRes, undefined)
+    assert.equal(psCalls, 0, '原生侧车已明确窗口不存在时不得再回退 PowerShell')
+
+    // 3. 原生 helper 执行异常 -> 平滑回退 PowerShell
+    const fallbackRes = await prepareWin32WindowRecordTarget('window:7788:0', controller.signal, {
+      platform: 'win32',
+      resolveWinHelperPath: () => 'C:\\ztools\\ztools-win-helper.exe',
+      runWinHelper: async () => {
+        throw new Error('helper crashed')
+      },
+      runPowerShell: async () => {
+        psCalls += 1
+        return JSON.stringify({
+          alive: true,
+          activated: true,
+          iconic: false,
+          left: 0,
+          top: 0,
+          right: 1200,
+          bottom: 900
+        })
+      },
+      toDipRect: (physical) => physical,
+      getAllDisplays: () => [DISPLAY_PRIMARY],
+      getPrimaryDisplay: () => DISPLAY_PRIMARY
+    })
+    assert.equal(psCalls, 1)
+    assert.deepEqual(fallbackRes?.localRect, { x: 0, y: 0, width: 1200, height: 900 })
+  })
+
+  it('verifyWin32WindowSourceAlive：原生只读验活（activate=false）及缺失/异常/非 Win32 返回 undefined 供上层回退', async () => {
+    const controller = new AbortController()
+    let seenActivate: boolean | undefined
+
+    const alive = await verifyWin32WindowSourceAlive('window:9002:0', controller.signal, {
+      platform: 'win32',
+      resolveWinHelperPath: () => 'C:\\ztools\\ztools-win-helper.exe',
+      runWinHelper: async (_exe, hwnd, activate) => {
+        assert.equal(hwnd, 9002)
+        seenActivate = activate
+        return JSON.stringify({ alive: true, iconic: false })
+      }
+    })
+    assert.equal(alive, true)
+    assert.equal(seenActivate, false, '验活调用不得激活抢焦点')
+
+    const dead = await verifyWin32WindowSourceAlive('window:9002:0', controller.signal, {
+      platform: 'win32',
+      resolveWinHelperPath: () => 'C:\\ztools\\ztools-win-helper.exe',
+      runWinHelper: async () => JSON.stringify({ alive: false })
+    })
+    assert.equal(dead, false)
+
+    // 原生缺失、异常、非 Win32、非窗口 sourceId 均返回 undefined（由调用方回退 desktopCapturer）
+    assert.equal(
+      await verifyWin32WindowSourceAlive('window:9002:0', controller.signal, {
+        platform: 'win32',
+        resolveWinHelperPath: () => undefined
+      }),
+      undefined
+    )
+    assert.equal(
+      await verifyWin32WindowSourceAlive('window:9002:0', controller.signal, {
+        platform: 'win32',
+        resolveWinHelperPath: () => 'C:\\ztools\\ztools-win-helper.exe',
+        runWinHelper: async () => {
+          throw new Error('spawn ENOENT')
+        }
+      }),
+      undefined
+    )
+    assert.equal(
+      await verifyWin32WindowSourceAlive('window:9002:0', controller.signal, {
+        platform: 'darwin',
+        resolveWinHelperPath: () => 'C:\\ztools\\ztools-win-helper.exe'
+      }),
+      undefined
+    )
+    assert.equal(
+      await verifyWin32WindowSourceAlive('screen:1:0', controller.signal, {
+        platform: 'win32',
+        resolveWinHelperPath: () => 'C:\\ztools\\ztools-win-helper.exe'
+      }),
+      undefined
+    )
   })
 })

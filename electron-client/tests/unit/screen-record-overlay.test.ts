@@ -54,6 +54,8 @@ interface FakeRecordWindow extends ScreenRecordOverlayWindow {
   shownInactive: boolean
   focused: boolean
   blurred: boolean
+  blurCalls: number
+  setFocusableCalls: boolean[]
   contentProtectionCalls: boolean[]
   alwaysOnTopCalls: Array<{ flag: boolean; level?: string | undefined; relativeLevel?: number | undefined }>
   setBoundsCalls: Array<{ bounds: ScreenRectangle; animate?: boolean | undefined }>
@@ -187,6 +189,8 @@ function createHarness(config: {
         shownInactive: false,
         focused: false,
         blurred: false,
+        blurCalls: 0,
+        setFocusableCalls: [],
         contentProtectionCalls: [],
         alwaysOnTopCalls: [],
         setBoundsCalls: [],
@@ -204,8 +208,16 @@ function createHarness(config: {
         show: () => { win.shown = true },
         showInactive: () => { win.shownInactive = true },
         focus: () => { win.focused = true },
-        blur: () => { win.blurred = true },
-        setFocusable: (flag: boolean) => { win.focusable = flag },
+        blur: () => {
+          win.blurred = true
+          win.focused = false
+          win.blurCalls++
+        },
+        isFocused: () => win.focused,
+        setFocusable: (flag: boolean) => {
+          win.focusable = flag
+          win.setFocusableCalls.push(flag)
+        },
         setIgnoreMouseEvents: (ignore: boolean, options?: { forward?: boolean }) => {
           win.ignoreMouseCalls.push({ ignore, options })
         },
@@ -588,6 +600,92 @@ describe('InteractiveScreenRecordOverlay 录屏遮罩与独立控制浮窗引擎
     await session.close()
     assert.equal(borderWin.destroyed, true)
     assert.equal(toolbarWin.destroyed, true)
+  })
+
+  it('录制态防焦点抖动：每秒推送 durationSec 不得重复触发 blur / setFocusable / setIgnoreMouseEvents / setAlwaysOnTop，且无焦点窗绝不调用 blur', async () => {
+    // 1. window 模式携带 initialRegion + avoidStealingFocus：边框窗与工具条从始至终不聚焦、不调 blur
+    const hWin = createHarness()
+    const windowRegion: RecordDisplayRegion = {
+      displayId: '1',
+      scaleFactor: 1,
+      localRect: { x: 200, y: 120, width: 960, height: 640 },
+      globalRect: { x: 200, y: 120, width: 960, height: 640 }
+    }
+    const winSession = await hWin.engine.openRecordOverlay(
+      {
+        ...BASE_OPTIONS,
+        mode: 'window',
+        targetDisplayId: '1',
+        initialRegion: windowRegion,
+        avoidStealingFocus: true
+      },
+      hWin.handlers
+    )
+    await new Promise(resolve => setImmediate(resolve))
+    const borderWin = hWin.createdWindows.find(w => w.role === 'overlay')!
+    const toolbarWin = hWin.createdWindows.find(w => w.role === 'toolbar')!
+    hWin.emitReady(borderWin)
+    hWin.emitReady(toolbarWin)
+
+    const borderTopBefore = borderWin.alwaysOnTopCalls.length
+    const borderIgnoreBefore = borderWin.ignoreMouseCalls.length
+    const toolbarTopBefore = toolbarWin.alwaysOnTopCalls.length
+
+    // 模拟每秒 durationTimer 推送录制时长，并经历 paused -> recording -> finalizing
+    for (let sec = 0; sec <= 5; sec++) {
+      winSession.setState({ state: 'recording', durationSec: sec })
+    }
+    winSession.setState({ state: 'paused', durationSec: 5 })
+    winSession.setState({ state: 'recording', durationSec: 6 })
+    winSession.setState({ state: 'finalizing', durationSec: 6 })
+
+    assert.equal(borderWin.blurCalls, 0, '纯穿透边框窗从未获焦，绝不能调用 blur 干扰目标窗口')
+    assert.deepEqual(borderWin.setFocusableCalls, [], '纯穿透边框窗无需重复 setFocusable')
+    assert.equal(borderWin.ignoreMouseCalls.length, borderIgnoreBefore, '纯穿透边框窗无需每秒重设 setIgnoreMouseEvents')
+    assert.equal(borderWin.alwaysOnTopCalls.length, borderTopBefore, '纯穿透边框窗无需每秒重设 setAlwaysOnTop')
+
+    assert.equal(toolbarWin.blurCalls, 0, 'avoidStealingFocus 控制条从未获焦，绝不能调用 blur 干扰目标窗口')
+    assert.deepEqual(toolbarWin.setFocusableCalls, [], '不可聚焦控制条无需重复 setFocusable')
+    assert.equal(toolbarWin.alwaysOnTopCalls.length, toolbarTopBefore, '不可聚焦控制条无需每秒重设 setAlwaysOnTop')
+    // 仍必须正常把最新时长推送到渲染层
+    assert.equal((toolbarWin.sent.at(-1)?.payload as Record<string, unknown>).state, 'finalizing')
+    assert.equal((toolbarWin.sent.at(-1)?.payload as Record<string, unknown>).durationSec, 6)
+    await winSession.close()
+
+    // 2. fullscreen / region 模式：仅首次进入录制态切一次纯穿透，后续每秒刷时长零原生窗口调用；若遮罩已失焦则不调 blur
+    const hFs = createHarness()
+    const fsSession = await hFs.engine.openRecordOverlay(
+      { ...BASE_OPTIONS, mode: 'fullscreen', targetDisplayId: '1' },
+      hFs.handlers
+    )
+    await new Promise(resolve => setImmediate(resolve))
+    const fsOverlay = hFs.createdWindows[0]!
+    hFs.emitReady(fsOverlay)
+
+    // 模拟用户先点击了外部窗口导致全屏遮罩已失去焦点，随后开始录制
+    fsOverlay.focused = false
+    fsSession.setState({ state: 'recording', durationSec: 0 })
+    await new Promise(resolve => setImmediate(resolve))
+    const fsToolbar = hFs.createdWindows[1]!
+    hFs.emitReady(fsToolbar)
+
+    assert.equal(fsOverlay.blurCalls, 0, '遮罩已无焦点时不应再调用 blur 误伤外部前台窗口')
+    assert.deepEqual(fsOverlay.setFocusableCalls, [false], '首次切录制态仅调用一次 setFocusable(false)')
+    const fsOverlayIgnoreAfterStart = fsOverlay.ignoreMouseCalls.length
+    const fsOverlayTopAfterStart = fsOverlay.alwaysOnTopCalls.length
+    const fsToolbarTopAfterStart = fsToolbar.alwaysOnTopCalls.length
+
+    for (let sec = 1; sec <= 5; sec++) {
+      fsSession.setState({ state: 'recording', durationSec: sec })
+    }
+    assert.equal(fsOverlay.blurCalls, 0)
+    assert.deepEqual(fsOverlay.setFocusableCalls, [false])
+    assert.equal(fsOverlay.ignoreMouseCalls.length, fsOverlayIgnoreAfterStart)
+    assert.equal(fsOverlay.alwaysOnTopCalls.length, fsOverlayTopAfterStart)
+    assert.equal(fsToolbar.blurCalls, 0)
+    assert.deepEqual(fsToolbar.setFocusableCalls, [])
+    assert.equal(fsToolbar.alwaysOnTopCalls.length, fsToolbarTopAfterStart)
+    await fsSession.close()
   })
 
   it('moveWindow 拖拽独立控制浮窗并严格 clamp 在显示器范围内，拒绝非浮窗与非法增量', async () => {

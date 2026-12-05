@@ -191,7 +191,9 @@ function getWindowsSidecarSpecs() {
     'rm_query_handler.hpp',
     'hotkey_probe_handler.hpp',
     'ddc_handler.hpp',
-    'selection_gesture_handler.hpp'
+    'selection_gesture_handler.hpp',
+    'icon_handler.hpp',
+    'window_target_handler.hpp'
   ]
     .map(file => path.join(winHelperDir, file))
     .concat(sharedRpc)

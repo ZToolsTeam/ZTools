@@ -1,11 +1,14 @@
 import { screen } from 'electron'
 import type { ScreenRectangle } from '../../services/screen-service.js'
 import type { RecordDisplayRegion, RecordPixelRect } from '../screen-record-overlay-types.js'
-import { runWinPowerShellStdin } from './win-powershell.js'
+import { resolveExistingWinHelperPath } from './win-helper-path.js'
+import { runWinPowerShellStdin, runWinProcessStdin } from './win-powershell.js'
 
 /**
  * 窗口录制目标准备工具（Windows）：
  * - 从 Electron desktopCapturer 的 window:<hwnd>:<idx> 源 ID 解析合法 HWND；
+ * - 优先调用原生侧车 ztools-win-helper.exe window-target（毫秒级 Win32 API，无 PowerShell / Add-Type 编译开销），
+ *   仅在原生侧车尚未构建或调用异常时平滑回退至 Windows PowerShell；
  * - 将目标窗口激活到前台（仅在窗口最小化时执行 SW_RESTORE，绝不破坏已最大化窗口）；
  * - 经 Per-Monitor V2 DPI 感知的 DWMWA_EXTENDED_FRAME_BOUNDS 读取可视外框并换算为 Electron 逻辑 DIP，
  *   匹配最大相交显示器并安全裁切，供录制遮罩绘制紧贴目标窗口的常驻边框与定位悬浮控制条。
@@ -29,13 +32,61 @@ interface Win32WindowMeasurePayload {
 
 export interface PrepareWin32WindowRecordTargetDeps {
   readonly platform?: NodeJS.Platform
+  readonly resolveWinHelperPath?: () => string | undefined
+  readonly runWinHelper?: (
+    executable: string,
+    hwnd: number,
+    activate: boolean,
+    signal: AbortSignal
+  ) => Promise<string>
   readonly runPowerShell?: (script: string, signal: AbortSignal) => Promise<string>
   readonly getAllDisplays?: () => readonly WindowTargetDisplayLike[]
   readonly getPrimaryDisplay?: () => WindowTargetDisplayLike | undefined
   readonly toDipRect?: (physical: ScreenRectangle) => ScreenRectangle
 }
 
+export interface VerifyWin32WindowSourceAliveDeps {
+  readonly platform?: NodeJS.Platform
+  readonly resolveWinHelperPath?: () => string | undefined
+  readonly runWinHelper?: (
+    executable: string,
+    hwnd: number,
+    activate: boolean,
+    signal: AbortSignal
+  ) => Promise<string>
+}
+
 const DEFAULT_PREPARE_TIMEOUT_MS = 4_000
+const DEFAULT_HELPER_TIMEOUT_MS = 2_500
+const MAX_HELPER_BUFFER_BYTES = 64 * 1024
+
+/**
+ * 调用原生侧车 ztools-win-helper.exe window-target 执行毫秒级窗口验活/置前/边界测算。
+ */
+export async function runWinHelperWindowTarget(
+  executable: string,
+  hwnd: number,
+  activate: boolean,
+  signal?: AbortSignal,
+  timeoutMs = DEFAULT_HELPER_TIMEOUT_MS
+): Promise<string> {
+  const safeHwnd = Math.trunc(hwnd)
+  if (!Number.isSafeInteger(safeHwnd) || safeHwnd <= 0) {
+    throw new Error('Invalid Win32 HWND for window record target')
+  }
+  return runWinProcessStdin(
+    executable,
+    ['window-target'],
+    JSON.stringify({ hwnd: safeHwnd, activate }),
+    signal,
+    {
+      timeoutMs,
+      maxBufferBytes: MAX_HELPER_BUFFER_BYTES,
+      label: 'ztools-win-helper window-target',
+      unrefTimer: true
+    }
+  )
+}
 
 /**
  * 解析 Electron desktopCapturer 的窗口 sourceId（格式：window:<hwnd>:<idx>），返回正整数 HWND。
@@ -266,8 +317,65 @@ public static class ZToolsWinRecordTarget {
 `
 }
 
+function parseWindowMeasurePayload(rawOutput: string): Win32WindowMeasurePayload | undefined {
+  const trimmed = rawOutput.trim()
+  if (!trimmed) return undefined
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return undefined
+    }
+    return parsed as Win32WindowMeasurePayload
+  } catch (error) {
+    console.warn('[WindowRecordTarget] 解析 Win32 窗口坐标 JSON 失败:', error)
+    return undefined
+  }
+}
+
+/**
+ * 通过原生侧车极速只读验活目标窗口（不抢焦点、不枚举全桌面窗口缩略图）：
+ * - 返回 true/false 表示原生已明确判定窗口存活状态；
+ * - 返回 undefined 表示当前非 Windows、sourceId 非法、原生侧车不可用或执行异常，调用方应回退 desktopCapturer 验活。
+ */
+export async function verifyWin32WindowSourceAlive(
+  sourceId: string,
+  signal?: AbortSignal,
+  deps: VerifyWin32WindowSourceAliveDeps = {}
+): Promise<boolean | undefined> {
+  const platform = deps.platform ?? process.platform
+  if (platform !== 'win32') return undefined
+
+  const hwnd = parseWin32WindowSourceHwnd(sourceId)
+  if (hwnd === undefined) return undefined
+  if (signal?.aborted) return undefined
+
+  const helperPath = deps.resolveWinHelperPath ? deps.resolveWinHelperPath() : resolveExistingWinHelperPath()
+  if (!helperPath) return undefined
+
+  const runHelper =
+    deps.runWinHelper ??
+    ((executable, targetHwnd, activate, abortSignal) =>
+      runWinHelperWindowTarget(executable, targetHwnd, activate, abortSignal))
+
+  try {
+    const rawOutput = await runHelper(helperPath, hwnd, false, signal ?? new AbortController().signal)
+    if (signal?.aborted) return undefined
+    const parsed = parseWindowMeasurePayload(rawOutput)
+    if (!parsed || typeof parsed.alive !== 'boolean') {
+      return undefined
+    }
+    return parsed.alive
+  } catch (error) {
+    if (!signal?.aborted) {
+      console.warn('[WindowRecordTarget] 原生侧车验活窗口失败，将回退 desktopCapturer:', error)
+    }
+    return undefined
+  }
+}
+
 /**
  * 窗口录制前置准备：激活目标窗口到前台并返回对应显示器的精确逻辑 DIP 边框区域。
+ * 优先走原生侧车 ztools-win-helper.exe，缺失或异常时平滑回退 PowerShell；
  * 非 Windows 平台或目标窗口已关闭/完全离屏时优雅返回 undefined（不阻塞主流程）。
  */
 export async function prepareWin32WindowRecordTarget(
@@ -282,26 +390,46 @@ export async function prepareWin32WindowRecordTarget(
   if (hwnd === undefined) return undefined
   if (signal.aborted) return undefined
 
-  const runPowerShell =
-    deps.runPowerShell ??
-    ((script, abortSignal) =>
-      runWinPowerShellStdin(script, abortSignal, {
-        timeoutMs: DEFAULT_PREPARE_TIMEOUT_MS,
-        maxBufferBytes: 256 * 1024
-      }))
+  let parsed: Win32WindowMeasurePayload | undefined
+  // 仅当调用方未仅注入 runPowerShell 桩时，优先尝试原生侧车
+  const shouldTryNativeHelper =
+    deps.runWinHelper !== undefined ||
+    deps.resolveWinHelperPath !== undefined ||
+    deps.runPowerShell === undefined
 
-  const rawOutput = await runPowerShell(buildActivateAndMeasureWindowScript(hwnd), signal)
-  if (signal.aborted) return undefined
+  if (shouldTryNativeHelper) {
+    const helperPath = deps.resolveWinHelperPath ? deps.resolveWinHelperPath() : resolveExistingWinHelperPath()
+    if (helperPath) {
+      const runHelper =
+        deps.runWinHelper ??
+        ((executable, targetHwnd, activate, abortSignal) =>
+          runWinHelperWindowTarget(executable, targetHwnd, activate, abortSignal))
+      try {
+        const helperOutput = await runHelper(helperPath, hwnd, true, signal)
+        if (signal.aborted) return undefined
+        const helperParsed = parseWindowMeasurePayload(helperOutput)
+        if (helperParsed && typeof helperParsed.alive === 'boolean') {
+          parsed = helperParsed
+        }
+      } catch (error) {
+        if (signal.aborted) return undefined
+        console.warn('[WindowRecordTarget] 原生侧车置前测框失败，将回退 PowerShell:', error)
+      }
+    }
+  }
 
-  const trimmed = rawOutput.trim()
-  if (!trimmed) return undefined
+  if (!parsed) {
+    const runPowerShell =
+      deps.runPowerShell ??
+      ((script, abortSignal) =>
+        runWinPowerShellStdin(script, abortSignal, {
+          timeoutMs: DEFAULT_PREPARE_TIMEOUT_MS,
+          maxBufferBytes: 256 * 1024
+        }))
 
-  let parsed: Win32WindowMeasurePayload
-  try {
-    parsed = JSON.parse(trimmed) as Win32WindowMeasurePayload
-  } catch (error) {
-    console.warn('[WindowRecordTarget] 解析 Win32 窗口坐标 JSON 失败:', error)
-    return undefined
+    const rawOutput = await runPowerShell(buildActivateAndMeasureWindowScript(hwnd), signal)
+    if (signal.aborted) return undefined
+    parsed = parseWindowMeasurePayload(rawOutput)
   }
 
   if (!parsed || parsed.alive !== true || parsed.iconic === true) {

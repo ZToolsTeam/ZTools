@@ -55,6 +55,7 @@
       recordMicOn: '麦克风：开',
       recordMicOff: '麦克风：关',
       recordStart: '开始录制',
+      recordStarting: '启动中…',
       recordStartTip: '开始录制 (Enter)',
       recordPause: '暂停',
       recordResume: '继续',
@@ -116,6 +117,7 @@
       recordMicOn: 'Microphone: On',
       recordMicOff: 'Microphone: Off',
       recordStart: 'Start',
+      recordStarting: 'Starting…',
       recordStartTip: 'Start Recording (Enter)',
       recordPause: 'Pause',
       recordResume: 'Resume',
@@ -246,6 +248,7 @@
     let durationTimer = null
     let confirmDiscardActive = false
     let confirmDiscardTimer = null
+    let startPending = false
 
     let dragMode = null // null | 'selecting' | 'moving' | 'resizing'
     let activePointerId = null
@@ -292,7 +295,11 @@
       document.title = activeCopy.recordTitle
       if (recDragHandle) recDragHandle.setAttribute('title', activeCopy.recordDragTip)
       if (recBtnStart) recBtnStart.setAttribute('title', activeCopy.recordStartTip)
-      if (recBtnStartLabel) recBtnStartLabel.textContent = activeCopy.recordStart
+      if (recBtnStartLabel) {
+        recBtnStartLabel.textContent = startPending && recordPhase === 'armed'
+          ? activeCopy.recordStarting
+          : activeCopy.recordStart
+      }
       if (recBtnPause) recBtnPause.setAttribute('title', activeCopy.recordPauseTip)
       if (recBtnFinish) recBtnFinish.setAttribute('title', activeCopy.recordFinishTip)
       if (recBtnFinishLabel) recBtnFinishLabel.textContent = activeCopy.recordFinish
@@ -491,6 +498,7 @@
       }
 
       const isArmed = recordPhase === 'armed'
+      const isStarting = isArmed && startPending
       const isRecording = recordPhase === 'recording'
       const isPaused = recordPhase === 'paused'
       const isFinalizing = recordPhase === 'finalizing'
@@ -531,7 +539,10 @@
       // 按钮显隐与禁用态
       if (recBtnStart) {
         recBtnStart.classList.toggle('hidden', !isArmed)
-        recBtnStart.disabled = isFinalizing
+        recBtnStart.disabled = isFinalizing || isStarting
+        if (recBtnStartLabel) {
+          recBtnStartLabel.textContent = isStarting ? activeCopy.recordStarting : activeCopy.recordStart
+        }
       }
       if (recBtnPause) {
         recBtnPause.classList.toggle('hidden', !(isRecording || isPaused))
@@ -553,8 +564,8 @@
           recBtnCancelLabel.textContent = activeCopy.recordCancel
         }
       }
-      if (recBtnSysAudio) recBtnSysAudio.disabled = isFinalizing
-      if (recBtnMic) recBtnMic.disabled = isFinalizing
+      if (recBtnSysAudio) recBtnSysAudio.disabled = isFinalizing || isStarting
+      if (recBtnMic) recBtnMic.disabled = isFinalizing || isStarting
 
       // 倒计时态小浮窗仅保留倒计时与取消按钮
       if (isCountdown) {
@@ -934,6 +945,9 @@
         // 进入待命态立即撤掉冻屏底图并释放显存
         releaseBackdropMemory()
       }
+      if (nextPhase !== 'armed' || !payload.selection) {
+        startPending = false
+      }
       if (nextPhase !== 'armed') {
         lastPassthrough = null
         dragMode = null
@@ -1096,7 +1110,9 @@
     }
 
     const triggerStartRecording = () => {
-      if (recordPhase !== 'armed') return
+      if (recordPhase !== 'armed' || startPending) return
+      startPending = true
+      renderRecordToolbar()
       const anchor = getRecordToolbarAnchor()
       recordApi.recordAction({
         action: 'start',

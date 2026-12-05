@@ -185,6 +185,8 @@ function createFakeMediaEnv(options?: {
 }) {
   const handles: FakeCaptureHandleRecord[] = []
   const transcodeJobs: ResolvedMediaTranscodeJob[] = []
+  let warmupCalls = 0
+  let disposeCalls = 0
   let activeSources = options?.sources ?? [
     {
       id: 'screen:1:0',
@@ -214,6 +216,12 @@ function createFakeMediaEnv(options?: {
   ]
 
   const adapter: MediaCaptureAdapter = {
+    warmup: () => {
+      warmupCalls += 1
+    },
+    dispose: () => {
+      disposeCalls += 1
+    },
     listSources: async (req) =>
       activeSources.filter(
         (s) =>
@@ -286,6 +294,8 @@ function createFakeMediaEnv(options?: {
     driver,
     handles,
     transcodeJobs,
+    getWarmupCalls: () => warmupCalls,
+    getDisposeCalls: () => disposeCalls,
     setSources: (next: typeof activeSources) => {
       activeSources = next
     }
@@ -1160,6 +1170,7 @@ test('窗口模式交互式录制：先隐藏调用窗再激活目标窗口并�
       signal
     )) as MediaCaptureStartResponse
     assert.equal(started.state, 'armed')
+    assert.equal(env.getWarmupCalls(), 1, '窗口模式进入待命态后应后台预热离屏录制窗口')
     assert.deepEqual(overlayHarness.lifecycleOrder.slice(0, 3), [
       'hideCallerWindow',
       'prepareWindowTarget:window:99:0',
@@ -1197,8 +1208,10 @@ test('窗口模式交互式录制：先隐藏调用窗再激活目标窗口并�
     overlayHarness.openCalls[1]!.handlers.onStart()
     await waitForCondition(() => env.handles.length === 2)
     await handlers.tool_media_capture_stop({ taskId: 'cap-win-border-fallback' }, HOST_CALLER, signal)
+    assert.equal(env.getWarmupCalls(), 2)
   } finally {
     await registry.stop()
+    assert.ok(env.getDisposeCalls() >= 1, '停止运行时必须释放空闲预热离屏窗口')
     await fs.rm(tempRoot, { recursive: true, force: true })
   }
 })

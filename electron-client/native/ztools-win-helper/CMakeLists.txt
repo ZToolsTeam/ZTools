@@ -15,6 +15,7 @@ add_executable(ztools-win-helper
   ddc_handler.hpp
   selection_gesture_handler.hpp
   icon_handler.hpp
+  window_target_handler.hpp
 )
 
 target_include_directories(ztools-win-helper PRIVATE
@@ -32,6 +33,7 @@ target_link_libraries(ztools-win-helper PRIVATE
   windowscodecs
   rstrtmgr
   user32
+  dwmapi
   dxva2
   bcrypt
   wbemuuid

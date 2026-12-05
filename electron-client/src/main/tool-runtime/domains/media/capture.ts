@@ -28,6 +28,7 @@ import type {
   RecordOverlayOpenOptions,
   RecordOverlaySession
 } from '../../../platform/screen-record-overlay-types.js'
+import { verifyWin32WindowSourceAlive } from '../../../platform/windows/window-record-target.js'
 import type { ToolRuntimeCoreContext } from '../../core/domain-types.js'
 import { createToolRuntimeError } from '../../core/errors.js'
 import type { ManagedToolTask } from '../../core/task-manager.js'
@@ -86,6 +87,10 @@ export interface MediaCaptureAdapter {
   resolveScreenSourceByDisplayId?(displayId?: string): Promise<MediaCaptureSourceItem | undefined>
   /** 窗口录制开录前轻量化验活目标窗口 sourceId */
   verifyWindowSourceAlive?(sourceId: string): Promise<boolean>
+  /** 交互式待命阶段后台预热离屏采集渲染进程，降低点击「开始录制」后的首帧延迟 */
+  warmup?(): void
+  /** 释放预热但未使用的离屏采集资源 */
+  dispose?(): void
 }
 
 /** 交互式录屏依赖注入端口：隔离平台遮罩、隐窗恢复、临时全局热键与语言环境 */
@@ -130,18 +135,20 @@ function buildCaptureTempWebmPath(outputPath: string, taskId: string): string {
   return ext ? `${baseTemp.slice(0, -ext.length)}.webm` : `${baseTemp}.webm`
 }
 
-interface ElectronCaptureRuntime {
-  readonly BrowserWindow?: new (options: Record<string, unknown>) => {
-    loadURL(url: string): Promise<void>
+type ElectronCaptureBrowserWindow = {
+  loadURL(url: string): Promise<void>
+  on(event: string, listener: (...args: unknown[]) => void): void
+  isDestroyed(): boolean
+  destroy(): void
+  close(): void
+  webContents: {
+    executeJavaScript(code: string): Promise<unknown>
     on(event: string, listener: (...args: unknown[]) => void): void
-    isDestroyed(): boolean
-    destroy(): void
-    close(): void
-    webContents: {
-      executeJavaScript(code: string): Promise<unknown>
-      on(event: string, listener: (...args: unknown[]) => void): void
-    }
   }
+}
+
+interface ElectronCaptureRuntime {
+  readonly BrowserWindow?: new (options: Record<string, unknown>) => ElectronCaptureBrowserWindow
   readonly desktopCapturer?: {
     getSources(options: {
       types: Array<'screen' | 'window'>
@@ -325,11 +332,99 @@ export function buildOffscreenCaptureScript(config: OffscreenCaptureScriptConfig
   })()`
 }
 
+/** 预热离屏采集窗口空闲自动回收时间（毫秒），防止长期驻留内存 */
+const WARM_CAPTURE_WINDOW_IDLE_TTL_MS = 90_000
+
 /**
  * 默认 Electron 离屏沙箱录制适配器：
  * 严禁在无 Electron 运行时造假源或模拟录制。
  */
 export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
+  #warmWindow: ElectronCaptureBrowserWindow | undefined
+  #warmWindowTimer: ReturnType<typeof setTimeout> | undefined
+
+  #clearWarmWindowTimer(): void {
+    if (this.#warmWindowTimer) {
+      clearTimeout(this.#warmWindowTimer)
+      this.#warmWindowTimer = undefined
+    }
+  }
+
+  #scheduleWarmWindowEviction(): void {
+    this.#clearWarmWindowTimer()
+    this.#warmWindowTimer = setTimeout(() => {
+      this.dispose()
+    }, WARM_CAPTURE_WINDOW_IDLE_TTL_MS)
+    this.#warmWindowTimer.unref?.()
+  }
+
+  #createOffscreenCaptureWindow(electron: ElectronCaptureRuntime): ElectronCaptureBrowserWindow {
+    return new electron.BrowserWindow!({
+      show: false,
+      width: 320,
+      height: 180,
+      webPreferences: {
+        partition: MEDIA_CAPTURE_PARTITION,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        backgroundThrottling: false
+      }
+    })
+  }
+
+  /** 在待命阶段提前拉起空的隐藏沙箱渲染进程，点击开始录制时直接复用省去冷启动开销 */
+  warmup(): void {
+    if (this.#warmWindow && !this.#warmWindow.isDestroyed()) {
+      this.#scheduleWarmWindowEviction()
+      return
+    }
+    this.#warmWindow = undefined
+    const electron = tryLoadElectronRuntime()
+    if (!electron?.BrowserWindow || !electron.session) {
+      return
+    }
+    try {
+      configureCaptureSessionPermissions(electron.session.fromPartition(MEDIA_CAPTURE_PARTITION))
+      const win = this.#createOffscreenCaptureWindow(electron)
+      this.#warmWindow = win
+      win.on('closed', () => {
+        if (this.#warmWindow === win) {
+          this.#warmWindow = undefined
+          this.#clearWarmWindowTimer()
+        }
+      })
+      void win.loadURL('about:blank').catch(() => undefined)
+      this.#scheduleWarmWindowEviction()
+    } catch (error) {
+      console.warn('预热离屏录制窗口失败，将在开录时按需创建', error)
+      this.dispose()
+    }
+  }
+
+  /** 释放尚未被认领的预热离屏窗口 */
+  dispose(): void {
+    this.#clearWarmWindowTimer()
+    const win = this.#warmWindow
+    this.#warmWindow = undefined
+    if (win && !win.isDestroyed()) {
+      try {
+        win.destroy()
+      } catch (error) {
+        console.warn('销毁预热离屏录制窗口失败', error)
+      }
+    }
+  }
+
+  #takeOrCreateOffscreenWindow(electron: ElectronCaptureRuntime): ElectronCaptureBrowserWindow {
+    this.#clearWarmWindowTimer()
+    const warm = this.#warmWindow
+    this.#warmWindow = undefined
+    if (warm && !warm.isDestroyed()) {
+      return warm
+    }
+    return this.#createOffscreenCaptureWindow(electron)
+  }
   async listSources(request: MediaCaptureSourcesRequest): Promise<readonly MediaCaptureSourceItem[]> {
     const electron = tryLoadElectronRuntime()
     if (!electron?.desktopCapturer) {
@@ -439,8 +534,12 @@ export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
     return screenSources[0]?.item
   }
 
-  /** 窗口录制开录前轻量化验活目标窗口是否仍存在 */
+  /** 窗口录制开录前轻量化验活目标窗口是否仍存在（Windows 优先走原生侧车毫秒级 IsWindow 校验） */
   async verifyWindowSourceAlive(sourceId: string): Promise<boolean> {
+    const nativeAlive = await verifyWin32WindowSourceAlive(sourceId)
+    if (typeof nativeAlive === 'boolean') {
+      return nativeAlive
+    }
     const electron = tryLoadElectronRuntime()
     if (!electron?.desktopCapturer) {
       return false
@@ -617,18 +716,7 @@ export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
     }
     configureCaptureSessionPermissions(electron.session.fromPartition(MEDIA_CAPTURE_PARTITION))
 
-    const win = new electron.BrowserWindow({
-      show: false,
-      width: 320,
-      height: 180,
-      webPreferences: {
-        partition: MEDIA_CAPTURE_PARTITION,
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-        backgroundThrottling: false
-      }
-    })
+    const win = this.#takeOrCreateOffscreenWindow(electron)
 
     const cleanupResources = async (): Promise<void> => {
       if (!win.isDestroyed()) {
@@ -1175,6 +1263,8 @@ export class MediaCaptureSessionManager {
         )
       }
       record.overlay = overlay
+      // 遮罩就绪进入待命/框选态后后台预热离屏采集窗口，消除点「开始录制」后的渲染进程冷启动等待
+      this.#adapter.warmup?.()
       const currentState = record.state as 'selecting' | 'armed'
       record.task.emitProgress({
         phase: 'running',
@@ -1846,6 +1936,7 @@ export class MediaCaptureSessionManager {
         record.task.finish()
       })
     )
+    this.#adapter.dispose?.()
   }
 
   #cancelSession(record: CaptureSessionRecord, reason: string): void {
@@ -1920,6 +2011,10 @@ export class MediaCaptureSessionManager {
     }
     if (record.interactiveTornDown) return
     record.interactiveTornDown = true
+
+    if (!record.handle) {
+      this.#adapter.dispose?.()
+    }
 
     if (record.overlayAbort) {
       record.overlayAbort.abort()

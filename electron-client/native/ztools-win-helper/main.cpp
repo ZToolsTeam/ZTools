@@ -5,6 +5,7 @@
 #include "ddc_handler.hpp"
 #include "selection_gesture_handler.hpp"
 #include "icon_handler.hpp"
+#include "window_target_handler.hpp"
 
 #include <exception>
 #include <string>
@@ -15,7 +16,7 @@ int main(int argc, char* argv[]) {
 
   try {
     if (argc < 2) {
-      return EmitError("INVALID_SUBCOMMAND", "Usage: ztools-win-helper.exe <audio|rm-query|hotkey-probe|ddc|wait-selection|icon>");
+      return EmitError("INVALID_SUBCOMMAND", "Usage: ztools-win-helper.exe <audio|rm-query|hotkey-probe|ddc|wait-selection|icon|window-target>");
     }
     std::string subcommand = argv[1];
     std::string stdinPayload;
@@ -41,6 +42,9 @@ int main(int argc, char* argv[]) {
     }
     if (subcommand == "icon") {
       return HandleIconSubcommand(stdinPayload);
+    }
+    if (subcommand == "window-target") {
+      return HandleWindowTargetSubcommand(stdinPayload);
     }
     return EmitError("UNKNOWN_SUBCOMMAND", "Unknown subcommand: " + subcommand);
   } catch (const std::exception& ex) {
