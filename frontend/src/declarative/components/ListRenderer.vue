@@ -176,46 +176,71 @@
                 {{ cleanUiText(field.label) }}
               </span>
 
-              <!-- 下拉选择型参数 -->
-              <RcSelect
-                v-if="field.type === 'select' && field.options"
-                size="small"
-                class="detail-param-select"
-                :value="field.value"
-                :options="field.options.map((opt) => ({ label: cleanUiText(opt.label), value: opt.value }))"
-                :dropdown-match-select-width="false"
-                placement="bottomRight"
-                :aria-label="cleanUiText(field.label)"
-                @update:value="value => field.onChange && field.onChange(value)"
-              />
-
-              <!-- 布尔开关型参数：与列表复选框同一套主题样式 -->
-              <label
-                v-else-if="field.type === 'toggle'"
-                class="flex items-center gap-1.5 text-[length:var(--rc-fs-caption)] text-[var(--rc-text-secondary)] cursor-pointer decl-field-toggle"
-              >
-                <DeclCheckbox
-                  :checked="Boolean(field.value)"
+              <!-- 右侧参数控件与可选行内辅助动作按钮 -->
+              <div class="flex items-center justify-end gap-1.5 min-w-0">
+                <!-- 下拉选择型参数 -->
+                <RcSelect
+                  v-if="field.type === 'select' && field.options"
+                  size="small"
+                  :class="['detail-param-select', field.action ? 'has-field-action' : '']"
+                  :value="field.value"
+                  :options="field.options.map((opt) => ({ label: cleanUiText(opt.label), value: opt.value }))"
+                  :dropdown-match-select-width="false"
+                  placement="bottomRight"
                   :aria-label="cleanUiText(field.label)"
-                  @change="value => field.onChange && field.onChange(value)"
+                  @update:value="value => field.onChange && field.onChange(value)"
                 />
-                <span>{{ field.value ? t('declarative.list.enabled') : t('declarative.list.disabled') }}</span>
-              </label>
 
-              <!-- 文本/只读展示型参数：短的代码型值（如 1920x1080、H.264）等宽单行；说明性文字用正文字体换行显示 -->
-              <span
-                v-else-if="isCodeLikeValue(field.value)"
-                class="px-2 py-0.5 text-[length:var(--rc-fs-caption)] font-mono text-[var(--rc-text-secondary)] bg-[var(--rc-surface-hover)] border border-[var(--rc-border)] rounded-md truncate max-w-[175px] decl-field-code"
-                :title="displayText(field.value)"
-              >
-                {{ displayText(field.value) }}
-              </span>
-              <span
-                v-else
-                class="px-2 py-0.5 text-[length:var(--rc-fs-caption)] leading-snug text-right text-[var(--rc-text-secondary)] bg-[var(--rc-surface-hover)] border border-[var(--rc-border)] rounded-md min-w-0 whitespace-normal break-words decl-field-text"
-              >
-                {{ displayText(field.value) }}
-              </span>
+                <!-- 布尔开关型参数：与列表复选框同一套主题样式 -->
+                <label
+                  v-else-if="field.type === 'toggle'"
+                  class="flex items-center gap-1.5 text-[length:var(--rc-fs-caption)] text-[var(--rc-text-secondary)] cursor-pointer decl-field-toggle"
+                >
+                  <DeclCheckbox
+                    :checked="Boolean(field.value)"
+                    :aria-label="cleanUiText(field.label)"
+                    @change="value => field.onChange && field.onChange(value)"
+                  />
+                  <span>{{ field.value ? t('declarative.list.enabled') : t('declarative.list.disabled') }}</span>
+                </label>
+
+                <!-- 文本/只读展示型参数：短的代码型值（如 1920x1080、H.264）等宽单行；说明性文字用正文字体换行显示 -->
+                <span
+                  v-else-if="isCodeLikeValue(field.value)"
+                  class="px-2 py-0.5 text-[length:var(--rc-fs-caption)] font-mono text-[var(--rc-text-secondary)] bg-[var(--rc-surface-hover)] border border-[var(--rc-border)] rounded-md truncate max-w-[175px] decl-field-code"
+                  :title="displayText(field.value)"
+                >
+                  {{ displayText(field.value) }}
+                </span>
+                <span
+                  v-else
+                  class="px-2 py-0.5 text-[length:var(--rc-fs-caption)] leading-snug text-right text-[var(--rc-text-secondary)] bg-[var(--rc-surface-hover)] border border-[var(--rc-border)] rounded-md min-w-0 whitespace-normal break-words decl-field-text"
+                >
+                  {{ displayText(field.value) }}
+                </span>
+
+                <!-- 行内辅助动作按钮（例如采集源下拉框旁的刷新图标按钮） -->
+                <button
+                  v-if="field.action && typeof field.action.onAction === 'function'"
+                  type="button"
+                  data-decl-field-action
+                  :data-decl-field-action-for="field.id || undefined"
+                  class="decl-field-action-btn flex-shrink-0"
+                  :class="{ 'is-icon-only': Boolean(field.action.icon) }"
+                  :disabled="Boolean(field.action.disabled || field.action.loading)"
+                  :title="cleanUiText(field.action.label)"
+                  :aria-label="cleanUiText(field.action.label)"
+                  @click.stop="handleWorkbenchFieldAction(field)"
+                >
+                  <DeclarativeIcon
+                    v-if="field.action.icon"
+                    :icon="field.action.icon"
+                    :size="13"
+                    :class="{ 'animate-spin': Boolean(field.action.loading) }"
+                  />
+                  <span v-else class="truncate max-w-[72px]">{{ cleanUiText(field.action.label) }}</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -692,6 +717,20 @@ const workbenchPanelData = computed(() => {
   const wp = props.descriptor.props?.workbenchPanel;
   return wp ? (wp.props || wp) : null;
 });
+
+function handleWorkbenchFieldAction(field) {
+  const action = field?.action;
+  if (!action || typeof action.onAction !== "function") return;
+  if (action.disabled || action.loading) return;
+  try {
+    const ret = action.onAction();
+    if (ret && typeof ret.catch === "function") {
+      ret.catch((err) => emit("action-error", err));
+    }
+  } catch (err) {
+    emit("action-error", err);
+  }
+}
 
 const failedPreviewImageUrl = ref("");
 const previewCardImageUrl = computed(() => {
@@ -1566,6 +1605,42 @@ defineExpose({
 .detail-param-select {
   min-width: 96px;
   max-width: 175px;
+}
+
+.detail-param-select.has-field-action {
+  max-width: 145px;
+}
+
+.decl-field-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--rc-radius-md);
+  border: 1px solid var(--rc-border);
+  background: var(--rc-surface);
+  color: var(--rc-text-secondary);
+  font-size: var(--rc-fs-caption);
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.decl-field-action-btn.is-icon-only {
+  width: 26px;
+  padding: 0;
+}
+
+.decl-field-action-btn:hover:not(:disabled) {
+  background: var(--rc-surface-hover);
+  color: var(--rc-text-primary);
+  border-color: var(--rc-border-strong, var(--rc-border));
+}
+
+.decl-field-action-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 /*

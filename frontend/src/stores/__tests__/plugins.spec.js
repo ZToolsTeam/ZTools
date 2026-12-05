@@ -1,6 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
-import { HIDDEN_BUNDLED_CONFIG_KEY, usePluginsStore, sanitizeRecentUsedAt } from '../plugins'
+import {
+  CATALOG_SNAPSHOT_MAX_CHARS,
+  HIDDEN_BUNDLED_CONFIG_KEY,
+  compactCatalogSnapshot,
+  usePluginsStore,
+  sanitizeRecentUsedAt
+} from '../plugins'
 import { BUNDLED_PLUGIN_IDS } from '@/utils/bundledPlugins'
 import { getLocalizedPluginDescription, getLocalizedPluginName } from '@/utils/pluginI18n'
 import PluginAPI from '../../../public/js/cef-ipc/src/api/plugin.js'
@@ -1290,6 +1296,64 @@ describe('性能优化与快照持久化契约（markRaw / 独立快照文件 / 
     files.set('catalog_snapshot.json::plugins.catalog_snapshot', [{ pluginId: 'parsed-arr', name: '数组快照' }])
     const fromParsedArray = await manager.getLocalSnapshot()
     expect(fromParsedArray).toEqual([{ pluginId: 'parsed-arr', name: '数组快照' }])
+  })
+
+  it('catalog_snapshot 写入前剔除 readme（含各语言）与审核元数据，安装校验与多语言名称等字段原样保留', async () => {
+    const store = usePluginsStore()
+    window.ztools.config.get = vi.fn(async (_key, fallback) => fallback)
+    window.ztools.config.set = vi.fn(async () => true)
+    const sha256 = 'a'.repeat(64)
+    const raw = {
+      pluginId: 'big-tool',
+      name: '大插件',
+      readme: '# 说明'.repeat(1000),
+      twoManReview: { required: true, status: 'pending' },
+      downloadUrl: 'https://cdn.example.com/big-tool.zip',
+      sha256,
+      size: 1024,
+      screenshots: [{ url: 'https://cdn.example.com/1.webp' }],
+      i18n: {
+        'en-US': { name: 'Big Tool', description: 'Big', readme: '# Readme'.repeat(1000), features: { a: { explain: 'A' } } },
+        broken: null
+      }
+    }
+
+    const compacted = compactCatalogSnapshot([raw, null, 'bad'])
+    expect(compacted).toEqual([
+      {
+        pluginId: 'big-tool',
+        name: '大插件',
+        downloadUrl: 'https://cdn.example.com/big-tool.zip',
+        sha256,
+        size: 1024,
+        screenshots: [{ url: 'https://cdn.example.com/1.webp' }],
+        i18n: { 'en-US': { name: 'Big Tool', description: 'Big', features: { a: { explain: 'A' } } }, broken: null }
+      }
+    ])
+    // 不修改内存中的目录条目
+    expect(raw.readme).toBeTruthy()
+    expect(raw.i18n['en-US'].readme).toBeTruthy()
+    expect(compactCatalogSnapshot(undefined)).toEqual([])
+
+    await store._getCatalogManager().saveLocalSnapshot([raw])
+    expect(window.ztools.config.set).toHaveBeenCalledWith(
+      'plugins.catalog_snapshot',
+      JSON.stringify(compacted),
+      false,
+      'catalog_snapshot.json'
+    )
+  })
+
+  it('[异常] 精简后仍超过 config_set 512 KiB 上限时直接拒绝，不把超长值发给主进程', async () => {
+    const store = usePluginsStore()
+    window.ztools.config.get = vi.fn(async (_key, fallback) => fallback)
+    window.ztools.config.set = vi.fn(async () => true)
+    const oversized = [{ pluginId: 'huge', description: 'x'.repeat(CATALOG_SNAPSHOT_MAX_CHARS) }]
+
+    await expect(store._getCatalogManager().saveLocalSnapshot(oversized)).rejects.toThrow(
+      /catalog snapshot too large/
+    )
+    expect(window.ztools.config.set).not.toHaveBeenCalled()
   })
 
   it('同一份缓存目录连续 loadWithCache 仅执行一次派生状态同步，目录刷新或安装态变化时重新同步', async () => {

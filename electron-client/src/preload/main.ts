@@ -415,6 +415,8 @@ type PreloadMethod =
   | 'tool_media_capture_sources'
   | 'tool_media_capture_start'
   | 'tool_media_capture_stop'
+  | 'tool_media_capture_pause'
+  | 'tool_media_capture_resume'
   | 'tool_media_capture_status'
   | 'tool_download_stream_probe'
   | 'tool_download_stream_run'
@@ -1014,6 +1016,8 @@ const bridge = Object.freeze({
       tool_media_capture_sources: (request: unknown) => invokeMethod('tool_media_capture_sources', request),
       tool_media_capture_start: (request: unknown) => invokeMethod('tool_media_capture_start', request),
       tool_media_capture_stop: (request: unknown) => invokeMethod('tool_media_capture_stop', request),
+      tool_media_capture_pause: (request: unknown) => invokeMethod('tool_media_capture_pause', request),
+      tool_media_capture_resume: (request: unknown) => invokeMethod('tool_media_capture_resume', request),
       tool_media_capture_status: (request: unknown) => invokeMethod('tool_media_capture_status', request),
       tool_download_stream_probe: (request: unknown) => invokeMethod('tool_download_stream_probe', request),
       tool_download_stream_run: (request: unknown) => invokeMethod('tool_download_stream_run', request),
@@ -1216,6 +1220,160 @@ if (screenCaptureToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(s
       })
     },
     cancel: () => ipcRenderer.send('ztools:screen-capture-cancel', { nonce: screenCaptureToken })
+  }))
+}
+
+// 交互式屏幕录制遮罩与独立控制浮窗安全通道（独立于截图桥与 WindowRegistry，靠单次 UUID nonce 校验）
+const screenRecordOverlayToken = process.argv
+  .find(value => value.startsWith('--ztools-screen-record-overlay='))
+  ?.slice('--ztools-screen-record-overlay='.length)
+if (screenRecordOverlayToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(screenRecordOverlayToken)) {
+  const isValidLocalRect = (rect: unknown): rect is { x: number; y: number; width: number; height: number } => {
+    if (!rect || typeof rect !== 'object' || Array.isArray(rect)) return false
+    const rec = rect as Record<string, unknown>
+    return (
+      ['x', 'y', 'width', 'height'].every(
+        k => Number.isSafeInteger(rec[k]) && Number(rec[k]) >= 0 && Number(rec[k]) <= 32768
+      ) &&
+      Number(rec.width) >= 1 &&
+      Number(rec.height) >= 1
+    )
+  }
+  const isValidGlobalRect = (rect: unknown): rect is { x: number; y: number; width: number; height: number } => {
+    if (!rect || typeof rect !== 'object' || Array.isArray(rect)) return false
+    const rec = rect as Record<string, unknown>
+    return (
+      ['x', 'y'].every(k => Number.isSafeInteger(rec[k]) && Math.abs(Number(rec[k])) <= 65536) &&
+      ['width', 'height'].every(k => Number.isSafeInteger(rec[k]) && Number(rec[k]) >= 1 && Number(rec[k]) <= 32768)
+    )
+  }
+  contextBridge.exposeInMainWorld('__ztoolsScreenRecordOverlay', Object.freeze({
+    ready: () => ipcRenderer.send('ztools:screen-record-overlay-ready', { nonce: screenRecordOverlayToken }),
+    onInit: (callback: (payload: unknown) => void) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        if (!payload || typeof payload !== 'object' || (payload as Record<string, unknown>).nonce !== screenRecordOverlayToken) return
+        callback(payload)
+      }
+      ipcRenderer.on('ztools:screen-record-overlay-init', listener)
+      return () => ipcRenderer.removeListener('ztools:screen-record-overlay-init', listener)
+    },
+    onState: (callback: (payload: unknown) => void) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        if (!payload || typeof payload !== 'object' || (payload as Record<string, unknown>).nonce !== screenRecordOverlayToken) return
+        callback(payload)
+      }
+      ipcRenderer.on('ztools:screen-record-overlay-state', listener)
+      return () => ipcRenderer.removeListener('ztools:screen-record-overlay-state', listener)
+    },
+    onClearSelection: (callback: (payload: unknown) => void) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        if (!payload || typeof payload !== 'object' || (payload as Record<string, unknown>).nonce !== screenRecordOverlayToken) return
+        callback(payload)
+      }
+      ipcRenderer.on('ztools:screen-record-overlay-clear-selection', listener)
+      return () => ipcRenderer.removeListener('ztools:screen-record-overlay-clear-selection', listener)
+    },
+    notifySelectionStarted: () =>
+      ipcRenderer.send('ztools:screen-record-overlay-active-display', { nonce: screenRecordOverlayToken }),
+    setPassthrough: (ignoreMouse: unknown) => {
+      if (typeof ignoreMouse !== 'boolean') return
+      ipcRenderer.send('ztools:screen-record-overlay-passthrough', {
+        nonce: screenRecordOverlayToken,
+        ignoreMouse
+      })
+    },
+    moveWindow: (dx: unknown, dy: unknown) => {
+      if (typeof dx !== 'number' || typeof dy !== 'number' || !Number.isFinite(dx) || !Number.isFinite(dy)) return
+      if (Math.abs(dx) > 8192 || Math.abs(dy) > 8192) return
+      ipcRenderer.send('ztools:screen-record-overlay-move', {
+        nonce: screenRecordOverlayToken,
+        dx: Math.round(dx),
+        dy: Math.round(dy)
+      })
+    },
+    recordAction: (payload: unknown) => {
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return
+      const rec = payload as Record<string, unknown>
+      const action = rec.action
+      if (action === 'arm' || action === 'region') {
+        if (!isValidLocalRect(rec.localRect) || !isValidGlobalRect(rec.globalRect)) return
+        const displayId = typeof rec.displayId === 'string' && rec.displayId.trim() ? rec.displayId.trim().slice(0, 64) : ''
+        const scaleFactor =
+          typeof rec.scaleFactor === 'number' && Number.isFinite(rec.scaleFactor) && rec.scaleFactor >= 0.5 && rec.scaleFactor <= 4
+            ? rec.scaleFactor
+            : 1
+        let toolbarAnchor: { x: number; y: number; width: number; height: number } | undefined
+        if (rec.toolbarAnchor && typeof rec.toolbarAnchor === 'object' && !Array.isArray(rec.toolbarAnchor)) {
+          const anchor = rec.toolbarAnchor as Record<string, unknown>
+          if (
+            ['x', 'y'].every(k => Number.isSafeInteger(anchor[k]) && Math.abs(Number(anchor[k])) <= 65536) &&
+            ['width', 'height'].every(k => Number.isSafeInteger(anchor[k]) && Number(anchor[k]) >= 1 && Number(anchor[k]) <= 4096)
+          ) {
+            toolbarAnchor = {
+              x: Number(anchor.x),
+              y: Number(anchor.y),
+              width: Number(anchor.width),
+              height: Number(anchor.height)
+            }
+          }
+        }
+        ipcRenderer.send('ztools:screen-record-overlay-action', {
+          nonce: screenRecordOverlayToken,
+          action,
+          localRect: {
+            x: rec.localRect.x,
+            y: rec.localRect.y,
+            width: rec.localRect.width,
+            height: rec.localRect.height
+          },
+          globalRect: {
+            x: rec.globalRect.x,
+            y: rec.globalRect.y,
+            width: rec.globalRect.width,
+            height: rec.globalRect.height
+          },
+          displayId,
+          scaleFactor,
+          ...(toolbarAnchor ? { toolbarAnchor } : {})
+        })
+        return
+      }
+      if (action === 'audio') {
+        if (typeof rec.systemAudio !== 'boolean' || typeof rec.microphone !== 'boolean') return
+        ipcRenderer.send('ztools:screen-record-overlay-action', {
+          nonce: screenRecordOverlayToken,
+          action,
+          systemAudio: rec.systemAudio,
+          microphone: rec.microphone
+        })
+        return
+      }
+      if (action === 'start' || action === 'pause-toggle' || action === 'finish' || action === 'cancel') {
+        let toolbarAnchor: { x: number; y: number; width: number; height: number } | undefined
+        if (action === 'start' && rec.toolbarAnchor && typeof rec.toolbarAnchor === 'object' && !Array.isArray(rec.toolbarAnchor)) {
+          const anchor = rec.toolbarAnchor as Record<string, unknown>
+          if (
+            ['x', 'y'].every(k => Number.isSafeInteger(anchor[k]) && Math.abs(Number(anchor[k])) <= 65536) &&
+            ['width', 'height'].every(k => Number.isSafeInteger(anchor[k]) && Number(anchor[k]) >= 1 && Number(anchor[k]) <= 4096)
+          ) {
+            toolbarAnchor = {
+              x: Number(anchor.x),
+              y: Number(anchor.y),
+              width: Number(anchor.width),
+              height: Number(anchor.height)
+            }
+          }
+        }
+        ipcRenderer.send('ztools:screen-record-overlay-action', {
+          nonce: screenRecordOverlayToken,
+          action,
+          ...(toolbarAnchor ? { toolbarAnchor } : {})
+        })
+      }
+    }
   }))
 }
 

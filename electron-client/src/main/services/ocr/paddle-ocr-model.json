@@ -1,0 +1,27 @@
+{
+  "id": "pp-ocrv5-mobile",
+  "label": "PP-OCRv5 Mobile",
+  "files": [
+    {
+      "name": "ch_PP-OCRv5_mobile_det.onnx",
+      "sha256": "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae",
+      "size": 4819576,
+      "upstreamUrl": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.4.0/onnx/PP-OCRv5/det/ch_PP-OCRv5_mobile_det.onnx"
+    },
+    {
+      "name": "ch_PP-OCRv5_rec_mobile_infer.onnx",
+      "sha256": "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5",
+      "size": 16631306,
+      "upstreamUrl": "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.4.0/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_mobile_infer.onnx"
+    },
+    {
+      "name": "ppocrv5_dict.txt",
+      "sha256": "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b",
+      "size": 74012,
+      "upstreamUrl": "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/v3.3.0/ppocr/utils/dict/ppocrv5_dict.txt"
+    }
+  ],
+  "sources": [
+    "https://cdn.ztools.cn/models/pp-ocrv5-mobile/"
+  ]
+}

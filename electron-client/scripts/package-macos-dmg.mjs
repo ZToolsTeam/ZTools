@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url'
  */
 
 const VOLUME_NAME = 'ZTools'
-const TOOL_OPTIONS = Object.freeze({ encoding: 'utf8', shell: false, timeout: 600_000, maxBuffer: 16 * 1024 * 1024 })
+const TOOL_OPTIONS = Object.freeze({ encoding: 'utf8', shell: false, timeout: 1_200_000, maxBuffer: 16 * 1024 * 1024 })
 // 苹果公证排队偶尔要二三十分钟
 const NOTARY_OPTIONS = Object.freeze({ ...TOOL_OPTIONS, timeout: 3_600_000 })
 const NOTARY_PROFILE = /^[A-Za-z0-9_.-]{1,128}$/
@@ -176,7 +176,7 @@ export function createMacDmg(options, {
     // ditto 保留签名、扩展属性与资源分叉，避免复制后签名失效
     exec('/usr/bin/ditto', [app, path.join(staging, path.basename(app))], TOOL_OPTIONS)
     fsApi.symlinkSync('/Applications', path.join(staging, 'Applications'))
-    exec('/usr/bin/hdiutil', ['create', '-volname', VOLUME_NAME, '-srcfolder', staging, '-fs', 'HFS+', '-format', 'UDZO', '-imagekey', 'zlib-level=9', output], TOOL_OPTIONS)
+    exec('/usr/bin/hdiutil', ['create', '-volname', VOLUME_NAME, '-srcfolder', staging, '-fs', 'HFS+', '-format', 'ULMO', output], TOOL_OPTIONS)
     exec('/usr/bin/hdiutil', ['verify', output], TOOL_OPTIONS)
     if (signIdentity) {
       exec('/usr/bin/codesign', ['--sign', signIdentity, '--timestamp', output], TOOL_OPTIONS)

@@ -15,6 +15,7 @@ import type { LocalOcrPort } from '../ocr/paddle-ocr.js'
 import { FORMULA_LOW_CONFIDENCE, type FormulaOcrPort } from '../ocr/formula-ocr.js'
 import type { RegionSelectorPort } from '../../platform/region-capture.js'
 import type { ScreenRectangle } from '../screen-service.js'
+import type { ScreenRecorderPort, StartRecordingParams } from '../screen-recorder-service.js'
 import {
   buildMinimalValidPdf,
   captureScreenToPng,
@@ -58,6 +59,8 @@ export interface MediaOcrHostDeps extends HostSystemCommands {
   screenCapturePermission: (() => string) | undefined
   /** 收起调用方窗口；返回重新显示它的函数，窗口本来就不可见时返回 undefined */
   hideCallerWindow: ((caller: CallerIdentity | undefined) => (() => void) | undefined) | undefined
+  /** 原生 Electron 硬件录屏引擎（支持窗口、区域、指定屏幕、全屏与音视频混音） */
+  screenRecorder: ScreenRecorderPort | undefined
 }
 
 /**
@@ -237,6 +240,7 @@ export class MediaOcrHostPluginHandler {
   readonly #readClipboardImage: MediaOcrHostDeps['readClipboardImage']
   readonly #screenCapturePermission: MediaOcrHostDeps['screenCapturePermission']
   readonly #hideCallerWindow: MediaOcrHostDeps['hideCallerWindow']
+  readonly #screenRecorder: ScreenRecorderPort | undefined
   /** 同一时间只允许一次框选识别，重复触发直接拒绝 */
   #regionOcrActive = false
   readonly #activeRecordings = new Map<string, ActiveRecordingSession>()
@@ -260,13 +264,15 @@ export class MediaOcrHostPluginHandler {
     this.#readClipboardImage = deps.readClipboardImage
     this.#screenCapturePermission = deps.screenCapturePermission
     this.#hideCallerWindow = deps.hideCallerWindow
+    this.#screenRecorder = deps.screenRecorder
   }
 
   async stop(): Promise<void> {
-    // 宿主关闭时让 ffmpeg 正常收尾（直接结束进程会留下缺少文件尾、无法播放的视频）
+    // 宿主关闭时让 ffmpeg 与原生录屏引擎正常收尾（直接结束进程会留下缺少文件尾、无法播放的视频）
     const sessions = Array.from(this.#activeRecordings.values())
     await Promise.all([
       ...sessions.map((session) => this.#finalizeRecording(session, FFMPEG_SHUTDOWN_TIMEOUT_MS)),
+      this.#screenRecorder?.stop().catch((err) => console.warn('[MediaOcrHost] 停止原生录屏失败:', err)),
       this.#regionSelector?.stop().catch((err) => console.warn('[MediaOcrHost] 关闭框选遮罩失败:', err))
     ])
     this.#localOcr?.stop()
@@ -355,7 +361,7 @@ export class MediaOcrHostPluginHandler {
       ok: true,
       success: true,
       supportedLanguages: ['zh-Hans-CN', 'en-US', 'ja-JP', 'ko-KR'],
-      engine: process.platform === 'win32' ? (this.#localOcr ? 'PP-OCRv5' : 'Windows.Media.Ocr') : process.platform === 'darwin' ? 'Apple Vision' : 'Tesseract-CLI',
+      engine: process.platform === 'win32' ? ((this.#localOcr && (this.#localOcr.isReady?.() ?? true)) ? 'PP-OCRv5' : 'Windows.Media.Ocr') : process.platform === 'darwin' ? 'Apple Vision' : 'Tesseract-CLI',
       regionCapture: this.#captureScreenRegionDirect !== undefined || this.#regionSelector !== undefined
     }
   }
@@ -369,16 +375,21 @@ export class MediaOcrHostPluginHandler {
     if (!language) return { ok: false, success: false, errorCode: 'UNSUPPORTED_OCR_LANGUAGE', error: t('hostPlugin.media.unsupportedOcrLang', { lang: rawLang }) }
     if (process.platform === 'darwin') return await this.#recognizeOnMac(targetPath, language.vision, signal)
     if (process.platform === 'win32' && language.paddle && this.#localOcr) {
-      try {
-        const text = (await this.#localOcr.recognizeImage(targetPath, signal)).join('\n').trim()
-        if (signal?.aborted) return { ok: false, success: false, errorCode: 'CANCELLED', error: t('hostPlugin.media.ocrCancelled') }
-        if (!text) return { ok: false, success: false, empty: true, errorCode: 'OCR_NO_TEXT', error: t('hostPlugin.media.ocrNoText') }
-        return { ok: true, success: true, text, lines: text.split('\n'), engine: 'PP-OCRv5' }
-      } catch (err) {
-        if (signal?.aborted) return { ok: false, success: false, errorCode: 'CANCELLED', error: t('hostPlugin.media.ocrCancelled') }
-        // 本机识别失败（图片格式不支持、进程崩溃、超时）记下原因，改用系统识别
-        localOcrIssue = errorText(err)
-        console.warn('[MediaOcrHost] 本机文字识别失败，改用系统识别:', localOcrIssue)
+      if (this.#localOcr.isReady && !this.#localOcr.isReady()) {
+        // 模型未就绪时非阻塞触发后台按需下载，本次识别直接回退系统 WinRT OCR，不阻塞也不污染错误日志
+        this.#localOcr.triggerBackgroundDownload?.()
+      } else {
+        try {
+          const text = (await this.#localOcr.recognizeImage(targetPath, signal)).join('\n').trim()
+          if (signal?.aborted) return { ok: false, success: false, errorCode: 'CANCELLED', error: t('hostPlugin.media.ocrCancelled') }
+          if (!text) return { ok: false, success: false, empty: true, errorCode: 'OCR_NO_TEXT', error: t('hostPlugin.media.ocrNoText') }
+          return { ok: true, success: true, text, lines: text.split('\n'), engine: 'PP-OCRv5' }
+        } catch (err) {
+          if (signal?.aborted) return { ok: false, success: false, errorCode: 'CANCELLED', error: t('hostPlugin.media.ocrCancelled') }
+          // 本机识别失败（图片格式不支持、进程崩溃、超时、模型被删除）记下原因，改用系统识别
+          localOcrIssue = errorText(err)
+          console.warn('[MediaOcrHost] 本机文字识别失败，改用系统识别:', localOcrIssue)
+        }
       }
     }
     if (process.platform === 'win32') {
@@ -784,6 +795,71 @@ export class MediaOcrHostPluginHandler {
         outputPath: resolvedOutput,
         sizeBytes: frame.sizeBytes,
         sizeText: formatBytes(frame.sizeBytes)
+      }
+    }
+
+    if (this.#screenRecorder) {
+      if (lowerFn === 'listsources' || lowerFn === 'getsources') {
+        return this.#screenRecorder.listSources(signal)
+      }
+      if (lowerFn === 'listrecordings') {
+        const dir = typeof params.saveDir === 'string' && params.saveDir.trim() ? params.saveDir.trim() : undefined
+        return this.#screenRecorder.listRecordings(dir, (raw, c) => this.#ctx.authorizeOutputPath(raw, c), caller)
+      }
+      if (lowerFn === 'selectregion') {
+        return this.#screenRecorder.selectRegion(caller, signal)
+      }
+      if (lowerFn === 'pickwindow' || lowerFn === 'selectwindow') {
+        return this.#screenRecorder.pickWindow(caller, signal)
+      }
+      if (lowerFn === 'pauserecording' || lowerFn === 'pause') {
+        return this.#screenRecorder.pauseRecording()
+      }
+      if (lowerFn === 'resumerecording' || lowerFn === 'resume') {
+        return this.#screenRecorder.resumeRecording()
+      }
+      if (lowerFn === 'cancelrecording' || lowerFn === 'cancel') {
+        return this.#screenRecorder.cancelRecording()
+      }
+      if (lowerFn === 'stoprecording' || lowerFn === 'stop') {
+        const sessionId = String(params.sessionId ?? '').trim()
+        const legacyActive = sessionId
+          ? this.#activeRecordings.get(sessionId)
+          : Array.from(this.#activeRecordings.values())[0]
+        if (legacyActive) {
+          return this.#finalizeRecording(legacyActive, FFMPEG_STOP_TIMEOUT_MS)
+        }
+        return this.#screenRecorder.stopRecording(sessionId || undefined)
+      }
+      if (lowerFn === 'startrecording' || lowerFn === 'start') {
+        const rawOutputPath = typeof params.outputPath === 'string' ? params.outputPath.trim() : ''
+        if (!rawOutputPath.toLowerCase().endsWith('.png')) {
+          return this.#screenRecorder.startRecording(
+            params as unknown as StartRecordingParams,
+            (raw, c) => this.#ctx.authorizeOutputPath(raw, c),
+            caller,
+            signal
+          )
+        }
+      }
+      if (lowerFn === 'status' || lowerFn === 'getstatus') {
+        if (this.#activeRecordings.size > 0) {
+          return {
+            ok: true,
+            success: true,
+            recording: true,
+            paused: false,
+            state: 'recording',
+            sessions: Array.from(this.#activeRecordings.values()).map((s) => ({
+              id: s.id,
+              type: s.type,
+              outputPath: s.outputPath,
+              startedAt: s.startedAt,
+              fps: s.fps
+            }))
+          }
+        }
+        return this.#screenRecorder.getStatus()
       }
     }
 

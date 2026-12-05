@@ -82,7 +82,7 @@ describe('最低客户端版本（minAppVersion）', () => {
   })
 
   it('登记表的分平台版本号与 CAPABILITY_MIN_APP_VERSIONS 映射格式都合法', () => {
-    assert.equal(HOST_API_REQUIREMENTS.length, 49)
+    assert.equal(HOST_API_REQUIREMENTS.length, 50)
     for (const item of HOST_API_REQUIREMENTS) {
       assert.equal(typeof item.minAppVersion, 'object', item.api)
       for (const platform of ['windows', 'macos']) {
@@ -368,5 +368,25 @@ describe('最低客户端版本（minAppVersion）', () => {
     assert.equal(blockedCap.unsupported.length, 1)
     assert.equal(blockedCap.unsupported[0].platform, 'macos')
     assert.equal(blockedCap.unsupported[0].api, 'media.capture')
+  })
+
+  it('tool_media_capture_pause/resume 仅要求 Windows 1.3.2.0 并阻断 macOS', (t) => {
+    const dualTargets = [
+      { id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any' },
+      { id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any' }
+    ]
+    for (const method of ['tool_media_capture_pause', 'tool_media_capture_resume']) {
+      const dir = makePlugin({ 'dist/logic.js': `transport.call('${method}', { taskId: 't1' })` })
+      t.after(() => removeTempDir(dir))
+      const winOnly = resolvePluginTargetMinAppVersions(dir, { targets: [dualTargets[0]] })
+      assert.equal(winOnly.targets.windows.minAppVersion, '1.3.2.0', method)
+      assert.deepEqual(winOnly.unsupported, [], method)
+
+      const dualRes = resolvePluginTargetMinAppVersions(dir, { targets: dualTargets })
+      assert.equal(dualRes.targets.windows.minAppVersion, '1.3.2.0', method)
+      assert.equal(dualRes.unsupported.length, 1, method)
+      assert.equal(dualRes.unsupported[0].platform, 'macos', method)
+      assert.equal(dualRes.unsupported[0].api, 'tool_media_capture_pause_resume', method)
+    }
   })
 })

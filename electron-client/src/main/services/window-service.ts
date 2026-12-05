@@ -166,11 +166,20 @@ function tooltipHtml(text: string): string {
   </style></head><body>${escaped}</body></html>`
 }
 
-export function recordBarHtml(initialDuration = 0, locale?: SupportedLocale): string {
+export function recordBarHtml(
+  initialDuration = 0,
+  locale?: SupportedLocale,
+  options?: { paused?: boolean | undefined; countdown?: number | undefined }
+): string {
   const safeSeconds = Math.max(0, Math.floor(initialDuration))
+  const initialPaused = Boolean(options?.paused)
+  const initialCountdown = Math.max(0, Math.floor(options?.countdown ?? 0))
   const resolvedLocale = locale ?? getResolvedLocale()
   const titleText = escapeHtml(t('recordBar.title', undefined, resolvedLocale))
   const dragHandleTitle = escapeHtml(t('recordBar.dragHandle', undefined, resolvedLocale))
+  const pauseTooltip = escapeHtml(t('recordBar.pauseTooltip', undefined, resolvedLocale))
+  const resumeTooltip = escapeHtml(t('recordBar.resumeTooltip', undefined, resolvedLocale))
+  const countdownLabel = escapeHtml(t('recordBar.countdownLabel', undefined, resolvedLocale))
   const stopTooltip = escapeHtml(t('recordBar.stopTooltip', undefined, resolvedLocale))
   const stopButtonText = escapeHtml(t('recordBar.stopButton', undefined, resolvedLocale))
   const restoreTooltip = escapeHtml(t('recordBar.restoreTooltip', undefined, resolvedLocale))
@@ -215,6 +224,15 @@ export function recordBarHtml(initialDuration = 0, locale?: SupportedLocale): st
     box-shadow: 0 0 10px #ff4d4f;
     animation: recPulse 1.4s infinite ease-in-out;
   }
+  .rec-dot.paused {
+    background: #faad14;
+    box-shadow: 0 0 8px rgba(250, 173, 20, 0.65);
+    animation: none;
+  }
+  .rec-dot.countdown {
+    background: #40a9ff;
+    box-shadow: 0 0 8px rgba(64, 169, 255, 0.7);
+  }
   @keyframes recPulse {
     0%, 100% { opacity: 1; transform: scale(1); }
     50% { opacity: 0.3; transform: scale(0.8); }
@@ -222,6 +240,7 @@ export function recordBarHtml(initialDuration = 0, locale?: SupportedLocale): st
   .timer {
     font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
     font-size: 14px; font-weight: 600; color: #ffffff; letter-spacing: 0.8px;
+    white-space: nowrap;
   }
   .divider {
     width: 1px; height: 18px; background: rgba(255, 255, 255, 0.15); margin: 0 4px;
@@ -252,13 +271,18 @@ export function recordBarHtml(initialDuration = 0, locale?: SupportedLocale): st
   }
   .btn-icon {
     width: 30px; padding: 0;
-    color: rgba(255, 255, 255, 0.65);
+    color: rgba(255, 255, 255, 0.72);
     background: rgba(255, 255, 255, 0.08);
   }
   .btn-icon:hover {
     color: #fff;
     background: rgba(255, 255, 255, 0.18);
   }
+  .btn-icon.active {
+    color: #faad14;
+    background: rgba(250, 173, 20, 0.18);
+  }
+  .hidden { display: none !important; }
 </style>
 </head>
 <body>
@@ -266,10 +290,14 @@ export function recordBarHtml(initialDuration = 0, locale?: SupportedLocale): st
   <div class="drag-handle" title="${dragHandleTitle}">⋮⋮</div>
   <div class="indicator-group">
     <div class="rec-dot" id="dot"></div>
-    <div class="timer" id="timer">00:00:00</div>
+    <div class="timer" id="timer">00:00</div>
   </div>
   <div class="divider"></div>
   <div class="actions">
+    <button class="btn btn-icon" id="btn-pause" title="${pauseTooltip}">
+      <svg id="icon-pause" width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>
+      <svg id="icon-resume" class="hidden" width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>
+    </button>
     <button class="btn btn-stop" id="btn-stop" title="${stopTooltip}">
       <span class="stop-icon"></span>
       <span>${stopButtonText}</span>
@@ -284,7 +312,18 @@ export function recordBarHtml(initialDuration = 0, locale?: SupportedLocale): st
 </div>
 <script>
   let seconds = ${safeSeconds};
+  let paused = ${initialPaused ? 'true' : 'false'};
+  let countdown = ${initialCountdown};
+  const PAUSE_TIP = ${JSON.stringify(pauseTooltip)};
+  const RESUME_TIP = ${JSON.stringify(resumeTooltip)};
+  const COUNTDOWN_LABEL = ${JSON.stringify(countdownLabel)};
   const timerEl = document.getElementById('timer');
+  const dotEl = document.getElementById('dot');
+  const btnPause = document.getElementById('btn-pause');
+  const btnStop = document.getElementById('btn-stop');
+  const iconPause = document.getElementById('icon-pause');
+  const iconResume = document.getElementById('icon-resume');
+
   function formatTime(s) {
     const hrs = Math.floor(s / 3600);
     const mins = Math.floor((s % 3600) / 60);
@@ -292,23 +331,58 @@ export function recordBarHtml(initialDuration = 0, locale?: SupportedLocale): st
     const p = n => String(n).padStart(2, '0');
     return hrs > 0 ? (p(hrs) + ':' + p(mins) + ':' + p(secs)) : (p(mins) + ':' + p(secs));
   }
-  timerEl.textContent = formatTime(seconds);
-  setInterval(() => {
-    seconds++;
+
+  function render() {
+    if (countdown > 0) {
+      dotEl.className = 'rec-dot countdown';
+      timerEl.textContent = COUNTDOWN_LABEL + ' ' + countdown;
+      btnPause.classList.add('hidden');
+      btnStop.classList.add('hidden');
+      return;
+    }
+    btnPause.classList.remove('hidden');
+    btnStop.classList.remove('hidden');
     timerEl.textContent = formatTime(seconds);
+    if (paused) {
+      dotEl.className = 'rec-dot paused';
+      btnPause.classList.add('active');
+      btnPause.title = RESUME_TIP;
+      iconPause.classList.add('hidden');
+      iconResume.classList.remove('hidden');
+    } else {
+      dotEl.className = 'rec-dot';
+      btnPause.classList.remove('active');
+      btnPause.title = PAUSE_TIP;
+      iconPause.classList.remove('hidden');
+      iconResume.classList.add('hidden');
+    }
+  }
+
+  render();
+  setInterval(() => {
+    if (countdown > 0 || paused) return;
+    seconds++;
+    render();
   }, 1000);
 
   function sendAction(action) {
     document.title = 'action:' + action;
     try { location.href = 'action:' + action; } catch (e) {}
   }
-  document.getElementById('btn-stop').onclick = () => { sendAction('stop'); };
+  btnPause.onclick = () => { sendAction('pause-toggle'); };
+  btnStop.onclick = () => { sendAction('stop'); };
   document.getElementById('btn-restore').onclick = () => { sendAction('restore'); };
   document.getElementById('btn-cancel').onclick = () => { sendAction('cancel'); };
 
   window.updateDuration = (newSeconds) => {
-    seconds = newSeconds;
-    timerEl.textContent = formatTime(seconds);
+    seconds = Math.max(0, Math.floor(Number(newSeconds) || 0));
+    render();
+  };
+  window.updateRecorderState = (state) => {
+    if (state && typeof state.duration === 'number') seconds = Math.max(0, Math.floor(state.duration));
+    if (state && typeof state.paused === 'boolean') paused = state.paused;
+    if (state && typeof state.countdown === 'number') countdown = Math.max(0, Math.floor(state.countdown));
+    render();
   };
 </script>
 </body>
@@ -321,6 +395,12 @@ export class WindowService {
   #tooltipGeneration = 0
   #recordBar: BrowserWindow | null = null
   #recordBarOwnerId: number | null = null
+  #recordBarCallbacks: {
+    onStop: () => void
+    onPauseToggle: () => void
+    onCancel: () => void
+    onRestore: () => void
+  } | null = null
   readonly #registry: WindowRegistry | undefined
   readonly #createWindow: (options: Electron.BrowserWindowConstructorOptions) => BrowserWindow
   readonly #popoutWindows = new Map<string, BrowserWindow>()
@@ -802,6 +882,41 @@ export class WindowService {
     return { success: true }
   }
 
+  #createRecordBarWindow(bounds: Electron.Rectangle): BrowserWindow {
+    const recordBar = new BrowserWindow({
+      width: bounds.width,
+      height: bounds.height,
+      x: bounds.x,
+      y: bounds.y,
+      frame: false,
+      transparent: true,
+      resizable: false,
+      movable: true,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      show: false,
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true
+      }
+    })
+    recordBar.setAlwaysOnTop(true, 'screen-saver')
+    if (typeof recordBar.setContentProtection === 'function') {
+      recordBar.setContentProtection(true)
+    }
+    recordBar.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }))
+    recordBar.webContents.on('will-attach-webview', (event) => event.preventDefault())
+    recordBar.once('closed', () => {
+      if (this.#recordBar === recordBar) {
+        this.#recordBar = null
+        this.#recordBarOwnerId = null
+        this.#recordBarCallbacks = null
+      }
+    })
+    return recordBar
+  }
+
   async showRecordBar(
     params: { duration?: number; taskId?: string },
     caller: CallerIdentity
@@ -825,26 +940,7 @@ export class WindowService {
       height
     }, workArea)
 
-    const recordBar = new BrowserWindow({
-      width: bounds.width,
-      height: bounds.height,
-      x: bounds.x,
-      y: bounds.y,
-      frame: false,
-      transparent: true,
-      resizable: false,
-      movable: true,
-      alwaysOnTop: true,
-      skipTaskbar: true,
-      show: false,
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true
-      }
-    })
-
-    recordBar.setAlwaysOnTop(true, 'screen-saver')
+    const recordBar = this.#createRecordBarWindow(bounds)
 
     recordBar.webContents.on('will-navigate', (event, url) => {
       event.preventDefault()
@@ -853,21 +949,12 @@ export class WindowService {
         this.#handleRecordBarAction(action, owner)
       }
     })
-    recordBar.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }))
-    recordBar.webContents.on('will-attach-webview', (event) => event.preventDefault())
 
     recordBar.on('page-title-updated', (event, title) => {
       event.preventDefault()
       if (title.startsWith('action:')) {
         const action = title.slice('action:'.length)
         this.#handleRecordBarAction(action, owner)
-      }
-    })
-
-    recordBar.once('closed', () => {
-      if (this.#recordBar === recordBar) {
-        this.#recordBar = null
-        this.#recordBarOwnerId = null
       }
     })
 
@@ -906,9 +993,96 @@ export class WindowService {
         this.#recordBar.destroy()
         this.#recordBar = null
         this.#recordBarOwnerId = null
+        this.#recordBarCallbacks = null
       }
     }
     return { success: true }
+  }
+
+  async showForRecorder(
+    params: { duration?: number; paused?: boolean; countdown?: number; modeLabel?: string },
+    callbacks: { onStop: () => void; onPauseToggle: () => void; onCancel: () => void; onRestore: () => void }
+  ): Promise<void> {
+    this.hideForRecorder()
+    const point = typeof screen?.getCursorScreenPoint === 'function'
+      ? screen.getCursorScreenPoint()
+      : { x: 0, y: 0 }
+    const display = typeof screen?.getDisplayNearestPoint === 'function'
+      ? (screen.getDisplayNearestPoint(point) || (typeof screen?.getPrimaryDisplay === 'function' ? screen.getPrimaryDisplay() : undefined))
+      : undefined
+    const workArea = display?.workArea ?? { x: 0, y: 0, width: 1920, height: 1080 }
+    const width = 360
+    const height = 50
+    const bounds = clampBoundsToWorkArea({
+      x: workArea.x + Math.round((workArea.width - width) / 2),
+      y: workArea.y + workArea.height - height - 36,
+      width,
+      height
+    }, workArea)
+
+    const recordBar = this.#createRecordBarWindow(bounds)
+
+    const dispatchRecorderAction = (action: string) => {
+      const cb = this.#recordBarCallbacks
+      if (!cb) return
+      if (action === 'stop') cb.onStop()
+      else if (action === 'pause-toggle') cb.onPauseToggle()
+      else if (action === 'cancel') cb.onCancel()
+      else if (action === 'restore') cb.onRestore()
+    }
+
+    let lastActionAt = 0
+    let lastActionName = ''
+    const dedupDispatch = (action: string) => {
+      const now = Date.now()
+      if (action === lastActionName && now - lastActionAt < 180) return
+      lastActionName = action
+      lastActionAt = now
+      dispatchRecorderAction(action)
+    }
+
+    recordBar.webContents.on('will-navigate', (event, url) => {
+      event.preventDefault()
+      if (url.startsWith('action:')) {
+        dedupDispatch(url.slice('action:'.length))
+      }
+    })
+    recordBar.on('page-title-updated', (event, title) => {
+      event.preventDefault()
+      if (title.startsWith('action:')) {
+        dedupDispatch(title.slice('action:'.length))
+      }
+    })
+
+    this.#recordBar = recordBar
+    this.#recordBarOwnerId = null
+    this.#recordBarCallbacks = callbacks
+
+    const html = recordBarHtml(params.duration ?? 0, undefined, {
+      paused: params.paused,
+      countdown: params.countdown
+    })
+    await recordBar.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+    if (!recordBar.isDestroyed()) {
+      recordBar.showInactive()
+    }
+  }
+
+  updateForRecorder(params: { duration?: number; paused?: boolean; countdown?: number }): void {
+    if (this.#recordBar && !this.#recordBar.isDestroyed()) {
+      this.#recordBar.webContents
+        .executeJavaScript(`typeof window.updateRecorderState === 'function' && window.updateRecorderState(${JSON.stringify(params)})`)
+        .catch(() => undefined)
+    }
+  }
+
+  hideForRecorder(): void {
+    if (this.#recordBar && !this.#recordBar.isDestroyed()) {
+      this.#recordBar.destroy()
+    }
+    this.#recordBar = null
+    this.#recordBarOwnerId = null
+    this.#recordBarCallbacks = null
   }
 
   #handleRecordBarAction(action: string, owner: BrowserWindow): void {

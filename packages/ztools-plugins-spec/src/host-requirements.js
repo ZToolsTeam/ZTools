@@ -63,7 +63,13 @@ export const HOST_API_REQUIREMENTS = Object.freeze([
   Object.freeze({ api: 'clipboard_stack', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bclipboard_stack_(?:status|toggle_recording|list|push|pop_and_paste|remove|clear|set_order)\b/ }),
   Object.freeze({ api: 'translator_interactive', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\btranslator_(?:translate_selected|get_config|show_quick_popup)\b/ }),
   Object.freeze({ api: 'screenshots_thumbnail', minAppVersion: bothPlatforms('1.3.1.0'), pattern: /\bscreenshots_thumbnail\b/ }),
-  Object.freeze({ api: 'system_recycle_bin', minAppVersion: Object.freeze({ windows: '1.3.1.0', macos: null }), pattern: /\bsystem_(?:list_recycle_bin|restore_recycle_item)\b/ })
+  Object.freeze({ api: 'system_recycle_bin', minAppVersion: Object.freeze({ windows: '1.3.1.0', macos: null }), pattern: /\bsystem_(?:list_recycle_bin|restore_recycle_item)\b/ }),
+  // 注：仅使用 controls.interactive 而未直接调用 pause/resume 的插件，须在 plugin.json 显式声明 minAppVersion: "1.3.2.0"
+  Object.freeze({
+    api: 'tool_media_capture_pause_resume',
+    minAppVersion: Object.freeze({ windows: '1.3.2.0', macos: null }),
+    pattern: /\btool_media_capture_(?:pause|resume)\b/
+  })
 ])
 
 /**

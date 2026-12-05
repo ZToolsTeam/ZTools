@@ -1,5 +1,4 @@
 import { RecentProjectsService } from '../services/recent-projects-service.js'
-import { extractDirectoryScanTarget } from '../services/file-search-query.js'
 import { StartupManagerService } from '../services/startup-manager-service.js'
 import { StartupBackupStore } from '../services/startup-backups.js'
 import { MacStartupWriter, macStartupHelperPath } from '../services/startup-writer.js'
@@ -37,14 +36,20 @@ import { SystemFontProvider, macFontHelperPath } from '../services/font-provider
 import { createMacOcrPorts } from '../platform/macos/mac-ocr.js'
 import { captureRegionPng, createRegionSelector } from '../platform/region-capture.js'
 import { createLocalOcr, paddleOcrModelDirectory } from '../services/ocr/paddle-ocr.js'
+import { PADDLE_OCR_MODEL } from '../services/ocr/paddle-ocr-protocol.js'
 import { createFormulaOcr, type FormulaOcrPort } from '../services/ocr/formula-ocr.js'
 import { FormulaModelStore } from '../services/ocr/formula-model-store.js'
 import { FORMULA_MODEL } from '../services/ocr/formula-ocr-protocol.js'
 import type { FormulaOcrRequest } from '../../contracts/formula-ocr.js'
 import type { ScreenRectangle } from '../services/screen-service.js'
+import { ScreenRecorderService } from '../services/screen-recorder-service.js'
+import { DesktopWindowPicker } from '../platform/window-picker.js'
+import { resolveHostSystemCommands } from '../services/host-plugins/shared-utils.js'
 import { MacRegionSelection } from '../platform/macos/region-selection.js'
 import { CrossPlatformScreenColorPicker } from '../platform/screen-color-picker.js'
 import { InteractiveScreenCapture, type AnnotationToolId } from '../platform/screen-capture-overlay.js'
+import { InteractiveScreenRecordOverlay } from '../platform/screen-record-overlay.js'
+import { prepareWin32WindowRecordTarget } from '../platform/windows/window-record-target.js'
 import { PinnedImageWindowManager, type PinnedImageOcrResult } from '../platform/pinned-image-window.js'
 import {
   InteractiveSelectionCoordinator,
@@ -257,6 +262,7 @@ import {
 } from '../services/file-system-service.js'
 import { PersistedPathGrantStore } from '../services/persisted-path-grant-store.js'
 import { expandHomeDir } from '../platform/macos/file-indexer.js'
+import { extractDirectoryScanTarget } from '../services/file-search-query.js'
 import type { SearchFilesResult } from '../services/sidecar-manager.js'
 import { prefetchMacosApplicationIcons, readMacosApplicationIconCached } from '../platform/macos/application-icon.js'
 import { prefetchWindowsApplicationIcons, readWindowsIconCached } from '../platform/windows/application-icon.js'
@@ -384,7 +390,7 @@ export async function grantSearchResultsForCaller(
   for (const subdir of Array.isArray(result?.subdirs) ? result.subdirs : []) {
     if (typeof subdir?.path === 'string') entries.push({ path: subdir.path, isDir: true })
   }
-  const scanDir = extractDirectoryScanTarget(query)
+  const scanDir = extractDirectoryScanTarget(String(query ?? '')) ?? ''
   if (!scanDir) {
     await grantResultsForCaller(files, caller, entries, 'search')
     return
@@ -708,10 +714,13 @@ type RouterAppAdapter = Pick<
 
 import {
   hideOverlayCallerWindowForCaller,
+  isLauncherCaller,
   type OverlayLauncherWindowAdapter
 } from './overlay-caller-window.js'
 export {
   hideOverlayCallerWindowForCaller,
+  isLauncherCaller,
+  type HideOverlayCallerWindowOptions,
   type OverlayCallerWindowLike,
   type OverlayLauncherWindowAdapter
 } from './overlay-caller-window.js'
@@ -1092,6 +1101,7 @@ export class IpcRouter {
   readonly #removeToolRuntimeListener: () => void
   readonly #screenColorPicker: CrossPlatformScreenColorPicker | undefined
   readonly #screenCapture: InteractiveScreenCapture | undefined
+  readonly #screenRecordOverlay: InteractiveScreenRecordOverlay | undefined
   readonly #pinnedImages: PinnedImageWindowManager
   readonly #hudOverlay: HudOverlayController
   readonly #translatePopup: QuickTranslatePopupController
@@ -1540,6 +1550,9 @@ export class IpcRouter {
     const sharedScreenCapture = process.platform === 'darwin' || process.platform === 'win32'
       ? constructionScope.own(new InteractiveScreenCapture(overlayPreloadPath), cap => cap.stop())
       : undefined
+    const sharedScreenRecordOverlay = process.platform === 'darwin' || process.platform === 'win32'
+      ? constructionScope.own(new InteractiveScreenRecordOverlay(overlayPreloadPath), overlay => overlay.stop())
+      : undefined
     const sharedHudOverlay = constructionScope.own(new HudOverlayController(overlayPreloadPath), hud => hud.stop())
     const sharedSelectionCoordinator = constructionScope.own(
       new InteractiveSelectionCoordinator(),
@@ -1547,6 +1560,7 @@ export class IpcRouter {
     )
     this.#screenColorPicker = sharedColorPicker
     this.#screenCapture = sharedScreenCapture
+    this.#screenRecordOverlay = sharedScreenRecordOverlay
     this.#hudOverlay = sharedHudOverlay
     const hideOverlayCallerWindow = (caller: CallerIdentity | undefined) =>
       hideOverlayCallerWindowForCaller(caller, {
@@ -1554,6 +1568,14 @@ export class IpcRouter {
         fromWebContents: (contents) => BrowserWindow.fromWebContents(contents),
         ...(options.launcherWindow ? { launcherWindow: options.launcherWindow } : {})
       })
+    const hostSysCommands = resolveHostSystemCommands()
+    const screenRecorder = new ScreenRecorderService({
+      regionSelector: sharedRegionSelector,
+      windowPicker: process.platform === 'win32' ? new DesktopWindowPicker({ runCommand: hostSysCommands.runCommand }) : undefined,
+      hideCallerWindow: hideOverlayCallerWindow,
+      recordBar: windows,
+      runCommand: hostSysCommands.runCommand
+    })
     const execFileAsync = promisify(execFile)
     const sharedTranslatePopup = constructionScope.own(new QuickTranslatePopupController(overlayPreloadPath, {
       onCopied: () => {
@@ -1566,7 +1588,6 @@ export class IpcRouter {
       }
     }), popup => popup.stop())
     this.#translatePopup = sharedTranslatePopup
-
     this.#builtinPluginHost = constructionScope.own(
       new BuiltinPluginHostService({
         dataRoot: services.dataRoot,
@@ -1574,6 +1595,7 @@ export class IpcRouter {
         shellService: shell,
         mediaOcr: {
           formulaOcr,
+          screenRecorder,
           readClipboardImage: () => {
             const image = electronClipboard.readImage()
             return image.isEmpty() ? undefined : image.toPNG()
@@ -1614,7 +1636,12 @@ export class IpcRouter {
           ...(process.platform === 'win32'
             ? {
                 localOcr: createLocalOcr({
-                  modelDirectory: paddleOcrModelDirectory(mainApp.isPackaged, process.resourcesPath),
+                  store: new FormulaModelStore({
+                    directory: path.join(services.dataRoot, 'Models', PADDLE_OCR_MODEL.id),
+                    model: PADDLE_OCR_MODEL,
+                    fetch: (url, init) => electronNet.fetch(url, { signal: init.signal, cache: 'no-store' })
+                  }),
+                  ...(!mainApp.isPackaged ? { modelDirectory: paddleOcrModelDirectory(false, process.resourcesPath) } : {}),
                   createImageFromPath: imagePath => nativeImage.createFromPath(imagePath),
                   forkUtilityProcess: (modulePath, args, options) => utilityProcess.fork(modulePath, args, options)
                 }),
@@ -1918,7 +1945,66 @@ export class IpcRouter {
         },
         onAnalyticsEvent: (eventName, payload) => {
           services.analytics.reportHost(eventName, payload.toolId, payload)
-        }
+        },
+        ...(sharedScreenRecordOverlay
+          ? {
+              mediaCaptureUi: {
+                openRecordOverlay: (overlayOptions, overlayHandlers, overlaySignal) =>
+                  sharedScreenRecordOverlay.openRecordOverlay(overlayOptions, overlayHandlers, overlaySignal),
+                hideCallerWindow: (caller, hideOptions) =>
+                  hideOverlayCallerWindowForCaller(
+                    caller,
+                    {
+                      getWebContents: (webContentsId) => registry.getWebContents(webContentsId),
+                      fromWebContents: (contents) => BrowserWindow.fromWebContents(contents),
+                      ...(options.launcherWindow ? { launcherWindow: options.launcherWindow } : {})
+                    },
+                    { respectManualShow: hideOptions?.respectManualShow ?? true }
+                  ),
+                isLauncherCaller: (caller) => isLauncherCaller(caller, options.launcherWindow),
+                registerHotkeys: (hotkeyHandlers) => {
+                  const registered: string[] = []
+                  const bindings: Array<{ readonly accelerator: string; readonly handler: () => void }> = [
+                    { accelerator: 'CommandOrControl+Alt+P', handler: hotkeyHandlers.onPauseToggle },
+                    { accelerator: 'CommandOrControl+Alt+S', handler: hotkeyHandlers.onFinish }
+                  ]
+                  for (const binding of bindings) {
+                    try {
+                      if (globalShortcut.isRegistered(binding.accelerator)) {
+                        continue
+                      }
+                      const ok = globalShortcut.register(binding.accelerator, () => {
+                        try {
+                          binding.handler()
+                        } catch (error) {
+                          console.warn('执行录制临时全局热键回调失败', binding.accelerator, error)
+                        }
+                      })
+                      if (ok) {
+                        registered.push(binding.accelerator)
+                      }
+                    } catch (error) {
+                      console.warn('注册录制临时全局热键失败，已静默跳过', binding.accelerator, error)
+                    }
+                  }
+                  let disposed = false
+                  return () => {
+                    if (disposed) return
+                    disposed = true
+                    for (const accelerator of registered) {
+                      try {
+                        globalShortcut.unregister(accelerator)
+                      } catch (error) {
+                        console.warn('注销录制临时全局热键失败', accelerator, error)
+                      }
+                    }
+                  }
+                },
+                prepareWindowTarget: (sourceId, signal) => prepareWin32WindowRecordTarget(sourceId, signal),
+                getLocale: () => getResolvedLocale()
+              }
+            }
+          : {})
       }),
       (runtime) => runtime.stop()
     )
@@ -2867,6 +2953,24 @@ export class IpcRouter {
       },
       async dllplugin_call(params, caller, signal) {
         const input = params as DllPluginCallParams
+        // 屏幕录制插件统一由宿主原生 ScreenRecorderService 驱动（支持窗口/区域/多屏/音视频混音）
+        if (builtinPluginHost.normalizePluginName(input.plugin) === 'RecordPlugin') {
+          const fnLower = String(input.func ?? '').trim().toLowerCase()
+          const nativeRecordFns = new Set([
+            'listsources', 'getsources', 'listrecordings', 'selectregion',
+            'pickwindow', 'selectwindow',
+            'startrecording', 'start', 'pauserecording', 'pause',
+            'resumerecording', 'resume', 'stoprecording', 'stop',
+            'cancelrecording', 'cancel', 'status', 'getstatus'
+          ])
+          if (nativeRecordFns.has(fnLower)) {
+            if (!isBuiltinPluginFallbackAllowed(caller, input.plugin, name => builtinPluginHost.normalizePluginName(name))) {
+              throw new ZToolsError(errorCodes.permissionDenied, 'Plugins can only access their own recording capability')
+            }
+            const hostResult = await builtinPluginHost.handlePluginCall('RecordPlugin', input.func, input.params ?? {}, signal, caller)
+            return { ...(hostResult as Record<string, unknown>), data: hostResult }
+          }
+        }
         // 查看器的结构化只读操作属于宿主；SQLitePlugin 公共 DLL 使用另一套原生协议。
         if (builtinPluginHost.normalizePluginName(input.plugin) === 'SqlitePlugin' &&
             (input.func === 'inspectWorkspace' || input.func === 'executeQuery')) {
@@ -4717,9 +4821,10 @@ export class IpcRouter {
           input.action === 'discover' ? 'discoverSources' : 'validateCustomDir',
           input.action === 'discover' ? { customDirs: input.customDirs } : { dirPath: input.dirPath }, signal, caller)
         if (input.action === 'discover' && result && typeof result === 'object' && Array.isArray((result as { sources?: unknown[] }).sources)) {
+          // 安全红线：仅对宿主自动发现的标准目录（channel !== 'custom'）签发只读授权，严禁对入参 customDirs 白嫖授权
           const sourceEntries: ResultGrantEntry[] = []
-          for (const src of (result as { sources: Array<{ path?: unknown }> }).sources) {
-            if (typeof src?.path === 'string' && src.path.trim()) {
+          for (const src of (result as { sources: Array<{ path?: unknown; channel?: unknown }> }).sources) {
+            if (typeof src?.path === 'string' && src.path.trim() && src.channel !== 'custom') {
               sourceEntries.push({ path: src.path.trim(), isDir: true })
             }
           }
@@ -5168,6 +5273,7 @@ export class IpcRouter {
         () => this.#removeToolRuntimeListener(),
         () => this.#screenColorPicker?.stop(),
         () => this.#screenCapture?.stop(),
+        () => this.#screenRecordOverlay?.stop(),
         () => this.#pinnedImages.stop(),
         () => this.#hudOverlay.stop(),
         () => this.#translatePopup.stop(),

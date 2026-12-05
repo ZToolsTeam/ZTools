@@ -296,6 +296,59 @@ export const HIDDEN_BUNDLED_CONFIG_KEY = 'plugins.hidden_bundled'
 export const BUNDLED_VISIBILITY_SIGNAL = 'ztools_bundled_visibility_changed'
 const CATALOG_SNAPSHOT_KEY = 'plugins.catalog_snapshot'
 const CATALOG_SNAPSHOT_FILE = 'catalog_snapshot.json'
+// 与主进程 config_set 契约一致：value 字符串长度上限 512 KiB（electron-client/src/contracts/method-params.ts）
+export const CATALOG_SNAPSHOT_MAX_CHARS = 512 * 1024
+// 客户端不消费的大体积字段：插件说明文档 readme（含各语言）与发布审核元数据，写快照前剔除
+const CATALOG_SNAPSHOT_DROPPED_FIELDS = ['readme', 'twoManReview']
+const CATALOG_SNAPSHOT_DROPPED_I18N_FIELDS = ['readme']
+
+function omitFields(source, fields) {
+  const result = { ...source }
+  for (const key of fields) delete result[key]
+  return result
+}
+
+/**
+ * 精简目录快照条目：只剔除客户端不读取的大字段，其余字段（安装校验、截图、多语言名称/描述/命令等）原样保留，
+ * 读回后仍走 StoreCatalogManager 的同一套归一化流程。
+ * @param {unknown} list
+ * @returns {Array<object>}
+ */
+export function compactCatalogSnapshot(list) {
+  if (!Array.isArray(list)) return []
+  const result = []
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const entry = omitFields(item, CATALOG_SNAPSHOT_DROPPED_FIELDS)
+    if (entry.i18n && typeof entry.i18n === 'object' && !Array.isArray(entry.i18n)) {
+      const i18n = {}
+      for (const [locale, localized] of Object.entries(entry.i18n)) {
+        i18n[locale] =
+          localized && typeof localized === 'object' && !Array.isArray(localized)
+            ? omitFields(localized, CATALOG_SNAPSHOT_DROPPED_I18N_FIELDS)
+            : localized
+      }
+      entry.i18n = i18n
+    }
+    result.push(entry)
+  }
+  return result
+}
+
+/**
+ * 序列化目录快照；精简后仍超过 config_set 上限时直接抛错，由调用方记录告警，不再把超长值发给主进程。
+ * @param {unknown} list
+ * @returns {string}
+ */
+export function serializeCatalogSnapshot(list) {
+  const serialized = JSON.stringify(compactCatalogSnapshot(list))
+  if (serialized.length > CATALOG_SNAPSHOT_MAX_CHARS) {
+    throw new Error(
+      `catalog snapshot too large: ${serialized.length} > ${CATALOG_SNAPSHOT_MAX_CHARS}`
+    )
+  }
+  return serialized
+}
 
 function parseCatalogSnapshot(raw) {
   if (Array.isArray(raw)) return raw.length > 0 ? raw : null
@@ -740,7 +793,7 @@ export const usePluginsStore = defineStore('plugins', {
             if (window.ztools?.config) {
               await window.ztools.config.set(
                 CATALOG_SNAPSHOT_KEY,
-                JSON.stringify(data),
+                serializeCatalogSnapshot(data),
                 false,
                 CATALOG_SNAPSHOT_FILE
               )

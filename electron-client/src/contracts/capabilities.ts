@@ -453,6 +453,8 @@ export const methodCapabilities = {
   tool_media_capture_sources: ['main', 'plugin'],
   tool_media_capture_start: ['main', 'plugin'],
   tool_media_capture_stop: ['main', 'plugin'],
+  tool_media_capture_pause: ['main', 'plugin'],
+  tool_media_capture_resume: ['main', 'plugin'],
   tool_media_capture_status: ['main', 'plugin'],
   tool_download_stream_probe: ['main', 'plugin'],
   tool_download_stream_run: ['main', 'plugin'],

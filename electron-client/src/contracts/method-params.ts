@@ -3281,10 +3281,16 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
         'includeSystemAudio',
         'includeMicrophone',
         'showCursor',
-        'region'
+        'region',
+        'controls'
       ])
       return
     case 'tool_media_capture_stop':
+      rejectUnknownKeys(params, ['taskId'])
+      requireString(params, 'taskId', { min: 1, max: 128 })
+      return
+    case 'tool_media_capture_pause':
+    case 'tool_media_capture_resume':
       rejectUnknownKeys(params, ['taskId'])
       requireString(params, 'taskId', { min: 1, max: 128 })
       return

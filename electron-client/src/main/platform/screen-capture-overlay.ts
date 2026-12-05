@@ -168,7 +168,7 @@ function observeDisplayChanges(source: ScreenEventSource, listener: () => void):
  * 抓取全部显示器的原始物理分辨率冻结快照（跨 Windows Per-Monitor DPI 与 macOS Retina）。
  * 主进程保留 NativeImage 供无标注直裁，同时编码 pngBytes 下发给覆盖窗显示。
  */
-async function captureAllDisplaySnapshots(): Promise<CaptureDisplaySnapshot[]> {
+export async function captureAllDisplaySnapshots(): Promise<CaptureDisplaySnapshot[]> {
   const displays = screen.getAllDisplays()
   if (!displays.length) {
     throw failed(t('screenCapture.error.noDisplay'), 'screenCapture.error.noDisplay')
