@@ -43,10 +43,8 @@ import { RcButton, RcSelect } from '@/components/base'
 import PluginHotkeyModal from '@/components/PluginHotkeyModal.vue'
 import PluginFeatureHotkeyModal from '@/components/PluginFeatureHotkeyModal.vue'
 import { useNavStore } from '@/stores/nav'
-import { usePluginsStore } from '@/stores/plugins'
 import {
   PLUGIN_FEATURE_HOTKEY_QUERY_KEY,
-  buildPluginFeatureHotkeyItems,
   getPluginFeatureHotkeyItemByTrigger,
   isDeprecatedPluginFeatureHotkeyItem
 } from '@/utils/pluginFeatureHotkeys'
@@ -169,7 +167,6 @@ const activeTabLabel = computed(
   () => settingsTabOptions.value.find((item) => item.value === activeTab.value)?.label || t('settings.tabs.general')
 )
 
-const pluginsStore = usePluginsStore()
 // 启动快捷键弹窗引用
 const pluginHotkeyModalRef = ref(null)
 const pluginFeatureHotkeyModalRef = ref(null)
@@ -181,8 +178,6 @@ const pluginHotkeyCount = ref(0)
 const pluginFeatureHotkeyCount = ref(0)
 // 启动快捷键映射缓存（仅用于设置页展示已配置数量）
 const pluginHotkeyMapCache = ref({})
-// 最近一次拉取的原始触发器列表（供已安装插件集合变动时无额外 IPC 重算功能快捷键数量）
-const latestFeatureTriggers = ref([])
 
 const settings = reactive({
   autostart: false,
@@ -795,22 +790,6 @@ async function loadPluginHotkeyCount(prefetchedTriggers) {
   }
 }
 
-function recalculatePluginFeatureHotkeyCount(triggers) {
-  if (!Array.isArray(triggers)) return
-  const visibleItems = buildPluginFeatureHotkeyItems(pluginsStore.installedPlugins)
-  const visibleItemIds = new Set(visibleItems.map((item) => item.id))
-  let count = 0
-
-  for (const trigger of triggers) {
-    const item = getPluginFeatureHotkeyItemByTrigger(trigger, visibleItems)
-    if (item && !isDeprecatedPluginFeatureHotkeyItem(item) && visibleItemIds.has(item.id)) {
-      count += 1
-    }
-  }
-
-  pluginFeatureHotkeyCount.value = count
-}
-
 async function loadPluginFeatureHotkeyCount(prefetchedTriggers) {
   try {
     let triggers = prefetchedTriggers
@@ -821,22 +800,20 @@ async function loadPluginFeatureHotkeyCount(prefetchedTriggers) {
       triggers = result?.data || result || []
     }
     if (!Array.isArray(triggers)) return
-    latestFeatureTriggers.value = triggers
-    recalculatePluginFeatureHotkeyCount(triggers)
+    let count = 0
+
+    for (const trigger of triggers) {
+      const item = getPluginFeatureHotkeyItemByTrigger(trigger)
+      if (item && !isDeprecatedPluginFeatureHotkeyItem(item)) {
+        count += 1
+      }
+    }
+
+    pluginFeatureHotkeyCount.value = count
   } catch (e) {
     console.warn('[AdvancedSettings] 加载功能快捷键数量失败:', e)
   }
 }
-
-watch(
-  () => (pluginsStore.installedPlugins || []).map((p) => String(p?.pluginId || p?.id || '').toLowerCase()).join('|'),
-  () => {
-    if (isUnmounted || !isPageActive.value || !hasCompletedInitialMount) return
-    if (latestFeatureTriggers.value.length > 0) {
-      recalculatePluginFeatureHotkeyCount(latestFeatureTriggers.value)
-    }
-  }
-)
 
 /** 打开插件快捷键弹窗；支持传入 pluginId 自动筛选定位目标插件 */
 function openPluginHotkeyModal(pluginId = '') {

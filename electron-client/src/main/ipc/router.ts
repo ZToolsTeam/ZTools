@@ -1,4 +1,5 @@
 import { RecentProjectsService } from '../services/recent-projects-service.js'
+import { extractDirectoryScanTarget } from '../services/file-search-query.js'
 import { StartupManagerService } from '../services/startup-manager-service.js'
 import { StartupBackupStore } from '../services/startup-backups.js'
 import { MacStartupWriter, macStartupHelperPath } from '../services/startup-writer.js'
@@ -36,29 +37,12 @@ import { SystemFontProvider, macFontHelperPath } from '../services/font-provider
 import { createMacOcrPorts } from '../platform/macos/mac-ocr.js'
 import { captureRegionPng, createRegionSelector } from '../platform/region-capture.js'
 import { createLocalOcr, paddleOcrModelDirectory } from '../services/ocr/paddle-ocr.js'
-import { PADDLE_OCR_MODEL } from '../services/ocr/paddle-ocr-protocol.js'
 import { createFormulaOcr, type FormulaOcrPort } from '../services/ocr/formula-ocr.js'
 import { FormulaModelStore } from '../services/ocr/formula-model-store.js'
 import { FORMULA_MODEL } from '../services/ocr/formula-ocr-protocol.js'
 import type { FormulaOcrRequest } from '../../contracts/formula-ocr.js'
 import type { ScreenRectangle } from '../services/screen-service.js'
-import { ScreenRecorderService } from '../services/screen-recorder-service.js'
-import { DesktopWindowPicker } from '../platform/window-picker.js'
-import { resolveHostSystemCommands } from '../services/host-plugins/shared-utils.js'
 import { MacRegionSelection } from '../platform/macos/region-selection.js'
-import { CrossPlatformScreenColorPicker } from '../platform/screen-color-picker.js'
-import { InteractiveScreenCapture, type AnnotationToolId } from '../platform/screen-capture-overlay.js'
-import { InteractiveScreenRecordOverlay } from '../platform/screen-record-overlay.js'
-import { prepareWin32WindowRecordTarget } from '../platform/windows/window-record-target.js'
-import { PinnedImageWindowManager, type PinnedImageOcrResult } from '../platform/pinned-image-window.js'
-import {
-  InteractiveSelectionCoordinator,
-  waitForExternalSelectionGesture
-} from '../platform/selection-gesture-waiter.js'
-import { HudOverlayController } from '../windows/hud-overlay.js'
-import { QuickTranslatePopupController } from '../windows/quick-translate-popup.js'
-import { execFile, spawn } from 'node:child_process'
-import { promisify } from 'node:util'
 import { MacVisionRunner } from '../platform/macos/vision-runner.js'
 import { MediaMetadataService } from '../services/media-metadata-service.js'
 import { OfficeDocumentService } from '../services/office-document-service.js'
@@ -90,10 +74,9 @@ import {
   type IpcMainInvokeEvent
 } from 'electron'
 import { FILE_DROP_CHANNEL, FILE_PASTE_CHANNEL, FileDropService } from '../services/file-drop-service.js'
-import { randomBytes } from 'node:crypto'
 import os from 'node:os'
 import fs from 'node:fs'
-import { readFile, unlink, writeFile } from 'node:fs/promises'
+import { writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   canCall,
@@ -196,8 +179,6 @@ import {
   type SystemDarkModeParams,
   type SystemAutostartParams,
   type SystemDiskUsageParams,
-  type SystemListRecycleBinParams,
-  type SystemRestoreRecycleItemParams,
   type SystemFileIconParams,
   type SystemSearchFilesParams,
   type SystemForceParams,
@@ -260,12 +241,9 @@ import {
   type ResultGrantOptions,
   type ResultGrantSource
 } from '../services/file-system-service.js'
-import { PersistedPathGrantStore } from '../services/persisted-path-grant-store.js'
 import { expandHomeDir } from '../platform/macos/file-indexer.js'
-import { extractDirectoryScanTarget } from '../services/file-search-query.js'
 import type { SearchFilesResult } from '../services/sidecar-manager.js'
 import { prefetchMacosApplicationIcons, readMacosApplicationIconCached } from '../platform/macos/application-icon.js'
-import { prefetchWindowsApplicationIcons, readWindowsIconCached } from '../platform/windows/application-icon.js'
 import { ClipboardService } from '../services/clipboard-service.js'
 import { DatabaseService } from '../services/database-service.js'
 import { electronCredentialProtection } from '../platform/electron-credential-protection.js'
@@ -313,7 +291,6 @@ import { RuntimeCapabilityRequestCancellationService } from '../services/runtime
 import { LoginItemConfigService } from '../services/login-item-config-service.js'
 import type { MacosLoginItemAdapter } from '../platform/macos/login-item.js'
 import { SystemService } from '../services/system-service.js'
-import { RecycleBinService } from '../services/recycle-bin-service.js'
 import {
   TriggerService,
   type KeyboardDoubleTapAdapter,
@@ -390,7 +367,7 @@ export async function grantSearchResultsForCaller(
   for (const subdir of Array.isArray(result?.subdirs) ? result.subdirs : []) {
     if (typeof subdir?.path === 'string') entries.push({ path: subdir.path, isDir: true })
   }
-  const scanDir = extractDirectoryScanTarget(String(query ?? '')) ?? ''
+  const scanDir = extractDirectoryScanTarget(query)
   if (!scanDir) {
     await grantResultsForCaller(files, caller, entries, 'search')
     return
@@ -412,247 +389,6 @@ export async function grantProcessPathsForCaller(
     if (typeof value === 'string' && value !== '') entries.push({ path: value, isDir: false })
   }
   await grantResultsForCaller(files, caller, entries, 'process')
-}
-
-const RESULT_FILE_PATH_KEYS = new Set([
-  'outputPath',
-  'savedPath',
-  'filePath',
-  'outputFile',
-  'archivePath',
-  'tempFile',
-  'targetPath'
-])
-const RESULT_DIR_PATH_KEYS = new Set(['outputDir', 'targetDir', 'extractedDir', 'destinationDir'])
-const RESULT_FILE_ARRAY_KEYS = new Set(['outputPaths', 'outputFiles', 'generatedFiles'])
-const RESULT_OBJECT_ARRAY_KEYS = new Set(['files', 'outputs', 'items', 'artifacts', 'entries', 'results'])
-
-/**
- * 从工具原语 / DLL 插件标准返回值中按白名单键名提取已落盘的绝对路径。
- * 限制递归深度避免异常嵌套结构开销，只提取绝对路径，具体存在性与符号链接检查交由 FileSystemService.grantResultPaths 统一把关。
- */
-export function extractGeneratedResultPaths(payload: unknown, depth = 0): ResultGrantEntry[] {
-  if (!payload || typeof payload !== 'object' || depth > 4) return []
-  const entries: ResultGrantEntry[] = []
-  const push = (value: unknown, isDir: boolean): void => {
-    if (typeof value === 'string') {
-      const trimmed = value.trim()
-      if (trimmed && path.isAbsolute(trimmed)) {
-        entries.push({ path: trimmed, isDir })
-      }
-    }
-  }
-  if (Array.isArray(payload)) {
-    for (const item of payload) {
-      if (typeof item === 'string') {
-        push(item, false)
-      } else if (item && typeof item === 'object') {
-        entries.push(...extractGeneratedResultPaths(item, depth + 1))
-      }
-    }
-    return entries
-  }
-  const rec = payload as Record<string, unknown>
-  for (const [key, value] of Object.entries(rec)) {
-    if (RESULT_FILE_PATH_KEYS.has(key)) {
-      push(value, false)
-    } else if (RESULT_DIR_PATH_KEYS.has(key)) {
-      push(value, true)
-    } else if (RESULT_FILE_ARRAY_KEYS.has(key) && Array.isArray(value)) {
-      for (const item of value) push(item, false)
-    } else if (RESULT_OBJECT_ARRAY_KEYS.has(key) && Array.isArray(value)) {
-      for (const item of value) {
-        if (item && typeof item === 'object') {
-          const itemRec = item as Record<string, unknown>
-          const itemIsDir = itemRec.isDir === true || itemRec.isDirectory === true
-          if (typeof itemRec.path === 'string') push(itemRec.path, itemIsDir)
-          entries.push(...extractGeneratedResultPaths(itemRec, depth + 1))
-        }
-      }
-    } else if (key === 'data' && value && typeof value === 'object') {
-      entries.push(...extractGeneratedResultPaths(value, depth + 1))
-    }
-  }
-  return entries
-}
-
-/** 统一包装 ToolRuntimeRegistry 派生的 14 个 tool_* 处理器：成功产出磁盘路径时自动签发 'tool-output' 结果授权 */
-function wrapToolRuntimeHandlersWithResultGrants<
-  T extends Record<string, (params: unknown, caller: CallerIdentity, signal: AbortSignal) => Promise<unknown>>
->(handlers: T, files: FileSystemService): T {
-  const wrapped: Record<string, (params: unknown, caller: CallerIdentity, signal: AbortSignal) => Promise<unknown>> = {}
-  for (const [method, handler] of Object.entries(handlers)) {
-    wrapped[method] = async (params, caller, signal) => {
-      const result = await handler(params, caller, signal)
-      if (caller.type === 'main' && result && typeof result === 'object') {
-        const entries = extractGeneratedResultPaths(result)
-        if (entries.length > 0) {
-          await grantResultsForCaller(files, caller, entries, 'tool-output')
-        }
-      }
-      return result
-    }
-  }
-  return wrapped as T
-}
-
-/** 为原生 DLL 或 BuiltinPluginHostService 产出的路径/扫描目录签发受控结果授权 */
-async function grantDllCallResultsForCaller(
-  pluginName: string,
-  funcName: string,
-  result: unknown,
-  caller: CallerIdentity,
-  files: FileSystemService
-): Promise<void> {
-  if (caller.type !== 'main' || !result || typeof result !== 'object') return
-  const normalizedPlugin = pluginName.trim().toLowerCase()
-  const normalizedFunc = funcName.trim().toLowerCase()
-  const rec = result as Record<string, unknown>
-  const nested = rec.data && typeof rec.data === 'object' ? (rec.data as Record<string, unknown>) : undefined
-
-  if (
-    (normalizedPlugin === 'processmonitorplugin' || normalizedPlugin === 'processplugin') &&
-    normalizedFunc === 'getprocesslist'
-  ) {
-    const rows = nested?.processes ?? rec.processes ?? (Array.isArray(rec.data) ? rec.data : undefined)
-    await grantProcessPathsForCaller(rows, caller, files)
-    return
-  }
-
-  if (normalizedPlugin === 'moverplugin' && normalizedFunc === 'scancandidates') {
-    const candidates = nested?.candidates ?? rec.candidates ?? (Array.isArray(rec.data) ? rec.data : [])
-    if (Array.isArray(candidates)) {
-      const entries: ResultGrantEntry[] = []
-      for (const item of candidates) {
-        if (!item || typeof item !== 'object') continue
-        const candidate = item as Record<string, unknown>
-        for (const field of ['sourcePath', 'path', 'targetPath']) {
-          const val = candidate[field]
-          if (typeof val === 'string' && val.trim() && path.isAbsolute(val.trim())) {
-            entries.push({ path: val.trim(), isDir: true })
-          }
-        }
-      }
-      if (entries.length > 0) {
-        await grantResultsForCaller(files, caller, entries, 'common-folder')
-      }
-    }
-    return
-  }
-
-  const generated = extractGeneratedResultPaths(result)
-  if (generated.length > 0) {
-    const source: ResultGrantSource = normalizedPlugin === 'screencaptureplugin' ? 'screenshot' : 'dll-output'
-    await grantResultsForCaller(files, caller, generated, source)
-  }
-}
-
-interface DiagnosticLogFileItem {
-  name: string
-  path: string
-  category: 'main' | 'plugin' | 'service' | 'installer'
-  size: number
-  lastModified: string
-}
-
-function formatDateCompactLocal(date: Date): string {
-  const y = date.getFullYear()
-  const m = String(date.getMonth() + 1).padStart(2, '0')
-  const d = String(date.getDate()).padStart(2, '0')
-  return `${y}${m}${d}`
-}
-
-function formatDateDashedLocal(date: Date): string {
-  const y = date.getFullYear()
-  const m = String(date.getMonth() + 1).padStart(2, '0')
-  const d = String(date.getDate()).padStart(2, '0')
-  return `${y}-${m}-${d}`
-}
-
-function parseMainLogTimestamp(name: string, fallbackMs: number): number {
-  const match = /^info-(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{3})?-PID\d+\.log$/i.exec(name)
-  if (!match) return fallbackMs
-  return new Date(
-    Number(match[1]),
-    Number(match[2]) - 1,
-    Number(match[3]),
-    Number(match[4]),
-    Number(match[5]),
-    Number(match[6]),
-    Number(match[7] || 0)
-  ).getTime()
-}
-
-/** 宿主专用受控诊断日志收集：仅按白名单正则匹配当日日志文件并只对命中文件签发只读结果授权，绝不暴露安装目录 */
-async function collectDiagnosticLogFiles(
-  referenceTimeMs: number,
-  appDir: string,
-  tempDir: string,
-  cwdDir: string
-): Promise<DiagnosticLogFileItem[]> {
-  const refDate = new Date(referenceTimeMs)
-  const today = formatDateCompactLocal(refDate)
-  const todayDashed = formatDateDashedLocal(refDate)
-  const parentDir = path.dirname(cwdDir)
-
-  const runtimeDirs = [...new Set([
-    appDir ? path.join(appDir, 'Log') : '',
-    path.join(cwdDir, 'Log'),
-    path.join(parentDir, 'Log'),
-    path.join(cwdDir, 'win10_log'),
-    path.join(parentDir, 'win10_log')
-  ].filter(Boolean).map((dir) => path.resolve(dir)))]
-
-  const scanPlainFiles = async (dir: string): Promise<Array<{ name: string; path: string; size: number; lastModified: string; mtimeMs: number }>> => {
-    try {
-      const dirents = await fs.promises.readdir(dir, { withFileTypes: true })
-      const matched: Array<{ name: string; path: string; size: number; lastModified: string; mtimeMs: number }> = []
-      for (const dirent of dirents) {
-        if (!dirent.isFile()) continue
-        const fullPath = path.join(dir, dirent.name)
-        const stat = await fs.promises.lstat(fullPath).catch(() => undefined)
-        if (!stat || !stat.isFile() || stat.isSymbolicLink()) continue
-        matched.push({
-          name: dirent.name,
-          path: fullPath,
-          size: stat.size,
-          lastModified: stat.mtime.toISOString(),
-          mtimeMs: stat.mtimeMs
-        })
-      }
-      return matched
-    } catch {
-      return []
-    }
-  }
-
-  const runtimeFiles = (await Promise.all(runtimeDirs.map((dir) => scanPlainFiles(dir)))).flat()
-  const tempFiles = tempDir ? await scanPlainFiles(path.resolve(tempDir)) : []
-
-  const pluginLogRe = new RegExp(`Plugin_${today}\\.log$`, 'i')
-  const mainLogRe = new RegExp(`^info-${today}\\d{6,9}-PID\\d+\\.log$`, 'i')
-  const installerLogRe = new RegExp(`^ztools_setup_${today}\\d{6}.*\\.log$`, 'i')
-  const serviceLogName = `ztoolsservice_${todayDashed}.log`
-
-  const mainLogs = runtimeFiles
-    .filter((file) => mainLogRe.test(file.name))
-    .sort((a, b) => Math.abs(parseMainLogTimestamp(a.name, a.mtimeMs) - referenceTimeMs) - Math.abs(parseMainLogTimestamp(b.name, b.mtimeMs) - referenceTimeMs))
-    .slice(0, 10)
-    .map((file): DiagnosticLogFileItem => ({ name: file.name, path: file.path, category: 'main', size: file.size, lastModified: file.lastModified }))
-
-  const pluginLogs = runtimeFiles
-    .filter((file) => pluginLogRe.test(file.name))
-    .map((file): DiagnosticLogFileItem => ({ name: file.name, path: file.path, category: 'plugin', size: file.size, lastModified: file.lastModified }))
-
-  const serviceLogs = runtimeFiles
-    .filter((file) => file.name.toLowerCase() === serviceLogName)
-    .map((file): DiagnosticLogFileItem => ({ name: file.name, path: file.path, category: 'service', size: file.size, lastModified: file.lastModified }))
-
-  const installerLogs = tempFiles
-    .filter((file) => installerLogRe.test(file.name))
-    .map((file): DiagnosticLogFileItem => ({ name: file.name, path: file.path, category: 'installer', size: file.size, lastModified: file.lastModified }))
-
-  return [...mainLogs, ...pluginLogs, ...serviceLogs, ...installerLogs]
 }
 
 /** system_list_volumes 返回的卷根（主进程枚举出的挂载点）：只读、精确路径、不递归，让「打开此分区」能用；不给回收站，也不授权卷内任何内容 */
@@ -712,27 +448,12 @@ type RouterAppAdapter = Pick<
   'getPath' | 'getAppPath' | 'isPackaged' | 'runningUnderARM64Translation' | 'getFileIcon'
 > & Partial<Pick<typeof app, 'getLocale'>>
 
-import {
-  hideOverlayCallerWindowForCaller,
-  isLauncherCaller,
-  type OverlayLauncherWindowAdapter
-} from './overlay-caller-window.js'
-export {
-  hideOverlayCallerWindowForCaller,
-  isLauncherCaller,
-  type HideOverlayCallerWindowOptions,
-  type OverlayCallerWindowLike,
-  type OverlayLauncherWindowAdapter
-} from './overlay-caller-window.js'
-
 export interface IpcRouterOptions {
   pluginResources: {
     webRoot: ResourceRoot
     pluginRoot: string
   }
   toggleMainWindow(): void
-  /** 悬浮条窗口控制器适配：供全屏取色/框选/OCR 按帧同步状态机隐窗与恢复 */
-  launcherWindow?: OverlayLauncherWindowAdapter
   forwardHotkeyToRecorder?(accelerator: string): Promise<boolean> | boolean
   /** 冷启动时若 triggers.json 尚未初始化，用于自动建立全局唤醒热键 */
   initialWakeHotkey?: string
@@ -785,14 +506,6 @@ export function isMissingDatabaseKeyError(
   return error instanceof ZToolsError &&
     error.code === errorCodes.databaseKeyNotFound &&
     (request?.method === 'db_get' || request?.method === 'db_get_secure')
-}
-
-/**
- * 调用方主动取消：服务以 CANCELLED 明确声明操作由调用方中止（如页面切换、组件卸载或新请求覆盖旧任务）。
- * 这类结果属预期协议返回而非宿主故障：保留线协议错误码返回给调用方，但不打印错误堆栈或警告。
- */
-export function isExpectedIpcCancellationError(error: unknown): boolean {
-  return error instanceof ZToolsError && error.code === errorCodes.cancelled
 }
 
 export function getIpcFailureLogIdentifierFields(
@@ -926,39 +639,6 @@ export function authorizeIpcRequest(
           `Third-party declarative plugins are not authorized to call privileged method: ${request.method}`
         )
       }
-    }
-  }
-
-  // 6. 受控回收站精细权限校验：仅主窗口（宿主自身或同时声明 fs + system 权限的声明式插件）可调用
-  if (request.method === 'system_list_recycle_bin' || request.method === 'system_restore_recycle_item') {
-    assertRecycleBinCallerAuthorized(caller)
-  }
-}
-
-/**
- * 受控 Windows 回收站 IPC 精细权限校验：
- * - 拒绝非主窗口调用（受信任 internal-* 内置插件除外）；
- * - 拒绝失效插件会话（stalePluginSession）；
- * - 主窗口内带归属声明式插件必须同时声明 fs 与 system 权限。
- */
-export function assertRecycleBinCallerAuthorized(caller: CallerIdentity): void {
-  if (caller.type === 'plugin') {
-    if (isInternalPlugin(caller.pluginId)) return
-    throw new ZToolsError(errorCodes.permissionDenied, 'Plugins are not authorized to access recycle bin')
-  }
-  if (caller.type !== 'main') {
-    throw new ZToolsError(errorCodes.permissionDenied, 'Caller is not authorized to access recycle bin')
-  }
-  if (caller.stalePluginSession) {
-    throw new ZToolsError(errorCodes.permissionDenied, 'Stale plugin session is not authorized to access recycle bin')
-  }
-  if (caller.attributedPlugin && !isInternalPlugin(caller.attributedPlugin.pluginId)) {
-    const { permissions } = caller.attributedPlugin
-    if (!permissions.has('fs') || !permissions.has('system')) {
-      throw new ZToolsError(
-        errorCodes.permissionDenied,
-        'Declarative plugin must declare both "fs" and "system" permissions to access recycle bin'
-      )
     }
   }
 }
@@ -1099,19 +779,12 @@ export class IpcRouter {
   readonly #browserHistory: BrowserHistoryService
   readonly #toolRuntime: ToolRuntimeRegistry
   readonly #removeToolRuntimeListener: () => void
-  readonly #screenColorPicker: CrossPlatformScreenColorPicker | undefined
-  readonly #screenCapture: InteractiveScreenCapture | undefined
-  readonly #screenRecordOverlay: InteractiveScreenRecordOverlay | undefined
-  readonly #pinnedImages: PinnedImageWindowManager
-  readonly #hudOverlay: HudOverlayController
-  readonly #translatePopup: QuickTranslatePopupController
   readonly #stopThemeEvents: () => void
   readonly #stopLocaleSettingListener: () => void
   #referenceRuntime: ReferenceRuntimeAttachment | undefined
   #sdkLaneHandshakeListener: ((event: IpcMainEvent, ...args: unknown[]) => void) | undefined
   #registered = false
   readonly #autostart: AutostartService
-  readonly #recycleBin: RecycleBinService
   readonly #removeUpdateProgressListener!: () => void
   #stopping = false
   #lastDarkMode: boolean | undefined
@@ -1333,16 +1006,6 @@ export class IpcRouter {
     constructionScope: RouterConstructionScope
   ) {
     this.#services = services
-    const protectedHostRoots = [
-      options.systemPlatformAdapter.userDataPath,
-      services.runtimePaths.businessDataRoot,
-      services.runtimePaths.browserProfileRoot,
-      services.runtimePaths.installRoot
-    ]
-    const persistedPathGrants = new PersistedPathGrantStore({
-      filePath: path.join(services.runtimePaths.businessDataRoot, 'persisted-path-grants.json'),
-      protectedRoots: protectedHostRoots
-    })
     this.#files = constructionScope.own(
       new FileSystemService(
         registry,
@@ -1352,8 +1015,12 @@ export class IpcRouter {
         {
           pathAccessBroker: { platform: process.platform, isPackaged: mainApp.isPackaged, appPath: mainApp.getAppPath(), resourcesPath: process.resourcesPath },
           // 宿主自己的数据目录不接受「扫描结果移入回收站」
-          protectedTrashRoots: protectedHostRoots,
-          persistedGrants: persistedPathGrants
+          protectedTrashRoots: [
+            options.systemPlatformAdapter.userDataPath,
+            services.runtimePaths.businessDataRoot,
+            services.runtimePaths.browserProfileRoot,
+            services.runtimePaths.installRoot
+          ]
         }
       ),
       (files) => files.stop()
@@ -1537,57 +1204,6 @@ export class IpcRouter {
           forkUtilityProcess: (modulePath, args, options) => utilityProcess.fork(modulePath, args, options)
         })
       : undefined
-    const overlayPreloadPath = path.resolve(__dirname, '../../preload/main.js')
-    const sharedRegionSelector = process.platform === 'darwin' || process.platform === 'win32'
-      ? createRegionSelector({
-          regionSelection: new MacRegionSelection(overlayPreloadPath),
-          getDisplayBounds: () => electronScreen.getAllDisplays().map(display => ({ ...display.bounds }))
-        })
-      : undefined
-    const sharedColorPicker = process.platform === 'darwin' || process.platform === 'win32'
-      ? constructionScope.own(new CrossPlatformScreenColorPicker(overlayPreloadPath), picker => picker.stop())
-      : undefined
-    const sharedScreenCapture = process.platform === 'darwin' || process.platform === 'win32'
-      ? constructionScope.own(new InteractiveScreenCapture(overlayPreloadPath), cap => cap.stop())
-      : undefined
-    const sharedScreenRecordOverlay = process.platform === 'darwin' || process.platform === 'win32'
-      ? constructionScope.own(new InteractiveScreenRecordOverlay(overlayPreloadPath), overlay => overlay.stop())
-      : undefined
-    const sharedHudOverlay = constructionScope.own(new HudOverlayController(overlayPreloadPath), hud => hud.stop())
-    const sharedSelectionCoordinator = constructionScope.own(
-      new InteractiveSelectionCoordinator(),
-      coord => coord.cancelActive()
-    )
-    this.#screenColorPicker = sharedColorPicker
-    this.#screenCapture = sharedScreenCapture
-    this.#screenRecordOverlay = sharedScreenRecordOverlay
-    this.#hudOverlay = sharedHudOverlay
-    const hideOverlayCallerWindow = (caller: CallerIdentity | undefined) =>
-      hideOverlayCallerWindowForCaller(caller, {
-        getWebContents: (webContentsId) => registry.getWebContents(webContentsId),
-        fromWebContents: (contents) => BrowserWindow.fromWebContents(contents),
-        ...(options.launcherWindow ? { launcherWindow: options.launcherWindow } : {})
-      })
-    const hostSysCommands = resolveHostSystemCommands()
-    const screenRecorder = new ScreenRecorderService({
-      regionSelector: sharedRegionSelector,
-      windowPicker: process.platform === 'win32' ? new DesktopWindowPicker({ runCommand: hostSysCommands.runCommand }) : undefined,
-      hideCallerWindow: hideOverlayCallerWindow,
-      recordBar: windows,
-      runCommand: hostSysCommands.runCommand
-    })
-    const execFileAsync = promisify(execFile)
-    const sharedTranslatePopup = constructionScope.own(new QuickTranslatePopupController(overlayPreloadPath, {
-      onCopied: () => {
-        void sharedHudOverlay.show(t('translator.popup.copiedHud'), 1400)
-      },
-      onOpenFull: (text) => {
-        // 打开完整划词翻译插件独立窗口并透传原文
-        const encoded = encodeURIComponent(text || '')
-        void windows.openHostPopout(`ztools://web/index.html#/popout/translator?feature=translate-standard&query=${encoded}`)
-      }
-    }), popup => popup.stop())
-    this.#translatePopup = sharedTranslatePopup
     this.#builtinPluginHost = constructionScope.own(
       new BuiltinPluginHostService({
         dataRoot: services.dataRoot,
@@ -1595,33 +1211,28 @@ export class IpcRouter {
         shellService: shell,
         mediaOcr: {
           formulaOcr,
-          screenRecorder,
           readClipboardImage: () => {
             const image = electronClipboard.readImage()
             return image.isEmpty() ? undefined : image.toPNG()
           },
-          ...(sharedRegionSelector
+          ...(process.platform === 'darwin' || process.platform === 'win32'
             ? {
-                regionSelector: sharedRegionSelector,
-                hideCallerWindow: hideOverlayCallerWindow
-              }
-            : {}),
-          ...(sharedScreenCapture
-            ? {
-                captureScreenRegionDirect: async (signal?: AbortSignal) => {
-                  const outcome = await sharedScreenCapture.capture({
-                    mode: 'capture',
-                    showToolbar: false,
-                    autoFinishOnSelect: true,
-                    allowResize: false,
-                    allowAnnotate: false,
-                    copyToClipboard: false,
-                    allowSaveAs: false
-                  }, signal)
-                  if (!outcome?.pngBuffer) return undefined
-                  return {
-                    pngBuffer: outcome.pngBuffer,
-                    rect: outcome.rect
+                regionSelector: createRegionSelector({
+                  regionSelection: new MacRegionSelection(path.resolve(__dirname, '../../preload/main.js')),
+                  getDisplayBounds: () => electronScreen.getAllDisplays().map(display => ({ ...display.bounds }))
+                }),
+                // 框选前收起发起框选的 ZTools 窗口，免得挡住要识别的内容
+                hideCallerWindow: (caller: CallerIdentity | undefined) => {
+                  const contents = caller ? registry.getWebContents(caller.webContentsId) : undefined
+                  const window = contents ? BrowserWindow.fromWebContents(contents as Electron.WebContents) : null
+                  if (!window || window.isDestroyed() || !window.isVisible()) return undefined
+                  // 悬浮条失焦时由自己的控制器收起（含帧同步状态），框选遮罩获得焦点后会自动收起，这里不重复处理
+                  if (/[?&]mode=launcher(?:&|#|$)/.test(window.webContents.getURL())) return undefined
+                  window.hide()
+                  return () => {
+                    if (window.isDestroyed()) return
+                    window.show()
+                    window.focus()
                   }
                 }
               }
@@ -1636,12 +1247,7 @@ export class IpcRouter {
           ...(process.platform === 'win32'
             ? {
                 localOcr: createLocalOcr({
-                  store: new FormulaModelStore({
-                    directory: path.join(services.dataRoot, 'Models', PADDLE_OCR_MODEL.id),
-                    model: PADDLE_OCR_MODEL,
-                    fetch: (url, init) => electronNet.fetch(url, { signal: init.signal, cache: 'no-store' })
-                  }),
-                  ...(!mainApp.isPackaged ? { modelDirectory: paddleOcrModelDirectory(false, process.resourcesPath) } : {}),
+                  modelDirectory: paddleOcrModelDirectory(mainApp.isPackaged, process.resourcesPath),
                   createImageFromPath: imagePath => nativeImage.createFromPath(imagePath),
                   forkUtilityProcess: (modulePath, args, options) => utilityProcess.fork(modulePath, args, options)
                 }),
@@ -1691,47 +1297,6 @@ export class IpcRouter {
       (host) => host.stop()
     )
     const builtinPluginHost = this.#builtinPluginHost
-    // 贴图置顶窗与一键 OCR 共用的本地文字识别入口（写临时 PNG -> OcrPlugin.recognizeImage -> finally 清理）
-    const recognizePngBufferWithOcr = async (pngBuffer: Buffer): Promise<PinnedImageOcrResult> => {
-      const tempPath = path.join(os.tmpdir(), `ztools_ocr_pin_${Date.now()}_${randomBytes(4).toString('hex')}.png`)
-      try {
-        await writeFile(tempPath, pngBuffer)
-        const raw = await builtinPluginHost.handlePluginCall('OcrPlugin', 'recognizeImage', {
-          path: tempPath,
-          lang: 'zh-Hans-CN'
-        })
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-          return { ok: false, error: t('pinnedImage.error.ocrFailed') }
-        }
-        const rec = raw as Record<string, unknown>
-        const text = typeof rec.text === 'string' ? rec.text.trim() : ''
-        if (rec.ok === true && text.length > 0) {
-          return { ok: true, text }
-        }
-        if (rec.empty === true || rec.errorCode === 'OCR_NO_TEXT' || (rec.ok === true && text.length === 0)) {
-          return { ok: true, text: '', empty: true }
-        }
-        if (typeof rec.error === 'string' && rec.error.trim().length > 0) {
-          return { ok: false, error: rec.error }
-        }
-        return { ok: false, error: t('pinnedImage.error.ocrFailed') }
-      } catch (err) {
-        console.warn('[IpcRouter] 贴图/截图 OCR 识别失败:', err)
-        return { ok: false, error: t('pinnedImage.error.ocrFailed') }
-      } finally {
-        await unlink(tempPath).catch(() => undefined)
-      }
-    }
-    const sharedPinnedImages = constructionScope.own(
-      new PinnedImageWindowManager(overlayPreloadPath, {
-        recognizeImage: recognizePngBufferWithOcr,
-        onHud: msg => {
-          void sharedHudOverlay.show(msg, 1800)
-        }
-      }),
-      mgr => mgr.stop()
-    )
-    this.#pinnedImages = sharedPinnedImages
     const runtimeTarget = options.systemPlatformAdapter.getRuntimeTarget()
     const nativePlatform = runtimeTarget.platform === 'macos' ? 'darwin' : 'win32'
     const keyboardCandidate: unknown = services.nativeInput
@@ -1945,66 +1510,7 @@ export class IpcRouter {
         },
         onAnalyticsEvent: (eventName, payload) => {
           services.analytics.reportHost(eventName, payload.toolId, payload)
-        },
-        ...(sharedScreenRecordOverlay
-          ? {
-              mediaCaptureUi: {
-                openRecordOverlay: (overlayOptions, overlayHandlers, overlaySignal) =>
-                  sharedScreenRecordOverlay.openRecordOverlay(overlayOptions, overlayHandlers, overlaySignal),
-                hideCallerWindow: (caller, hideOptions) =>
-                  hideOverlayCallerWindowForCaller(
-                    caller,
-                    {
-                      getWebContents: (webContentsId) => registry.getWebContents(webContentsId),
-                      fromWebContents: (contents) => BrowserWindow.fromWebContents(contents),
-                      ...(options.launcherWindow ? { launcherWindow: options.launcherWindow } : {})
-                    },
-                    { respectManualShow: hideOptions?.respectManualShow ?? true }
-                  ),
-                isLauncherCaller: (caller) => isLauncherCaller(caller, options.launcherWindow),
-                registerHotkeys: (hotkeyHandlers) => {
-                  const registered: string[] = []
-                  const bindings: Array<{ readonly accelerator: string; readonly handler: () => void }> = [
-                    { accelerator: 'CommandOrControl+Alt+P', handler: hotkeyHandlers.onPauseToggle },
-                    { accelerator: 'CommandOrControl+Alt+S', handler: hotkeyHandlers.onFinish }
-                  ]
-                  for (const binding of bindings) {
-                    try {
-                      if (globalShortcut.isRegistered(binding.accelerator)) {
-                        continue
-                      }
-                      const ok = globalShortcut.register(binding.accelerator, () => {
-                        try {
-                          binding.handler()
-                        } catch (error) {
-                          console.warn('执行录制临时全局热键回调失败', binding.accelerator, error)
-                        }
-                      })
-                      if (ok) {
-                        registered.push(binding.accelerator)
-                      }
-                    } catch (error) {
-                      console.warn('注册录制临时全局热键失败，已静默跳过', binding.accelerator, error)
-                    }
-                  }
-                  let disposed = false
-                  return () => {
-                    if (disposed) return
-                    disposed = true
-                    for (const accelerator of registered) {
-                      try {
-                        globalShortcut.unregister(accelerator)
-                      } catch (error) {
-                        console.warn('注销录制临时全局热键失败', accelerator, error)
-                      }
-                    }
-                  }
-                },
-                prepareWindowTarget: (sourceId, signal) => prepareWin32WindowRecordTarget(sourceId, signal),
-                getLocale: () => getResolvedLocale()
-              }
-            }
-          : {})
+        }
       }),
       (runtime) => runtime.stop()
     )
@@ -2135,9 +1641,6 @@ export class IpcRouter {
         nativePlatform === 'win32' || nativePlatform === 'darwin' ? async entry => {
           await database.recordClipboard(entry)
           services.clipboardHistory.recordClipboardEntry(entry)
-          if (entry.type === 'text' && typeof entry.text === 'string') {
-            services.pasteStack.onClipboardText(entry.text)
-          }
         } : undefined,
         registry,
         inputInjection,
@@ -2156,34 +1659,6 @@ export class IpcRouter {
       return thumb.toDataURL()
     })
     constructionScope.own(services.clipboardHistory, (history) => history.useImageThumbnailer(undefined))
-    const maxScreenshotThumbBytes = 32 * 1024 * 1024
-    if (services.screenshots && typeof services.screenshots.useThumbnailer === 'function') {
-      services.screenshots.useThumbnailer(async (filePath, maxSize) => {
-        try {
-          const stat = await fs.promises.stat(filePath)
-          if (!stat.isFile() || stat.size <= 0 || stat.size > maxScreenshotThumbBytes) {
-            return null
-          }
-          const buffer = await fs.promises.readFile(filePath)
-          let img = nativeImage.createFromBuffer(buffer)
-          if (img.isEmpty()) {
-            img = nativeImage.createFromPath(filePath)
-          }
-          if (img.isEmpty()) return null
-          const { width, height } = img.getSize()
-          if (width <= 0 || height <= 0) return null
-          const thumb = width > maxSize || height > maxSize
-            ? img.resize(width >= height ? { width: maxSize, quality: 'good' } : { height: maxSize, quality: 'good' })
-            : img
-          if (thumb.isEmpty()) return null
-          const dataUrl = thumb.toDataURL()
-          return dataUrl.startsWith('data:image/') ? dataUrl : null
-        } catch {
-          return null
-        }
-      })
-      constructionScope.own(services.screenshots, (screenshots) => screenshots.useThumbnailer(undefined))
-    }
     const clipboard = this.#clipboard
     const markdown = this.#markdown = constructionScope.own(new MarkdownDocumentService(files, clipboard), service => service.stop())
     this.#removeMarkdownWindowListener = registry.onRemoved(id => markdown.closeOwner(id))
@@ -2237,9 +1712,6 @@ export class IpcRouter {
         if (nativePlatform === 'darwin' && filePath.toLowerCase().endsWith('.app')) {
           return readMacosApplicationIconCached(filePath)
         }
-        if (nativePlatform === 'win32') {
-          return readWindowsIconCached(filePath, { tier: 'ephemeral' })
-        }
         return (await mainApp.getFileIcon(filePath, { size: nativePlatform === 'darwin' ? 'normal' : 'large' })).toDataURL()
       },
       getNativeId: () => options.systemPlatformAdapter.getNativeId(),
@@ -2250,10 +1722,6 @@ export class IpcRouter {
         : services.nativeInput?.state === 'ready'
     }), (system) => system.stop())
     const system = this.#system
-    const recycleBin = this.#recycleBin = constructionScope.own(
-      new RecycleBinService(files, registry),
-      (service) => service.stop()
-    )
     const config = new LoginItemConfigService(services.config, options.loginItems)
     this.#autostart = new AutostartService({
       executablePath: mainApp.getPath('exe'),
@@ -2495,12 +1963,7 @@ export class IpcRouter {
         if (caller.type === 'plugin' && caller.pluginId?.toLowerCase() !== input.pluginId.toLowerCase()) {
           throw new ZToolsError(errorCodes.permissionDenied, 'Plugins can only create shortcuts for themselves')
         }
-        const result = await pluginShortcuts.create(input.pluginId)
-        const shortcutPath = (result as { shortcutPath?: unknown } | undefined)?.shortcutPath
-        if (typeof shortcutPath === 'string' && shortcutPath.trim()) {
-          await grantResultsForCaller(files, caller, [{ path: shortcutPath.trim(), isDir: false }], 'shortcut')
-        }
-        return result
+        return pluginShortcuts.create(input.pluginId)
       },
       async plugin_refresh_icon(params, caller) {
         const input = params as PluginIconRefreshParams
@@ -2701,53 +2164,6 @@ export class IpcRouter {
         )
         return result
       },
-      async system_collect_diagnostic_logs(params, caller) {
-        if (!isHostCaller(caller)) {
-          throw new ZToolsError(errorCodes.permissionDenied, 'Only host shell can collect diagnostic logs')
-        }
-        const input = (params || {}) as { referenceTime?: number }
-        const refMs = typeof input.referenceTime === 'number' && Number.isFinite(input.referenceTime)
-          ? input.referenceTime
-          : Date.now()
-        const [appPathRes, tempPathRes] = await Promise.all([
-          system.getPath({ name: 'app' }, caller).catch(() => ({ path: '' })),
-          system.getPath({ name: 'temp' }, caller).catch(() => ({ path: '' }))
-        ])
-        const collected = await collectDiagnosticLogFiles(
-          refMs,
-          appPathRes.path || '',
-          tempPathRes.path || '',
-          process.cwd()
-        )
-        if (collected.length > 0) {
-          await grantResultsForCaller(
-            files,
-            caller,
-            collected.map((item) => ({ path: item.path, isDir: false })),
-            'diagnostic-log'
-          )
-        }
-        return { files: collected }
-      },
-      async filesystem_list_persisted_grants(params, caller) {
-        if (!isHostCaller(caller)) {
-          throw new ZToolsError(errorCodes.permissionDenied, 'Only host shell can list persisted path grants')
-        }
-        const input = (params || {}) as { pluginId?: string }
-        const grants = await files.listPersistedGrants(input.pluginId)
-        return { grants }
-      },
-      async filesystem_clear_persisted_grants(params, caller) {
-        if (!isHostCaller(caller)) {
-          throw new ZToolsError(errorCodes.permissionDenied, 'Only host shell can clear persisted path grants')
-        }
-        const input = (params || {}) as { pluginId?: string; path?: string }
-        const removed = await files.clearPersistedGrants({
-          ...(input.pluginId ? { pluginId: input.pluginId } : {}),
-          ...(input.path ? { path: input.path } : {})
-        })
-        return { removed }
-      },
       async system_get_file_icon(params, caller) {
         return system.getFileIcon(params as SystemFileIconParams, caller)
       },
@@ -2757,8 +2173,6 @@ export class IpcRouter {
         // 程序列表交给界面后，在后台把图标预取进缓存，搜索结果里的图标就不用再等
         if (nativePlatform === 'darwin' && input.scope === 'applications') {
           prefetchMacosApplicationIcons(result.files.map(file => file.path))
-        } else if (nativePlatform === 'win32' && input.scope === 'applications') {
-          prefetchWindowsApplicationIcons(result.files.map(file => file.path))
         }
         return result
       },
@@ -2829,38 +2243,6 @@ export class IpcRouter {
       async system_shutdown(params) {
         return system.shutdown(params as SystemShutdownParams)
       },
-      async system_cancel_shutdown(_params, caller) {
-        await requirePluginPermission(caller, 'system', plugins)
-        if (process.platform === 'win32') {
-          try {
-            await execFileAsync('shutdown.exe', ['/a'], { windowsHide: true })
-            return { success: true, ok: true }
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err)
-            throw new ZToolsError(errorCodes.internalError, t('system.error.cancelShutdownFailed', { detail }))
-          }
-        }
-        throw new ZToolsError(errorCodes.notSupported, t('system.error.cancelShutdownUnsupported'))
-      },
-      async system_toggle_dark_mode(_params, caller, signal) {
-        await requirePluginPermission(caller, 'system', plugins)
-        if (process.platform === 'win32') {
-          return builtinPluginHost.handlePluginCall('SystemActionsPlugin', 'toggleDarkMode', {}, signal, caller)
-        }
-        if (process.platform === 'darwin') {
-          await execFileAsync('osascript', [
-            '-e',
-            'tell application "System Events" to tell appearance preferences to set dark mode to not dark mode'
-          ])
-          const { stdout } = await execFileAsync('osascript', [
-            '-e',
-            'tell application "System Events" to tell appearance preferences to get dark mode'
-          ])
-          const darkMode = stdout.trim().toLowerCase() === 'true'
-          return { ok: true, success: true, action: 'toggleDarkMode', darkMode }
-        }
-        throw new ZToolsError(errorCodes.notSupported, t('system.error.darkModeUnsupported'))
-      },
       async system_restart(params) {
         return system.restart(params as SystemForceParams)
       },
@@ -2929,14 +2311,6 @@ export class IpcRouter {
       async system_get_disk_usage(params) {
         return system.getDiskUsage(params as SystemDiskUsageParams)
       },
-      async system_list_recycle_bin(params, caller) {
-        assertRecycleBinCallerAuthorized(caller)
-        return recycleBin.list(params as SystemListRecycleBinParams, caller)
-      },
-      async system_restore_recycle_item(params, caller) {
-        assertRecycleBinCallerAuthorized(caller)
-        return recycleBin.restore(params as SystemRestoreRecycleItemParams, caller)
-      },
       async system_get_network_stats() {
         return system.getNetworkStats()
       },
@@ -2953,24 +2327,6 @@ export class IpcRouter {
       },
       async dllplugin_call(params, caller, signal) {
         const input = params as DllPluginCallParams
-        // 屏幕录制插件统一由宿主原生 ScreenRecorderService 驱动（支持窗口/区域/多屏/音视频混音）
-        if (builtinPluginHost.normalizePluginName(input.plugin) === 'RecordPlugin') {
-          const fnLower = String(input.func ?? '').trim().toLowerCase()
-          const nativeRecordFns = new Set([
-            'listsources', 'getsources', 'listrecordings', 'selectregion',
-            'pickwindow', 'selectwindow',
-            'startrecording', 'start', 'pauserecording', 'pause',
-            'resumerecording', 'resume', 'stoprecording', 'stop',
-            'cancelrecording', 'cancel', 'status', 'getstatus'
-          ])
-          if (nativeRecordFns.has(fnLower)) {
-            if (!isBuiltinPluginFallbackAllowed(caller, input.plugin, name => builtinPluginHost.normalizePluginName(name))) {
-              throw new ZToolsError(errorCodes.permissionDenied, 'Plugins can only access their own recording capability')
-            }
-            const hostResult = await builtinPluginHost.handlePluginCall('RecordPlugin', input.func, input.params ?? {}, signal, caller)
-            return { ...(hostResult as Record<string, unknown>), data: hostResult }
-          }
-        }
         // 查看器的结构化只读操作属于宿主；SQLitePlugin 公共 DLL 使用另一套原生协议。
         if (builtinPluginHost.normalizePluginName(input.plugin) === 'SqlitePlugin' &&
             (input.func === 'inspectWorkspace' || input.func === 'executeQuery')) {
@@ -3038,22 +2394,17 @@ export class IpcRouter {
               (hostResult as Record<string, unknown>).data === undefined
             ) {
               const record = hostResult as Record<string, unknown>
-              const wrapped = {
+              return {
                 ...record,
                 data: { ...record }
               }
-              await grantDllCallResultsForCaller(input.plugin, input.func, wrapped, caller, files)
-              return wrapped
             }
-            await grantDllCallResultsForCaller(input.plugin, input.func, hostResult, caller, files)
             return hostResult
           }
           throw error
         }
         try {
-          const dllResult = await dllPlugins.call(input, caller, signal)
-          await grantDllCallResultsForCaller(input.plugin, input.func, dllResult, caller, files)
-          return dllResult
+          return await dllPlugins.call(input, caller, signal)
         } catch (error) {
           return hostFallback(error)
         }
@@ -3065,12 +2416,7 @@ export class IpcRouter {
         return dllPlugins.callWithCallback(params as DllPluginCallParams, caller)
       },
       async dllplugin_query_task(params, caller) {
-        const input = params as DllPluginTaskParams
-        const result = await dllPlugins.queryTask(input, caller)
-        if (result && typeof result === 'object' && (result as { completed?: unknown }).completed === true) {
-          await grantDllCallResultsForCaller(input.plugin, 'queryTask', result, caller, files)
-        }
-        return result
+        return dllPlugins.queryTask(params as DllPluginTaskParams, caller)
       },
       async dllplugin_cancel_task(params, caller) {
         return dllPlugins.cancelTask(params as DllPluginTaskParams, caller)
@@ -3225,48 +2571,6 @@ export class IpcRouter {
       async shell_open_external(params) {
         return shell.openExternal(params as ShellOpenExternalParams)
       },
-      async shell_open_terminal(params, caller) {
-        if (caller.type === 'plugin' || caller.attributedPlugin) {
-          await requirePluginPermission(caller, 'shell', plugins)
-        }
-        const input = (params || {}) as { path?: string; cwd?: string; fullPath?: string }
-        const rawDir = String(input.path || input.cwd || input.fullPath || '').trim()
-        if (!rawDir) {
-          throw new ZToolsError(errorCodes.invalidRequest, t('shell.error.missingDirPath'))
-        }
-        // 经宿主文件访问代理验证读取授权，严禁绕过路径授权直接访问任意路径
-        const authorizedPath = await files.resolveAuthorizedPath(rawDir, caller, 'read', true)
-        const resolved = path.resolve(authorizedPath)
-        let stat: fs.Stats
-        try {
-          stat = fs.statSync(resolved)
-        } catch {
-          throw new ZToolsError(errorCodes.invalidRequest, t('shell.error.dirNotFound', { path: resolved }))
-        }
-        const targetDir = stat.isDirectory() ? resolved : path.dirname(resolved)
-        if (process.platform === 'win32') {
-          // 优先启动 Windows Terminal，未安装时回落 PowerShell（严禁 shell:true 拼接命令防注入）
-          const launch = (cmd: string, args: string[]) => new Promise<void>((resolve, reject) => {
-            const child = spawn(cmd, args, { cwd: targetDir, detached: true, stdio: 'ignore', windowsHide: false })
-            child.once('error', reject)
-            child.once('spawn', () => {
-              child.unref()
-              resolve()
-            })
-          })
-          try {
-            await launch('wt.exe', ['-d', targetDir])
-          } catch {
-            await launch('powershell.exe', ['-NoExit', '-WorkingDirectory', targetDir])
-          }
-          return { success: true, ok: true, path: targetDir }
-        }
-        if (process.platform === 'darwin') {
-          await execFileAsync('open', ['-a', 'Terminal', targetDir])
-          return { success: true, ok: true, path: targetDir }
-        }
-        throw new ZToolsError(errorCodes.notSupported, t('shell.error.openTerminalUnsupported'))
-      },
       async shell_beep() {
         return shell.beep()
       },
@@ -3291,25 +2595,13 @@ export class IpcRouter {
         return result
       },
       async process_info(params, caller, signal) {
-        const result = await processes.info(params as ProcessPidParams, caller, signal)
-        const infoPath = (result as { path?: unknown; data?: { path?: unknown } } | undefined)?.path ??
-          (result as { data?: { path?: unknown } } | undefined)?.data?.path
-        if (typeof infoPath === 'string' && infoPath.trim()) {
-          await grantProcessPathsForCaller([{ path: infoPath.trim() }], caller, files)
-        }
-        return result
+        return processes.info(params as ProcessPidParams, caller, signal)
       },
       async process_exists(params, caller, signal) {
         return processes.exists(params as ProcessExistsParams, caller, signal)
       },
-      async process_find(params, caller, signal) {
-        const result = await processes.find(params as ProcessFindParams, signal)
-        const rows = Array.isArray(result)
-          ? result
-          : (result as { processes?: unknown; data?: unknown } | undefined)?.processes ??
-            (result as { data?: unknown } | undefined)?.data
-        await grantProcessPathsForCaller(rows, caller, files)
-        return result
+      async process_find(params, _caller, signal) {
+        return processes.find(params as ProcessFindParams, signal)
       },
       async process_start(params, caller, signal) {
         return processes.start(params as ProcessStartParams, caller, signal)
@@ -3335,408 +2627,7 @@ export class IpcRouter {
         return processes.runFFmpeg()
       },
       async screen_capture(params, caller, signal) {
-        const result = await screens.capture(params as ScreenCaptureParams, caller, signal)
-        if (typeof result?.tempFile === 'string' && result.tempFile.trim()) {
-          await grantResultsForCaller(files, caller, [{ path: result.tempFile.trim(), isDir: false }], 'screenshot')
-        }
-        return result
-      },
-      async screen_pick_color(params, caller, signal) {
-        if (caller.type === 'plugin' || caller.attributedPlugin) {
-          await requirePluginPermission(caller, 'screen', plugins)
-        }
-        if (!sharedColorPicker) {
-          throw new ZToolsError(errorCodes.notSupported, t('colorPicker.error.unsupported'))
-        }
-        const input = (params || {}) as { restoreWindow?: boolean }
-        const restoreWindow = input.restoreWindow !== false
-        const restore = hideOverlayCallerWindow(caller)
-        if (restore) {
-          await new Promise(resolve => setTimeout(resolve, 160))
-        }
-        try {
-          const picked = await sharedColorPicker.pick(signal)
-          if (!picked) {
-            return { ok: false, canceled: true }
-          }
-          return { ok: true, ...picked }
-        } finally {
-          if (restoreWindow && restore) {
-            restore()
-          }
-        }
-      },
-      async screen_select_region(params, caller, signal) {
-        if (caller.type === 'plugin' || caller.attributedPlugin) {
-          await requirePluginPermission(caller, 'screen', plugins)
-        }
-        if (!sharedScreenCapture && !sharedRegionSelector) {
-          throw new ZToolsError(errorCodes.notSupported, t('regionCapture.error.unsupported'))
-        }
-        const input = (params || {}) as { restoreWindow?: boolean; autoFinishOnSelect?: boolean }
-        const restoreWindow = input.restoreWindow !== false
-        const restore = hideOverlayCallerWindow(caller)
-        if (restore) {
-          await new Promise(resolve => setTimeout(resolve, 160))
-        }
-        try {
-          if (sharedScreenCapture) {
-            const outcome = await sharedScreenCapture.capture({
-              mode: 'select-only',
-              showToolbar: false,
-              autoFinishOnSelect: input.autoFinishOnSelect === true,
-              allowResize: true,
-              allowAnnotate: false,
-              copyToClipboard: false,
-              allowSaveAs: false
-            }, signal)
-            if (!outcome) {
-              return { ok: false, canceled: true }
-            }
-            return {
-              ok: true,
-              rect: outcome.rect,
-              displayId: outcome.displayId,
-              scaleFactor: outcome.scaleFactor
-            }
-          }
-          const rect = await sharedRegionSelector!.selectScreenRegion(signal)
-          if (!rect) {
-            return { ok: false, canceled: true }
-          }
-          const display = electronScreen.getDisplayMatching(rect)
-          return {
-            ok: true,
-            rect,
-            displayId: display?.id,
-            scaleFactor: display?.scaleFactor || 1
-          }
-        } finally {
-          if (restoreWindow && restore) {
-            restore()
-          }
-        }
-      },
-      async screen_capture_region(params, caller, signal) {
-        if (caller.type === 'plugin' || caller.attributedPlugin) {
-          await requirePluginPermission(caller, 'screen', plugins)
-        }
-        if (!sharedScreenCapture) {
-          throw new ZToolsError(errorCodes.notSupported, t('regionCapture.error.captureUnsupported'))
-        }
-        const input = (params || {}) as {
-          restoreWindow?: boolean
-          saveToFile?: boolean
-          copyToClipboard?: boolean
-          showToolbar?: boolean
-          autoFinishOnSelect?: boolean
-          allowResize?: boolean
-          allowAnnotate?: boolean
-          allowPin?: boolean
-          allowOcr?: boolean
-          tools?: readonly AnnotationToolId[]
-          returnDataUrl?: boolean
-        }
-        const restoreWindow = input.restoreWindow !== false
-        const showToolbar = input.showToolbar !== false
-        const autoFinishOnSelect = input.autoFinishOnSelect !== undefined ? input.autoFinishOnSelect : !showToolbar
-        const allowResize = autoFinishOnSelect ? false : input.allowResize !== false
-        const allowAnnotate = showToolbar && input.allowAnnotate !== false
-        const allowPin = showToolbar && input.allowPin !== false
-        const allowOcr = showToolbar && input.allowOcr !== false
-        const copyToClipboard = input.copyToClipboard !== false
-        const saveToFile = input.saveToFile !== false
-        const returnDataUrl = input.returnDataUrl !== undefined ? input.returnDataUrl : !saveToFile
-        const restore = hideOverlayCallerWindow(caller)
-        if (restore) {
-          await new Promise(resolve => setTimeout(resolve, 160))
-        }
-        try {
-          const outcome = await sharedScreenCapture.capture({
-            mode: 'capture',
-            showToolbar,
-            autoFinishOnSelect,
-            allowResize,
-            allowAnnotate,
-            allowPin,
-            allowOcr,
-            ...(input.tools ? { tools: input.tools } : {}),
-            copyToClipboard,
-            allowSaveAs: showToolbar
-          }, signal)
-          if (!outcome || !outcome.pngBuffer) {
-            return { ok: false, canceled: true }
-          }
-          const png = outcome.pngBuffer
-          const image = nativeImage.createFromBuffer(png)
-          if (image.isEmpty()) {
-            throw new ZToolsError(errorCodes.screenError, t('regionCapture.error.captureFailed'), {
-              i18nKey: 'regionCapture.error.captureFailed'
-            })
-          }
-          const now = new Date()
-          const stamp = now.toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19)
-          const ms = String(now.getMilliseconds()).padStart(3, '0')
-          const rand = randomBytes(2).toString('hex')
-
-          let savedAsPath: string | undefined
-          if (outcome.action === 'save-as') {
-            const callerContents = registry.getWebContents(caller.webContentsId)
-            const parentWindow = callerContents ? BrowserWindow.fromWebContents(callerContents) : null
-            const saveOptions: Electron.SaveDialogOptions = {
-              title: t('screenCapture.dialog.saveAsTitle'),
-              defaultPath: `ZTools_Screenshot_${stamp}.png`,
-              filters: [{ name: 'PNG', extensions: ['png'] }]
-            }
-            const saveResult = parentWindow && !parentWindow.isDestroyed() && parentWindow.isVisible()
-              ? await dialog.showSaveDialog(parentWindow, saveOptions)
-              : await dialog.showSaveDialog(saveOptions)
-            if (saveResult.canceled || !saveResult.filePath) {
-              return { ok: false, canceled: true }
-            }
-            savedAsPath = saveResult.filePath
-            await writeFile(savedAsPath, png)
-            await grantResultsForCaller(files, caller, [{ path: savedAsPath, isDir: false }], 'screenshot')
-          }
-
-          let savedPath = ''
-          if (saveToFile) {
-            const shotDir = path.join(services.dataRoot, 'Screenshots')
-            fs.mkdirSync(shotDir, { recursive: true })
-            savedPath = path.join(shotDir, `ZTools_Region_${stamp}_${ms}_${rand}.png`)
-            await writeFile(savedPath, png)
-            services.screenshots.invalidateCache()
-            await grantResultsForCaller(files, caller, [{ path: savedPath, isDir: false }], 'screenshot')
-          }
-
-          const size = image.getSize()
-          const width = outcome.pixelWidth && outcome.pixelWidth > 0 ? outcome.pixelWidth : size.width
-          const height = outcome.pixelHeight && outcome.pixelHeight > 0 ? outcome.pixelHeight : size.height
-
-          if (outcome.action === 'pin') {
-            const pinned = await sharedPinnedImages.pin({
-              pngBuffer: png,
-              rect: outcome.rect,
-              scaleFactor: outcome.scaleFactor
-            })
-            void sharedHudOverlay.show(t('screenCapture.hud.pinned'), 1600)
-            return {
-              ok: true,
-              action: 'pin',
-              pinned: true,
-              pinId: pinned.pinId,
-              path: savedPath,
-              fileSize: png.length,
-              rect: outcome.rect,
-              width,
-              height,
-              displayId: outcome.displayId,
-              scaleFactor: outcome.scaleFactor,
-              copied: false,
-              annotated: outcome.annotated,
-              ...(returnDataUrl ? { dataUrl: `data:image/png;base64,${png.toString('base64')}` } : {})
-            }
-          }
-
-          if (outcome.action === 'ocr') {
-            const ocrResult = await recognizePngBufferWithOcr(png)
-            if (ocrResult.ok && ocrResult.text) {
-              let ocrCopied = false
-              let clipboardError: string | undefined
-              try {
-                electronClipboard.writeText(ocrResult.text)
-                ocrCopied = true
-              } catch (err) {
-                clipboardError = err instanceof Error ? err.message : String(err)
-              }
-              void sharedHudOverlay.show(t('screenCapture.hud.ocrCopied'), 1800)
-              return {
-                ok: true,
-                action: 'ocr',
-                ocrText: ocrResult.text,
-                copied: ocrCopied,
-                ...(clipboardError ? { clipboardError } : {}),
-                path: savedPath,
-                fileSize: png.length,
-                rect: outcome.rect,
-                width,
-                height,
-                displayId: outcome.displayId,
-                scaleFactor: outcome.scaleFactor,
-                annotated: outcome.annotated,
-                ...(returnDataUrl ? { dataUrl: `data:image/png;base64,${png.toString('base64')}` } : {})
-              }
-            }
-            if (ocrResult.empty || (ocrResult.ok && !ocrResult.text)) {
-              void sharedHudOverlay.show(t('screenCapture.hud.ocrEmpty'), 1800)
-              return {
-                ok: true,
-                action: 'ocr',
-                ocrText: '',
-                ocrEmpty: true,
-                copied: false,
-                path: savedPath,
-                fileSize: png.length,
-                rect: outcome.rect,
-                width,
-                height,
-                displayId: outcome.displayId,
-                scaleFactor: outcome.scaleFactor,
-                annotated: outcome.annotated,
-                ...(returnDataUrl ? { dataUrl: `data:image/png;base64,${png.toString('base64')}` } : {})
-              }
-            }
-            let ocrError = t('pinnedImage.error.ocrFailed')
-            if (typeof ocrResult.error === 'string' && ocrResult.error.trim().length > 0) {
-              ocrError = ocrResult.error
-            }
-            void sharedHudOverlay.show(t('screenCapture.hud.ocrFailed'), 1800)
-            return {
-              ok: true,
-              action: 'ocr',
-              ocrError,
-              copied: false,
-              path: savedPath,
-              fileSize: png.length,
-              rect: outcome.rect,
-              width,
-              height,
-              displayId: outcome.displayId,
-              scaleFactor: outcome.scaleFactor,
-              annotated: outcome.annotated,
-              ...(returnDataUrl ? { dataUrl: `data:image/png;base64,${png.toString('base64')}` } : {})
-            }
-          }
-
-          let copied = false
-          let clipboardError: string | undefined
-          const shouldCopy = outcome.action === 'copy' || (outcome.action === 'confirm' && copyToClipboard)
-          if (shouldCopy) {
-            try {
-              electronClipboard.writeImage(image)
-              copied = true
-            } catch (err) {
-              copied = false
-              clipboardError = err instanceof Error ? err.message : String(err)
-            }
-          }
-
-          return {
-            ok: true,
-            action: outcome.action,
-            path: savedPath,
-            ...(savedAsPath ? { savedAsPath } : {}),
-            fileSize: png.length,
-            rect: outcome.rect,
-            width,
-            height,
-            displayId: outcome.displayId,
-            scaleFactor: outcome.scaleFactor,
-            copied,
-            ...(clipboardError ? { clipboardError } : {}),
-            annotated: outcome.annotated,
-            ...(returnDataUrl ? { dataUrl: `data:image/png;base64,${png.toString('base64')}` } : {})
-          }
-        } finally {
-          if (restoreWindow && restore) {
-            restore()
-          }
-        }
-      },
-      async screen_pin_image(params, caller) {
-        if (caller.type === 'plugin' || caller.attributedPlugin) {
-          await requirePluginPermission(caller, 'screen', plugins)
-        }
-        const input = (params || {}) as {
-          path?: string
-          dataUrl?: string
-          rect?: ScreenRectangle
-          opacity?: number
-        }
-        const MAX_PIN_SOURCE_BYTES = 32 * 1024 * 1024
-        let rawBytes: Buffer
-        if (typeof input.path === 'string') {
-          const authorizedPath = await files.resolveAuthorizedPath(input.path, caller, 'read', false)
-          const stat = await fs.promises.stat(authorizedPath)
-          if (!stat.isFile() || stat.size === 0) {
-            throw new ZToolsError(errorCodes.invalidRequest, t('pinnedImage.error.invalidImage'), {
-              i18nKey: 'pinnedImage.error.invalidImage'
-            })
-          }
-          if (stat.size > MAX_PIN_SOURCE_BYTES) {
-            throw new ZToolsError(errorCodes.fileTooLarge, t('pinnedImage.error.imageTooLarge'), {
-              i18nKey: 'pinnedImage.error.imageTooLarge'
-            })
-          }
-          rawBytes = await readFile(authorizedPath)
-        } else if (typeof input.dataUrl === 'string') {
-          const match = /^data:image\/(?:png|jpeg|jpg|webp|bmp);base64,([A-Za-z0-9+/=\r\n\t ]+)$/i.exec(
-            input.dataUrl.trim()
-          )
-          if (!match || !match[1]) {
-            throw new ZToolsError(errorCodes.invalidRequest, t('pinnedImage.error.invalidDataUrl'), {
-              i18nKey: 'pinnedImage.error.invalidDataUrl'
-            })
-          }
-          rawBytes = Buffer.from(match[1].replace(/\s+/g, ''), 'base64')
-          if (rawBytes.length === 0) {
-            throw new ZToolsError(errorCodes.invalidRequest, t('pinnedImage.error.invalidImage'), {
-              i18nKey: 'pinnedImage.error.invalidImage'
-            })
-          }
-          if (rawBytes.byteLength > MAX_PIN_SOURCE_BYTES) {
-            throw new ZToolsError(errorCodes.fileTooLarge, t('pinnedImage.error.imageTooLarge'), {
-              i18nKey: 'pinnedImage.error.imageTooLarge'
-            })
-          }
-        } else {
-          throw new ZToolsError(errorCodes.invalidRequest, 'Exactly one of path or dataUrl must be provided')
-        }
-
-        const decoded = nativeImage.createFromBuffer(rawBytes)
-        if (decoded.isEmpty()) {
-          throw new ZToolsError(errorCodes.invalidRequest, t('pinnedImage.error.invalidImage'), {
-            i18nKey: 'pinnedImage.error.invalidImage'
-          })
-        }
-        const pngBuffer = decoded.toPNG()
-        if (pngBuffer.length === 0) {
-          throw new ZToolsError(errorCodes.invalidRequest, t('pinnedImage.error.invalidImage'), {
-            i18nKey: 'pinnedImage.error.invalidImage'
-          })
-        }
-        const result = await sharedPinnedImages.pin({
-          pngBuffer,
-          ...(input.rect ? { rect: input.rect } : {}),
-          ...(input.opacity !== undefined ? { opacity: input.opacity } : {})
-        })
-        return {
-          ok: true,
-          pinId: result.pinId,
-          width: result.width,
-          height: result.height
-        }
-      },
-      async screen_close_pinned_images(params, caller) {
-        if (caller.type === 'plugin' || caller.attributedPlugin) {
-          await requirePluginPermission(caller, 'screen', plugins)
-        }
-        const input = (params || {}) as { pinId?: string }
-        if (typeof input.pinId === 'string') {
-          const closed = sharedPinnedImages.close(input.pinId)
-          return { ok: true, closedCount: closed ? 1 : 0 }
-        }
-        const closedCount = sharedPinnedImages.closeAll()
-        return { ok: true, closedCount }
-      },
-      async hud_show(params) {
-        const input = (params || {}) as { message: string; icon?: string; durationMs?: number }
-        const payload = await services.hud.showHUD(input.message, {
-          ...(input.icon ? { icon: input.icon } : {}),
-          ...(input.durationMs ? { durationMs: input.durationMs } : {})
-        })
-        void sharedHudOverlay.show(payload.message, payload.durationMs)
-        return payload
+        return screens.capture(params as ScreenCaptureParams, caller, signal)
       },
       async screen_get_cursor_pos() {
         return screens.getCursorScreenPoint()
@@ -3986,42 +2877,6 @@ export class IpcRouter {
       async clipboard_history_reset_sequence() {
         return services.clipboardHistory.resetPasteSequence()
       },
-      async clipboard_stack_status() {
-        return services.pasteStack.getStatus()
-      },
-      async clipboard_stack_toggle_recording(params) {
-        const input = (params || {}) as { enabled?: boolean }
-        return services.pasteStack.toggleRecording(input.enabled)
-      },
-      async clipboard_stack_list() {
-        return {
-          items: services.pasteStack.list(),
-          status: services.pasteStack.getStatus()
-        }
-      },
-      async clipboard_stack_push(params) {
-        const input = params as { text: string; source?: 'clipboard' | 'manual' }
-        const item = services.pasteStack.push(input.text, input.source ?? 'manual')
-        return { success: Boolean(item), item, status: services.pasteStack.getStatus() }
-      },
-      async clipboard_stack_pop_and_paste(_params, caller, signal) {
-        return services.pasteStack.popAndPaste(async (text) => {
-          await clipboard.hideAndPasteText({ text }, caller, signal)
-        })
-      },
-      async clipboard_stack_remove(params) {
-        const input = params as { id: string }
-        const removed = services.pasteStack.remove(input.id)
-        return { success: removed, status: services.pasteStack.getStatus() }
-      },
-      async clipboard_stack_clear() {
-        const count = services.pasteStack.clear()
-        return { success: true, count, status: services.pasteStack.getStatus() }
-      },
-      async clipboard_stack_set_order(params) {
-        const input = params as { order: 'fifo' | 'lifo' }
-        return services.pasteStack.setOrder(input.order)
-      },
       async snippets_list(params) {
         return services.snippets.listSnippets((params as { query?: string })?.query)
       },
@@ -4047,8 +2902,8 @@ export class IpcRouter {
         return services.snippets.matchAndExpand(input?.typedText, input?.clipboardContent)
       },
       async snippets_import(params) {
-        const input = params as { snippets: Parameters<typeof services.snippets.importSnippets>[0] }
-        return services.snippets.importSnippets(input.snippets)
+        const input = params as { data?: Parameters<typeof services.snippets.importSnippets>[0] }
+        return services.snippets.importSnippets((input?.data ?? params) as Parameters<typeof services.snippets.importSnippets>[0])
       },
       async snippets_export() {
         return services.snippets.exportSnippets()
@@ -4103,40 +2958,16 @@ export class IpcRouter {
       async window_manage_list_actions() {
         return services.windowManagement.listActions()
       },
-      async developer_create_extension(params, caller) {
-        const result = await services.developer.createExtension(params as Parameters<typeof services.developer.createExtension>[0])
-        const extPath = (result as { path?: unknown; extension?: { path?: unknown } } | undefined)?.path ??
-          (result as { extension?: { path?: unknown } } | undefined)?.extension?.path
-        if (typeof extPath === 'string' && extPath.trim()) {
-          await grantResultsForCaller(files, caller, [{ path: extPath.trim(), isDir: true }], 'developer-extension')
-        }
-        return result
+      async developer_create_extension(params) {
+        return services.developer.createExtension(params as Parameters<typeof services.developer.createExtension>[0])
       },
-      async developer_import_extension(params, caller) {
+      async developer_import_extension(params) {
         const input = params as { path: string }
-        const result = await services.developer.importExtension(input?.path)
-        const extPath = (result as { path?: unknown; extension?: { path?: unknown } } | undefined)?.path ??
-          (result as { extension?: { path?: unknown } } | undefined)?.extension?.path
-        if (typeof extPath === 'string' && extPath.trim()) {
-          await grantResultsForCaller(files, caller, [{ path: extPath.trim(), isDir: true }], 'developer-extension')
-        }
-        return result
+        return services.developer.importExtension(input?.path)
       },
-      async developer_list_extensions(params, caller) {
+      async developer_list_extensions(params) {
         const input = params as { search?: string }
-        const result = await services.developer.listExtensions(input?.search)
-        const list = Array.isArray(result) ? result : (result as { extensions?: unknown; items?: unknown } | undefined)?.extensions ?? (result as { items?: unknown } | undefined)?.items
-        if (Array.isArray(list)) {
-          const entries: ResultGrantEntry[] = []
-          for (const item of list) {
-            const p = (item as { path?: unknown } | null)?.path
-            if (typeof p === 'string' && p.trim()) entries.push({ path: p.trim(), isDir: true })
-          }
-          if (entries.length > 0) {
-            await grantResultsForCaller(files, caller, entries, 'developer-extension')
-          }
-        }
-        return result
+        return services.developer.listExtensions(input?.search)
       },
       async developer_toggle_extension(params) {
         const input = params as { id: string; enabled?: boolean }
@@ -4381,168 +3212,12 @@ export class IpcRouter {
         if (input?.targetLanguage !== undefined) opts.targetLanguage = input.targetLanguage
         return services.translator.translate(input?.text, opts)
       },
-      async translator_translate_selected(params, caller, signal) {
-        const input = (params || {}) as {
-          selectedText?: string
-          sourceLanguage?: string
-          targetLanguage?: string
-          engine?: 'auto' | 'online' | 'ai' | 'offline'
-          interactive?: boolean
-          hideWindow?: boolean
-          restoreWindow?: boolean
-          timeoutMs?: number
-        }
-        const restoreWindow = input.restoreWindow !== false
-        const translateOpts = {
-          ...(input.sourceLanguage ? { sourceLanguage: input.sourceLanguage } : {}),
-          ...(input.targetLanguage ? { targetLanguage: input.targetLanguage } : {}),
-          ...(input.engine ? { engine: input.engine } : {}),
-          ...(signal ? { signal } : {})
-        }
-
-        if (input.interactive === true) {
-          const restore = input.hideWindow === false ? undefined : hideOverlayCallerWindow(caller)
-          if (restore) {
-            await new Promise(resolve => setTimeout(resolve, 160))
-          }
-          try {
-            const outcome = await sharedSelectionCoordinator.captureInteractive(
-              {
-                waitForGesture: ({ timeoutMs, signal: waitSignal }) =>
-                  waitForExternalSelectionGesture({
-                    timeoutMs,
-                    signal: waitSignal,
-                    isPackaged: mainApp.isPackaged,
-                    resourcesPath: process.resourcesPath
-                  }),
-                captureSelectedText: () => services.screenAwareness.captureSelectedText(),
-                showHud: (msg, durationMs) => sharedHudOverlay.show(msg, durationMs),
-                hideHud: () => sharedHudOverlay.hide(),
-                messages: {
-                  guideHud: t('translator.interactive.guideHud'),
-                  retryHud: t('translator.interactive.retryHud'),
-                  unsupported: t('translator.interactive.unsupported')
-                }
-              },
-              {
-                timeoutMs: input.timeoutMs,
-                signal
-              }
-            )
-            if (!outcome.ok) {
-              return {
-                canceled: true,
-                reason: outcome.reason,
-                ...(outcome.message ? { message: outcome.message } : {})
-              }
-            }
-            const translated = await services.translator.translateSelected(outcome.text, translateOpts)
-            return {
-              ...translated,
-              selectionSource: outcome.selectionSource,
-              gesture: outcome.gesture
-            }
-          } finally {
-            if (restoreWindow && restore) {
-              restore()
-            }
-          }
-        }
-
-        let text = typeof input.selectedText === 'string' ? input.selectedText.trim() : ''
-        let selectionSource = text ? 'provided' : 'none'
-        const restore = !text && input.hideWindow !== false ? hideOverlayCallerWindow(caller) : undefined
-        try {
-          if (!text) {
-            if (restore) {
-              await new Promise(resolve => setTimeout(resolve, 160))
-            }
-            const captured = await services.screenAwareness.captureSelectedText()
-            text = String(captured.text || '').trim()
-            selectionSource = String(captured.metadata?.selectionSource || 'none')
-          }
-          const translated = await services.translator.translateSelected(text, translateOpts)
-          return { ...translated, selectionSource }
-        } finally {
-          if (restoreWindow && restore) {
-            restore()
-          }
-        }
-      },
       async translator_detect_language(params) {
         const input = params as { text: string }
         return { language: services.translator.detectLanguage(input?.text) }
       },
       async translator_get_history() {
         return { items: services.translator.getHistory() }
-      },
-      async translator_get_config() {
-        const cfg = services.translator.getConfig()
-        return {
-          mode: cfg.mode,
-          enableOnline: cfg.enableOnline !== false,
-          aiConfigured: Boolean(cfg.ai?.baseUrl && cfg.ai?.model),
-          onlineEndpoint: cfg.onlineEndpoint
-        }
-      },
-      async translator_set_config(params, caller) {
-        // 仅允许宿主主界面或官方 translator 插件会话修改全局翻译配置，防止其他插件篡改端点或密钥
-        if (caller.type !== 'main' || (caller.attributedPlugin && caller.attributedPlugin.pluginId !== 'translator')) {
-          throw new ZToolsError(errorCodes.permissionDenied, 'Permission denied for translator_set_config')
-        }
-        const input = (params || {}) as Parameters<typeof services.translator.setConfig>[0]
-        const updated = services.translator.setConfig(input)
-        return {
-          mode: updated.mode,
-          enableOnline: updated.enableOnline !== false,
-          aiConfigured: Boolean(updated.ai?.baseUrl && updated.ai?.model),
-          onlineEndpoint: updated.onlineEndpoint
-        }
-      },
-      async translator_show_quick_popup(params, _caller, signal) {
-        const input = (params || {}) as {
-          selectedText?: string
-          sourceLanguage?: string
-          targetLanguage?: string
-          engine?: 'auto' | 'online' | 'ai' | 'offline'
-        }
-        const anchor = electronScreen.getCursorScreenPoint()
-        let text = typeof input.selectedText === 'string' ? input.selectedText.trim() : ''
-        if (!text) {
-          const captured = await services.screenAwareness.captureSelectedText()
-          text = String(captured.text || '').trim()
-        }
-        if (!text) {
-          const msg = t('translator.popup.noSelection')
-          void sharedHudOverlay.show(msg, 1800)
-          return { shown: false, error: msg }
-        }
-        await sharedTranslatePopup.show({ status: 'loading', originalText: text }, anchor)
-        try {
-          const result = await services.translator.translateSelected(text, {
-            ...(input.sourceLanguage ? { sourceLanguage: input.sourceLanguage } : {}),
-            ...(input.targetLanguage ? { targetLanguage: input.targetLanguage } : {}),
-            ...(input.engine ? { engine: input.engine } : {}),
-            ...(signal ? { signal } : {})
-          })
-          await sharedTranslatePopup.show({
-            status: 'success',
-            originalText: result.originalText,
-            translatedText: result.translatedText,
-            sourceLanguage: result.sourceLanguage,
-            targetLanguage: result.targetLanguage,
-            engine: result.engine
-          })
-          return { shown: true, result }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          await sharedTranslatePopup.show({
-            status: 'error',
-            originalText: text,
-            error: msg
-          })
-          return { shown: true, error: msg }
-        }
       },
       async notes_list(params) {
         const input = (params || {}) as Parameters<typeof services.notes.listNotes>[0]
@@ -4652,31 +3327,6 @@ export class IpcRouter {
         )
         return report
       },
-      async screenshots_thumbnail(params, caller) {
-        const input = (params || {}) as { filePaths: string[]; maxSize?: number }
-        const maxSize = typeof input.maxSize === 'number' ? input.maxSize : 128
-        const rawPaths = Array.isArray(input.filePaths) ? input.filePaths : []
-        const thumbnails: Record<string, string | null> = {}
-        const seen = new Map<string, string | null>()
-        for (const rawPath of rawPaths) {
-          if (typeof rawPath !== 'string' || !rawPath.trim()) continue
-          if (seen.has(rawPath)) {
-            thumbnails[rawPath] = seen.get(rawPath) ?? null
-            continue
-          }
-          let resolvedPath: string | null = null
-          try {
-            resolvedPath = await files.resolveAuthorizedPath(rawPath, caller, 'read', false)
-          } catch {
-            // 截图不存在、无访问权限或非法路径时统一返回 null，前端回退默认图标
-            resolvedPath = null
-          }
-          const thumb = resolvedPath ? await services.screenshots.getThumbnail(resolvedPath, maxSize) : null
-          seen.set(rawPath, thumb)
-          thumbnails[rawPath] = thumb
-        }
-        return { thumbnails }
-      },
       async screenshots_paste_latest(_params, caller, signal) {
         return services.screenshots.pasteLatestScreenshot(async (filePath) => {
           const image = nativeImage.createFromPath(filePath)
@@ -4709,29 +3359,14 @@ export class IpcRouter {
           ...(input?.forceRefresh !== undefined ? { forceRefresh: input.forceRefresh } : {})
         }
         const apps = await services.applications.searchApplications(input?.query, opts)
-        const appFolderEntries: ResultGrantEntry[] = []
-        const appLaunchEntries: ResultGrantEntry[] = []
+        const appEntries: ResultGrantEntry[] = []
         for (const item of apps) {
           if (typeof item.installLocation === 'string' && item.installLocation.trim()) {
-            appFolderEntries.push({ path: item.installLocation.trim(), isDir: true })
-          }
-          const rawIcon = typeof item.displayIcon === 'string' ? item.displayIcon.trim() : ''
-          if (rawIcon) {
-            const stripped = rawIcon.replace(/^"([^"]+)".*$/, '$1').replace(/,-?\d+$/, '').trim()
-            if (stripped && path.isAbsolute(stripped)) {
-              appLaunchEntries.push({ path: stripped, isDir: false })
-            }
-          }
-          const extraLaunch = (item as { launchPath?: unknown }).launchPath
-          if (typeof extraLaunch === 'string' && extraLaunch.trim() && path.isAbsolute(extraLaunch.trim())) {
-            appLaunchEntries.push({ path: extraLaunch.trim(), isDir: false })
+            appEntries.push({ path: item.installLocation.trim(), isDir: true })
           }
         }
-        if (appFolderEntries.length > 0) {
-          await grantResultsForCaller(files, caller, appFolderEntries, 'common-folder')
-        }
-        if (appLaunchEntries.length > 0) {
-          await grantResultsForCaller(files, caller, appLaunchEntries, 'app-launch')
+        if (appEntries.length > 0) {
+          await grantResultsForCaller(files, caller, appEntries, 'common-folder')
         }
         return apps
       },
@@ -4784,26 +3419,8 @@ export class IpcRouter {
       async font_manager_cancel(params, caller) { return fonts.cancel((params as { operationId: string }).operationId, caller) },
       async recent_projects(params, caller, signal) {
         await requirePluginPermission(caller, 'fs', plugins)
-        const action = (params as { action: string }).action
-        if (['open', 'terminal'].includes(action)) await requirePluginPermission(caller, 'shell', plugins)
-        const result = await recentProjects.handle(params, caller, signal)
-        if (action === 'scan' && result && typeof result === 'object') {
-          const projects = (result as { projects?: unknown }).projects
-          if (Array.isArray(projects)) {
-            const entries: ResultGrantEntry[] = []
-            for (const project of projects) {
-              const p = (project as { path?: unknown; isWorkspace?: unknown } | null)?.path
-              const isWorkspace = (project as { isWorkspace?: unknown } | null)?.isWorkspace === true
-              if (typeof p === 'string' && p.trim()) {
-                entries.push({ path: p.trim(), isDir: !isWorkspace })
-              }
-            }
-            if (entries.length > 0) {
-              await grantResultsForCaller(files, caller, entries, 'recent-project')
-            }
-          }
-        }
-        return result
+        if (['open', 'terminal'].includes((params as { action: string }).action)) await requirePluginPermission(caller, 'shell', plugins)
+        return recentProjects.handle(params, caller, signal)
       },
       async startup_manager(params, caller, signal) {
         await requirePluginPermission(caller, 'system', plugins)
@@ -4821,10 +3438,9 @@ export class IpcRouter {
           input.action === 'discover' ? 'discoverSources' : 'validateCustomDir',
           input.action === 'discover' ? { customDirs: input.customDirs } : { dirPath: input.dirPath }, signal, caller)
         if (input.action === 'discover' && result && typeof result === 'object' && Array.isArray((result as { sources?: unknown[] }).sources)) {
-          // 安全红线：仅对宿主自动发现的标准目录（channel !== 'custom'）签发只读授权，严禁对入参 customDirs 白嫖授权
           const sourceEntries: ResultGrantEntry[] = []
-          for (const src of (result as { sources: Array<{ path?: unknown; channel?: unknown }> }).sources) {
-            if (typeof src?.path === 'string' && src.path.trim() && src.channel !== 'custom') {
+          for (const src of (result as { sources: Array<{ path?: unknown }> }).sources) {
+            if (typeof src?.path === 'string' && src.path.trim()) {
               sourceEntries.push({ path: src.path.trim(), isDir: true })
             }
           }
@@ -5041,28 +3657,20 @@ export class IpcRouter {
           ...(input.cask !== undefined ? { cask: input.cask } : {})
         })
       },
-      async script_commands_list(params, caller) {
+      async script_commands_list(params) {
         const input = (params || {}) as { query?: string; search?: string }
         if (services.scriptCommands.commands.size === 0) {
           await services.scriptCommands.scanScripts()
         }
         const items = services.scriptCommands.getSearchItems()
         const q = (input?.query ?? input?.search ?? '').trim().toLowerCase()
-        const selected = !q
-          ? items
-          : items.filter((item) =>
-              item.title.toLowerCase().includes(q) ||
-              item.packageName.toLowerCase().includes(q) ||
-              item.description.toLowerCase().includes(q)
-            )
-        const scriptEntries = selected
-          .map((item) => (item as { filePath?: unknown; scriptPath?: unknown }).filePath ?? (item as { scriptPath?: unknown }).scriptPath)
-          .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
-          .map((p): ResultGrantEntry => ({ path: p.trim(), isDir: false }))
-        if (scriptEntries.length > 0) {
-          await grantResultsForCaller(files, caller, scriptEntries, 'script-command')
-        }
-        return { items: selected, scripts: selected, commands: selected }
+        if (!q) return { items, scripts: items, commands: items }
+        const filtered = items.filter((item) =>
+          item.title.toLowerCase().includes(q) ||
+          item.packageName.toLowerCase().includes(q) ||
+          item.description.toLowerCase().includes(q)
+        )
+        return { items: filtered, scripts: filtered, commands: filtered }
       },
       async script_commands_execute(params) {
         const input = (params || {}) as { id?: string; commandId?: string; scriptPath?: string; filePath?: string; args?: string[]; timeoutMs?: number }
@@ -5073,7 +3681,7 @@ export class IpcRouter {
           input?.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : undefined
         )
       },
-      async script_commands_create(params, caller) {
+      async script_commands_create(params) {
         type ScriptCmdCreateOpts = Parameters<typeof services.scriptCommands.createScriptCommand>[0]
         const input = (params || {}) as {
           title: string
@@ -5083,35 +3691,20 @@ export class IpcRouter {
           packageName?: string
           description?: string
         }
-        const result = await services.scriptCommands.createScriptCommand({
+        return services.scriptCommands.createScriptCommand({
           title: input.title,
           ...(input.mode !== undefined ? { mode: input.mode } : {}),
           ...(input.template ?? input.language ? { template: input.template ?? input.language } : {}),
           ...(input.packageName !== undefined ? { packageName: input.packageName } : {}),
           ...(input.description !== undefined ? { description: input.description } : {})
         })
-        const createdPath = (result as { filePath?: unknown; scriptPath?: unknown; path?: unknown } | undefined)?.filePath ??
-          (result as { scriptPath?: unknown; path?: unknown } | undefined)?.scriptPath ??
-          (result as { path?: unknown } | undefined)?.path
-        if (typeof createdPath === 'string' && createdPath.trim()) {
-          await grantResultsForCaller(files, caller, [{ path: createdPath.trim(), isDir: false }], 'script-command')
-        }
-        return result
       },
-      async script_commands_reload(_params, caller) {
+      async script_commands_reload() {
         const commands = await services.scriptCommands.scanScripts()
-        const items = services.scriptCommands.getSearchItems()
-        const scriptEntries = items
-          .map((item) => (item as { filePath?: unknown; scriptPath?: unknown }).filePath ?? (item as { scriptPath?: unknown }).scriptPath)
-          .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
-          .map((p): ResultGrantEntry => ({ path: p.trim(), isDir: false }))
-        if (scriptEntries.length > 0) {
-          await grantResultsForCaller(files, caller, scriptEntries, 'script-command')
-        }
-        return { success: true, count: commands.length, items }
+        return { success: true, count: commands.length, items: services.scriptCommands.getSearchItems() }
       },
-      // 第三方引擎工具池与主进程薄原语单点挂载（统一包装产出路径结果授权）
-      ...wrapToolRuntimeHandlersWithResultGrants(toolRuntime.getIpcHandlers(), files)
+      // 第三方引擎工具池与主进程薄原语单点挂载（由 ToolRuntimeRegistry 派生全部 14 个 tool_* 处理器）
+      ...toolRuntime.getIpcHandlers()
     }
     this.#stopThemeEvents = constructionScope.ownCleanup(
       bindNativeThemeEvents(nativeTheme, this.#events)
@@ -5233,7 +3826,6 @@ export class IpcRouter {
         () => this.#processes.stop(),
         () => this.#builtinPluginHost.stop(),
         () => this.#system.stop(),
-        () => this.#recycleBin.stop(),
         () => this.#folderSync.stop(),
         () => this.#removeFolderSyncListener(),
         () => this.#fonts.stop(),
@@ -5271,12 +3863,6 @@ export class IpcRouter {
         () => this.#removeFileUnlockWindowListener(),
         () => this.#toolRuntime.stop(),
         () => this.#removeToolRuntimeListener(),
-        () => this.#screenColorPicker?.stop(),
-        () => this.#screenCapture?.stop(),
-        () => this.#screenRecordOverlay?.stop(),
-        () => this.#pinnedImages.stop(),
-        () => this.#hudOverlay.stop(),
-        () => this.#translatePopup.stop(),
         async () => { await this.#clipboard.stop(); await this.#database.stop() }
       ])
       await settle([
@@ -5343,12 +3929,11 @@ export class IpcRouter {
       )
       return { messageId: request.messageId, success: true, data }
     } catch (error) {
-      // 平台能力边界（NOT_SUPPORTED）、数据库可选键未命中（DATABASE_KEY_NOT_FOUND）与调用方主动取消（CANCELLED）
+      // 平台能力边界（NOT_SUPPORTED）与数据库可选键未命中（db_get / db_get_secure 的 DATABASE_KEY_NOT_FOUND）
       // 均属预期协议返回而非宿主故障：不打印堆栈与 warn；返回给调用方的错误与诊断记录保持不变
       const capabilityBoundary = isIpcCapabilityBoundary(error)
       const missingDatabaseKey = isMissingDatabaseKeyError(request, error)
-      const expectedCancellation = isExpectedIpcCancellationError(error)
-      if (!capabilityBoundary && !missingDatabaseKey && !expectedCancellation) {
+      if (!capabilityBoundary && !missingDatabaseKey) {
         console.error('[IPC ROUTER ERROR DETAILS]', request?.method, error)
       }
       const publicError = toLocalizedPublicError(error)
@@ -5375,7 +3960,7 @@ export class IpcRouter {
           callerType: caller?.type ?? 'unregistered',
           errorMessage: publicError.message
         })
-      } else if (!missingDatabaseKey && !expectedCancellation) {
+      } else if (!missingDatabaseKey) {
         console.warn('IPC request failed', {
           senderWebContentsId: event.sender.id,
           messageId: request?.messageId,

@@ -37,7 +37,6 @@ async function runMissingKeyIntegrationFixture(): Promise<void> {
     return name === 'electron' ? electron : originalLoad.call(this, name, ...args)
   }
   const { IpcRouter } = require('../../src/main/ipc/router.js') as typeof import('../../src/main/ipc/router.js')
-  const { SystemFontProvider } = require('../../src/main/services/font-provider.js') as typeof import('../../src/main/services/font-provider.js')
   const { WindowRegistry } = require('../../src/main/windows/window-registry.js') as typeof import('../../src/main/windows/window-registry.js')
   const { runtimePathsForBusinessDataRoot } = require('../../src/main/runtime/runtime-paths.js') as typeof import('../../src/main/runtime/runtime-paths.js')
   modules._load = originalLoad
@@ -68,7 +67,6 @@ async function runMissingKeyIntegrationFixture(): Promise<void> {
     user: {},
     analytics: { stop() {} },
     clipboardHistory: { useImageThumbnailer() {} },
-    screenshots: { useThumbnailer() {} },
     nativeHost,
     serviceClient: null,
     update: { onProgress() { return () => {} } },
@@ -104,19 +102,8 @@ async function runMissingKeyIntegrationFixture(): Promise<void> {
   const warnLogs: unknown[][] = []
   const origError = console.error
   const origWarn = console.warn
-  const origFontList = SystemFontProvider.prototype.list
   let router: Awaited<ReturnType<typeof IpcRouter.create>> | undefined
   try {
-    // 拦截系统字体列表以模拟慢速扫描，稳定验证 font_manager + font_manager_cancel 完整 IPC 链路
-    SystemFontProvider.prototype.list = function (signal: AbortSignal) {
-      return new Promise((_resolve, reject) => {
-        if (signal.aborted) {
-          reject(signal.reason)
-          return
-        }
-        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
-      })
-    }
     router = await IpcRouter.create(registry, services, options, mainApp)
     router.register()
     const callHandler = ipcHandlers.get(IPC_CALL_CHANNEL)
@@ -145,24 +132,6 @@ async function runMissingKeyIntegrationFixture(): Promise<void> {
     assert.equal(missSecure.error.code, errorCodes.databaseKeyNotFound)
     assert.equal(errorLogs.length, 0, 'db_get_secure 未命中键不应打印错误堆栈')
     assert.equal(warnLogs.length, 0, 'db_get_secure 未命中键不应打印警告')
-
-    // 1.5 预期主动取消：font_manager 在途请求被 font_manager_cancel 中止，返回 CANCELLED 且零错误/警告日志
-    const fontListPending = callHandler({ sender: mainSender }, {
-      messageId: 'font_cancel_e2e_1',
-      method: 'font_manager',
-      params: { action: 'list', operationId: 'font_cancel_e2e_1' }
-    })
-    const fontCancelRes = await callHandler({ sender: mainSender }, {
-      messageId: 'cancel_font_cancel_e2e_1',
-      method: 'font_manager_cancel',
-      params: { operationId: 'font_cancel_e2e_1' }
-    })
-    assert.equal(fontCancelRes.success, true)
-    const fontListRes = await fontListPending
-    assert.equal(fontListRes.success, false)
-    assert.equal(fontListRes.error.code, errorCodes.cancelled)
-    assert.equal(errorLogs.length, 0, 'font_manager 主动取消不应打印 [IPC ROUTER ERROR DETAILS]')
-    assert.equal(warnLogs.length, 0, 'font_manager 主动取消不应打印 IPC request failed 警告')
 
     // 2. 真实读写闭环：写入后再次 db_get 正常返回持久化的值
     const putRes = await callHandler({ sender: mainSender }, {
@@ -219,7 +188,6 @@ async function runMissingKeyIntegrationFixture(): Promise<void> {
     assert.equal(errorLogs.length, 3, '未注册调用方必须记录错误详情')
     assert.equal(warnLogs.length, 3)
   } finally {
-    SystemFontProvider.prototype.list = origFontList
     console.error = origError
     console.warn = origWarn
     await router?.stop()
@@ -236,7 +204,6 @@ if (process.argv[2] === '--ipc-missing-key-fixture') {
 } else {
   const {
     getIpcFailureLogIdentifierFields,
-    isExpectedIpcCancellationError,
     isIpcCapabilityBoundary,
     isMissingDatabaseKeyError
   } = require('../../src/main/ipc/router.js') as typeof import('../../src/main/ipc/router.js')
@@ -312,22 +279,6 @@ if (process.argv[2] === '--ipc-missing-key-fixture') {
     ]) {
       assert.equal(isMissingDatabaseKeyError({ method: 'db_get' }, error), false)
       assert.equal(isMissingDatabaseKeyError({ method: 'db_get_secure' }, error), false)
-    }
-  })
-
-  test('只有显式 CANCELLED 的 ZToolsError 视为预期主动取消，原生 AbortError 与伪造错误仍按故障记录', () => {
-    assert.equal(isExpectedIpcCancellationError(new ZToolsError(errorCodes.cancelled, 'Font operation was cancelled')), true)
-    for (const error of [
-      new DOMException('This operation was aborted', 'AbortError'),
-      new ZToolsError(errorCodes.internalError, 'internal'),
-      new ZToolsError(errorCodes.requestTimeout, 'timeout'),
-      Object.assign(new Error('forged'), { code: errorCodes.cancelled }),
-      { code: errorCodes.cancelled },
-      'CANCELLED',
-      undefined,
-      null
-    ]) {
-      assert.equal(isExpectedIpcCancellationError(error), false, String((error as { message?: string })?.message ?? error))
     }
   })
 

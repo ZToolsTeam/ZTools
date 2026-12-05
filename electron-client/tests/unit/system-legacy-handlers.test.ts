@@ -627,7 +627,7 @@ test('最近项目旧接口：扫描与打开一律要求新版接口，调用�
         ] as const) {
           const result = await h.handleVscodeProjects(fn, params) as Result
           assert.equal(result.success, false); assert.equal(result.errorCode, 'UNSUPPORTED_ACTION')
-          assert.match(result.error!, /请更新 IDE 最近项目插件/)
+          assert.match(result.error!, /请更新最近项目插件/)
           assert.equal(result.projects, undefined)
         }
         assert.equal((await h.handleVscodeProjects('other', {}) as Result).errorCode, 'UNSUPPORTED_ACTION')

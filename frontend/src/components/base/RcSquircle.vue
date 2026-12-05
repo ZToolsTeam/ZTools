@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, ref } from 'vue'
 import BrandGlyph from './BrandGlyph.vue'
 import { glyphHue, isGlyph } from '@/utils/brandIcons'
 
@@ -21,12 +21,6 @@ const props = defineProps({
 
 const imageFailed = ref(false)
 const imageLoaded = ref(false)
-
-// 列表项复用切换图片地址时重置加载与失败状态，防止永久卡死在旧状态
-watch(() => props.src, () => {
-  imageFailed.value = false
-  imageLoaded.value = false
-})
 
 const sizePx = computed(() => {
   const n = typeof props.size === 'number' ? props.size : parseFloat(props.size)

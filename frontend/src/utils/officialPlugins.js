@@ -151,7 +151,7 @@ export const OFFICIAL_PLUGINS_MAP = Object.freeze({
     pluginId: 'snippets',
     name: '快捷短语',
     title: '快捷短语',
-    description: '保存常用文本片段与回复模板，支持按关键词快速搜索与一键粘贴，支持日期与剪贴板动态变量',
+    description: '保存常用文本片段与回复模板，输入简短缩写即可自动展开为完整内容，支持日期与剪贴板动态变量',
     category: '办公效率',
     keyword: 'snippets snippet 短语 快捷 文本 宏 模板 snippets',
     faIcon: 'fa-font',

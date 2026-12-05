@@ -206,9 +206,9 @@ describe('StoreCatalogManager 作者署名与来源分类', () => {
 
 describe('StoreCatalogManager 搜索按匹配程度排序', () => {
   const catalog = [
-    { id: 'ocr-pro', name: '图片识字增强', description: '截屏后识别文字', downloads: 9000, author: 'alice', is_official: false, source_type: 'community' },
-    { id: 'screenshot', name: '截屏与贴图', description: '查看截图', downloads: 10, author: 'ZTools Team', is_official: true },
-    { id: 'snip', name: '截屏标注', description: '', downloads: 500, author: 'bob', is_official: false, source_type: 'community' },
+    { id: 'ocr-pro', name: '图片识字增强', description: '截图后识别文字', downloads: 9000, author: 'alice', is_official: false, source_type: 'community' },
+    { id: 'screenshot', name: '截图历史', description: '查看截图', downloads: 10, author: 'ZTools Team', is_official: true },
+    { id: 'snip', name: '截图标注', description: '', downloads: 500, author: 'bob', is_official: false, source_type: 'community' },
     { id: 'clipboard', name: '剪贴板', description: '', downloads: 99999, author: 'carol', is_official: false, source_type: 'community' },
     { id: 'pdf-tools', name: 'PDF 工具箱', description: '合并拆分', keywords: ['pdf', '合并'], downloads: 3, author: 'dave', is_official: false, source_type: 'community' }
   ]
@@ -219,15 +219,15 @@ describe('StoreCatalogManager 搜索按匹配程度排序', () => {
   })
 
   it('有搜索词时先按匹配程度，同档官方在前、再按下载量；只在描述里出现的排最后', async () => {
-    const res = await manager().query({ keyword: '截屏' })
+    const res = await manager().query({ keyword: '截图' })
     expect(res.list.map((p) => p.pluginId)).toEqual(['screenshot', 'snip', 'ocr-pro'])
     expect(res.total).toBe(3)
   })
 
   it('拼音、首字母与触发词都能搜到；没有搜索词时保持官方置顶 + 下载量排序', async () => {
     const m = manager()
-    expect((await m.query({ keyword: 'jp' })).list[0].pluginId).toBe('screenshot')
-    expect((await m.query({ keyword: 'jieping' })).list.map((p) => p.pluginId)).toEqual(['screenshot', 'snip'])
+    expect((await m.query({ keyword: 'jt' })).list[0].pluginId).toBe('screenshot')
+    expect((await m.query({ keyword: 'jietu' })).list.map((p) => p.pluginId)).toEqual(['screenshot', 'snip'])
     expect((await m.query({ keyword: '合并' })).list.map((p) => p.pluginId)).toEqual(['pdf-tools'])
     expect((await m.query({ keyword: 'alice' })).list.map((p) => p.pluginId)).toEqual(['ocr-pro'])
     const all = await m.query({})

@@ -973,11 +973,11 @@ interface PdfJsResolvedPaths {
 
 let cachedPdfJsPaths: PdfJsResolvedPaths | null = null
 
-/** 解析 pdfjs-dist 本地精简入口、Worker 入口以及 CMap/标准字体的真实本地文件系统目录路径 */
+/** 解析 pdfjs-dist 本地入口、Worker 入口以及 CMap/标准字体的真实本地文件系统目录路径 */
 function resolvePdfJsPaths(): PdfJsResolvedPaths {
   if (cachedPdfJsPaths) return cachedPdfJsPaths
-  const entryPath = require.resolve('pdfjs-dist/legacy/build/pdf.min.mjs')
-  const workerEntryPath = require.resolve('pdfjs-dist/legacy/build/pdf.worker.min.mjs')
+  const entryPath = require.resolve('pdfjs-dist/legacy/build/pdf.mjs')
+  const workerEntryPath = require.resolve('pdfjs-dist/legacy/build/pdf.worker.mjs')
   const pkgRoot = path.resolve(path.dirname(entryPath), '..', '..')
   cachedPdfJsPaths = {
     entryPath,
@@ -1051,9 +1051,9 @@ export async function loadPdfJs(): Promise<{
   ensureTopLevelCanvasGlobals()
   const { entryPath, workerEntryPath, cMapUrl, standardFontDataUrl } = resolvePdfJsPaths()
   const mod = (await import(pathToFileURL(entryPath).href)) as PdfJsModuleLike
-  // 无论纯 Node 还是 Electron utilityProcess，pdf.min.mjs 可能默认预填 './pdf.worker.mjs' 或留空；
-  // 打包裁剪后仅保留 pdf.worker.min.mjs，必须无条件覆写为本地 pdf.worker.min.mjs 的 file:// URL。
-  if (mod.GlobalWorkerOptions) {
+  // Electron utilityProcess 下 pdfjs-dist 判定 isNodeJS=false 时不会自动填充 GlobalWorkerOptions.workerSrc，
+  // 必须显式指定本地 pdf.worker.mjs 的 file:// URL，确保 fake worker 回退加载稳定成功。
+  if (mod.GlobalWorkerOptions && !mod.GlobalWorkerOptions.workerSrc) {
     mod.GlobalWorkerOptions.workerSrc = pathToFileURL(workerEntryPath).href
   }
   cachedPdfJs = {

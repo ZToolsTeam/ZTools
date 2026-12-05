@@ -296,7 +296,6 @@ export function shouldRebuildProject(
   const frontendSourceMtime = Math.max(
     getLatestSourceMtimeMs(path.join(rootDir, 'frontend', 'src')),
     getLatestSourceMtimeMs(path.join(rootDir, 'frontend', 'public', 'js', 'cef-ipc', 'src')),
-    getLatestSourceMtimeMs(path.join(rootDir, 'frontend', 'public', 'platform')),
     getLatestSourceMtimeMs(path.join(rootDir, 'frontend', 'index.html')),
     getLatestSourceMtimeMs(path.join(rootDir, 'frontend', 'vite.config.js')),
     getLatestSourceMtimeMs(path.join(rootDir, 'packages', 'declarative-ui', 'src'))

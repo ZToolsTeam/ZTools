@@ -42,39 +42,6 @@ function buildEmptyRecycleBinScript(): string {
 `
 }
 
-/** 解析 Windows 回收站 $I 元数据文件（兼容 Vista/7 v1 与 Win10/11 v2 格式），还原原始路径与删除时间 */
-async function parseWindowsRecycleMetadata(
-  metaPath: string
-): Promise<{ originalPath: string; deletedAtMs?: number } | null> {
-  try {
-    const buf = await fs.readFile(metaPath)
-    if (buf.length < 28) return null
-    const version = Number(buf.readBigUInt64LE(0))
-    const fileTime = buf.readBigUInt64LE(16)
-    const EPOCH_DIFF = 116444736000000000n
-    const deletedAtMs =
-      fileTime > EPOCH_DIFF ? Number((fileTime - EPOCH_DIFF) / 10000n) : undefined
-
-    let rawPath = ''
-    if (version === 2 && buf.length >= 30) {
-      const charCount = buf.readUInt32LE(24)
-      const byteLen = Math.min(charCount * 2, buf.length - 28)
-      if (byteLen > 0) {
-        rawPath = buf.subarray(28, 28 + byteLen).toString('utf16le').replace(/\0+$/, '').trim()
-      }
-    } else if (version === 1) {
-      rawPath = buf.subarray(24).toString('utf16le').split('\0')[0]?.trim() || ''
-    }
-    if (!rawPath) return null
-    return {
-      originalPath: rawPath,
-      ...(typeof deletedAtMs === 'number' && Number.isFinite(deletedAtMs) && deletedAtMs > 0 ? { deletedAtMs } : {})
-    }
-  } catch {
-    return null
-  }
-}
-
 export class StorageHostPluginHandler {
   readonly #ctx: HostPluginContext
   readonly #sys: HostSystemCommands
@@ -302,9 +269,8 @@ export class StorageHostPluginHandler {
       }
 
       if (process.platform === 'win32') {
-        const allLetters = 'CDEFGHIJKLMNOPQRSTUVWXYZ'
-        for (const ch of allLetters) {
-          const binRoot = `${ch}:\\$Recycle.Bin`
+        for (const drive of ['C:', 'D:', 'E:']) {
+          const binRoot = `${drive}\\$Recycle.Bin`
           if (fsSync.existsSync(binRoot)) {
             try {
               const sidDirs = await fs.readdir(binRoot, { withFileTypes: true })
@@ -342,30 +308,18 @@ export class StorageHostPluginHandler {
             try {
               const stat = await fs.stat(fullPath)
               if (stat.size === 0) continue
-              let displayName = entry.name
-              let originalPath = fullPath
-              let deletedAtMs = Math.round(stat.mtimeMs)
-              if (entry.name.startsWith('$R')) {
-                const metaFile = path.join(dir, `$I${entry.name.slice(2)}`)
-                const meta = await parseWindowsRecycleMetadata(metaFile)
-                if (meta?.originalPath) {
-                  originalPath = meta.originalPath
-                  displayName = path.basename(meta.originalPath) || entry.name
-                  if (meta.deletedAtMs) deletedAtMs = meta.deletedAtMs
-                }
-              }
-              const ext = path.extname(displayName).toLowerCase()
+              const ext = path.extname(entry.name).toLowerCase()
               items.push({
                 id: crypto.createHash('md5').update(fullPath).digest('hex').slice(0, 12),
-                name: displayName,
+                name: entry.name,
                 path: fullPath,
                 cachePath: fullPath,
                 sourcePath: fullPath,
-                originalPath,
+                originalPath: fullPath,
                 sizeBytes: stat.size,
                 sizeText: formatBytes(stat.size),
-                deletedAtMs,
-                modifiedAt: new Date(deletedAtMs).toISOString(),
+                deletedAtMs: Math.round(stat.mtimeMs),
+                modifiedAt: stat.mtime.toISOString(),
                 extension: ext || '.bin',
                 integrity: isRecycleBin || ext === '.bak' ? t('hostPlugin.storage.recovery.integrityRecycle') : t('hostPlugin.storage.recovery.integrityTemp'),
                 locationType: isRecycleBin ? t('hostPlugin.storage.recovery.locRecycle') : t('hostPlugin.storage.recovery.locTemp')

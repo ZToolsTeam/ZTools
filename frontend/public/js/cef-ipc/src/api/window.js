@@ -135,7 +135,7 @@ class WindowAPI {
    * @param {Object} options - 对话框选项
    * @param {string} options.title - 对话框标题
    * @param {string} options.defaultPath - 默认路径
-   * @param {string|Array<{name: string, extensions: string[]}>} options.filters - 文件过滤器，支持 "文本文件 (*.txt)|*.txt" 或 Electron FileFilter 数组 [{ name: 'Images', extensions: ['png', 'jpg'] }]
+   * @param {string} options.filters - 文件过滤器，如 "文本文件 (*.txt)|*.txt"
    * @param {Array<string>} options.properties - 属性数组，如 ['multiSelections', 'openDirectory']
    * @returns {Promise<{filePath?: string, fileUrl?: string, filePaths?: Array<{path: string, fileUrl?: string}>, canceled: boolean}>}
    * @note 此接口不设超时限制，会一直等待用户选择或取消
@@ -153,7 +153,7 @@ class WindowAPI {
    * @param {string} options.title - 对话框标题
    * @param {string} options.defaultPath - 初始目录路径
    * @param {string} options.defaultName - 默认文件名
-   * @param {string|Array<{name: string, extensions: string[]}>} options.filters - 文件过滤器，支持 "文本文件 (*.txt)|*.txt" 或 Electron FileFilter 数组 [{ name: 'Images', extensions: ['png', 'jpg'] }]
+   * @param {string} options.filters - 文件过滤器，如 "文本文件 (*.txt)|*.txt"
    * @returns {Promise<{filePath?: string, fileUrl?: string, canceled: boolean}>}
    * @note 此接口不设超时限制，会一直等待用户选择或取消
    */

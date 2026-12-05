@@ -110,7 +110,7 @@
                 ×
               </button>
               <img
-                v-if="usesNativeTileIcon(pinItem) && isTileImageIcon(pinItem.icon) && !failedTileIconKeys.has(tileIconKey(pinItem, pinIdx))"
+                v-if="pinItem.isApplication && isTileImageIcon(pinItem.icon) && !failedTileIconKeys.has(tileIconKey(pinItem, pinIdx))"
                 :src="pinItem.icon"
                 class="launcher-pinned-app-icon"
                 alt=""
@@ -121,7 +121,7 @@
                 class="launcher-pinned-icon"
                 :glyph="resolveItemGlyph(pinItem)"
                 :fallback-glyph="resolveKeywordGlyph(pinItem.name || pinItem.title)"
-                :src="!usesNativeTileIcon(pinItem) && isTileImageIcon(pinItem.icon) ? pinItem.icon : ''"
+                :src="!pinItem.isApplication && isTileImageIcon(pinItem.icon) ? pinItem.icon : ''"
                 :size="24"
               />
               <span class="launcher-pinned-name">{{ pinItem.name || pinItem.title }}</span>
@@ -229,13 +229,12 @@ import { usePluginsStore } from '@/stores/plugins'
 import { switchWindowMode, WINDOW_MODES, windowModeState } from '@/utils/windowMode'
 import { getOfficialPlugin } from '@/utils/officialPlugins'
 import { isBundledPlugin } from '@/utils/bundledPlugins'
-import { isPluginVisible, isDevLocalPlugin, resolveTargetFeatureCode, resolveTargetPluginId } from '@/utils/pluginVisibility'
+import { isPluginVisible, resolveTargetFeatureCode, resolveTargetPluginId } from '@/utils/pluginVisibility'
 import {
   loadInstalledDeclarativePlugin,
   executeDeclarativeNoViewCommand
 } from '@/utils/declarativePluginLoader'
 import { useDeclarativePluginSession } from '@/declarative/composables/useDeclarativePluginSession'
-import { fetchVersions, checkCompat } from '@/composables/useVersionCompat'
 import { ROUTES, routeUtils } from '@/router/routes'
 import {
   useCommandSearch,
@@ -333,21 +332,8 @@ const restorePinnedEntries = commandSearch.restorePinnedEntries || null
 const refreshPanelData = commandSearch.refreshPanelData || (() => Promise.resolve())
 const prepareItemForLaunch = commandSearch.prepareItemForLaunch || (async (item) => item)
 
-/** 校验磁贴图片地址合法性（拦截空 base64 载荷） */
 function isTileImageIcon(icon) {
-  if (typeof icon !== 'string' || !icon) return false
-  if (/^(https?:|ztools:)/i.test(icon)) return true
-  if (/^data:image\/svg\+xml;utf8,.+/i.test(icon)) return true
-  return /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon|svg\+xml);base64,[A-Za-z0-9+/]{4,}={0,2}$/i.test(icon)
-}
-
-/** 判断固定磁贴是否应直出原生系统图标（已安装应用、系统工具、普通 .exe / .lnk 文件） */
-function usesNativeTileIcon(item) {
-  return Boolean(
-    item?.isApplication ||
-    item?.type === 'system-tool' ||
-    (item?.type === 'file' && !item?.isDir && /\.(exe|lnk)$/i.test(String(item?.fileName || item?.name || item?.path || '')))
-  )
+  return typeof icon === 'string' && /^(https?:|data:image\/|ztools:)/.test(icon)
 }
 
 function tileIconKey(item, idx) {
@@ -1580,7 +1566,7 @@ async function runNoViewCommand(item) {
 }
 
 async function launchPlugin(pluginId, options = {}) {
-  // 已合并进内置插件的旧插件（如 notes → memo, dictionary → translator:translate-standard）直接打开保留的那个
+  // 已合并进内置插件的旧插件（如 notes → memo, dictionary → translator:translate-dict）直接打开保留的那个
   const rawPluginId = String(pluginId || '').trim()
   const pid = resolveTargetPluginId(rawPluginId)
   if (!pid) return { success: false, error: t('launcher.pluginIdMissing') }
@@ -1618,22 +1604,6 @@ async function launchPlugin(pluginId, options = {}) {
     try {
       const loaded = await loadInstalledDeclarativePlugin(pid, { featureCode })
       if (token !== declarativeLoadToken) return { success: false, cancelled: true }
-      const loadedMeta = loaded.manifest || loaded
-      if (!isPluginSupportedOnCurrentPlatform(loadedMeta)) {
-        activeDeclarativePlugin.value = null
-        declarativeLoadError.value = t('launcher.pluginUnsupportedPlatform')
-        return { success: false, error: declarativeLoadError.value }
-      }
-      if (!isBundledPlugin(pid) || isDevLocalPlugin(pid)) {
-        const ver = await fetchVersions()
-        if (token !== declarativeLoadToken) return { success: false, cancelled: true }
-        const compat = checkCompat(loadedMeta, ver.appVersion, ver.webVersion)
-        if (!compat.compatible) {
-          activeDeclarativePlugin.value = null
-          declarativeLoadError.value = compat.reason || t('pluginsStore.versionIncompatible')
-          return { success: false, code: 'VERSION_INCOMPATIBLE', error: declarativeLoadError.value }
-        }
-      }
       activeDeclarativePlugin.value = loaded
       track('plugin_open', loaded.pluginId || pid, { source: 'launcher', plugin_type: 'declarative' })
       clearQuery()

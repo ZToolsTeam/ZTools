@@ -1,14 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createHash } from 'node:crypto'
 import { fork } from 'node:child_process'
 import fs from 'node:fs'
-import fsp from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import { PNG } from 'pngjs'
 import { errorCodes, ZToolsError } from '../../src/contracts/errors.js'
-import { FormulaModelStore, type ModelFileSpec } from '../../src/main/services/ocr/formula-model-store.js'
 import {
   arrangeLines,
   ctcDecode,
@@ -30,12 +26,7 @@ import {
   type DecodableImage,
   type OcrWorkerProcess
 } from '../../src/main/services/ocr/paddle-ocr.js'
-import {
-  PADDLE_OCR_MODEL,
-  PADDLE_OCR_MODEL_TOTAL_BYTES,
-  type PaddleOcrWorkerRequest,
-  type PaddleOcrWorkerResponse
-} from '../../src/main/services/ocr/paddle-ocr-protocol.js'
+import type { PaddleOcrWorkerRequest, PaddleOcrWorkerResponse } from '../../src/main/services/ocr/paddle-ocr-protocol.js'
 
 // 编译后位于 out-test/tests/unit，源码目录与模型目录按客户端根目录定位
 const clientRoot = path.resolve(__dirname, '../../..')
@@ -354,247 +345,9 @@ test('本机识别入口：模型不全时不启用，图片无法解码时报�
     createImageFromPath: () => ({ isEmpty: () => true, getSize: () => ({ width: 0, height: 0 }), resize: () => { throw new Error() }, toBitmap: () => Buffer.alloc(0) }),
     forkUtilityProcess: () => { forks++; throw new Error('不应启动') }
   })!
-  assert.equal(local.isReady(), true)
   await expectCode(local.recognizeImage('broken.png'), errorCodes.fileError, /Unable to read image/)
   assert.equal(forks, 0)
   local.stop()
-})
-
-// ---------- 按需下载、CDN 回退与失败退避 ----------
-
-interface FakeRoute {
-  status?: number
-  body?: Buffer
-  stall?: boolean
-  lengthHeader?: string
-  networkError?: string
-}
-
-function fakeModelFetch(routes: Record<string, FakeRoute>) {
-  const requests: string[] = []
-  const fetch = async (url: string, init: { signal: AbortSignal }): Promise<Response> => {
-    requests.push(url)
-    const route = routes[url]
-    if (!route) return new Response('missing', { status: 404 })
-    if (route.networkError) throw new Error(route.networkError)
-    if (route.status && route.status !== 200) return new Response('error', { status: route.status })
-    const body = route.body ?? Buffer.alloc(0)
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        if (route.stall) {
-          controller.enqueue(body.subarray(0, 1))
-          init.signal.addEventListener('abort', () => controller.error(new DOMException('aborted', 'AbortError')))
-          return
-        }
-        controller.enqueue(body)
-        controller.close()
-      }
-    })
-    return new Response(stream, { status: 200, headers: { 'content-length': route.lengthHeader ?? String(body.length) } })
-  }
-  return { fetch, requests }
-}
-
-function buildSmallOcrModel(contents: Record<string, { body: Buffer; upstreamUrl: string }>) {
-  const files: ModelFileSpec[] = Object.entries(contents).map(([name, item]) => ({
-    name,
-    size: item.body.length,
-    sha256: createHash('sha256').update(item.body).digest('hex'),
-    upstreamUrl: item.upstreamUrl
-  }))
-  return {
-    id: 'pp-ocrv5-mobile',
-    files,
-    sources: ['https://cdn.ztools.cn/models/pp-ocrv5-mobile/']
-  }
-}
-
-async function withTempDir<T>(run: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ztools-paddle-ocr-model-'))
-  try { return await run(dir) } finally { await fsp.rm(dir, { recursive: true, force: true }) }
-}
-
-function validDecodableImage(): DecodableImage {
-  return {
-    isEmpty: () => false,
-    getSize: () => ({ width: 2, height: 2 }),
-    resize: () => validDecodableImage(),
-    toBitmap: () => Buffer.alloc(16, 255)
-  }
-}
-
-test('PP-OCRv5 清单单一真源：包含 3 个固定校验文件与官方 CDN 源', () => {
-  assert.equal(PADDLE_OCR_MODEL.id, 'pp-ocrv5-mobile')
-  assert.equal(PADDLE_OCR_MODEL.label, 'PP-OCRv5 Mobile')
-  assert.deepEqual(PADDLE_OCR_MODEL.sources, ['https://cdn.ztools.cn/models/pp-ocrv5-mobile/'])
-  assert.equal(PADDLE_OCR_MODEL.files.length, 3)
-  assert.equal(PADDLE_OCR_MODEL_TOTAL_BYTES, 4819576 + 16631306 + 74012)
-  for (const file of PADDLE_OCR_MODEL.files) {
-    assert.match(file.sha256, /^[0-9a-f]{64}$/)
-    assert.ok(file.upstreamUrl.startsWith('https://'))
-  }
-})
-
-test('按需下载：CDN 失败或被篡改时自动回退单文件 upstreamUrl，全部损坏/大小不符/断网时安全拒绝不留脏文件', async () => {
-  await withTempDir(async dir => {
-    const det = Buffer.from('det-onnx-bytes')
-    const dict = Buffer.from('一\n二\n')
-    const model = buildSmallOcrModel({
-      'det.onnx': { body: det, upstreamUrl: 'https://upstream-a.example/det/det.onnx' },
-      'dict.txt': { body: dict, upstreamUrl: 'https://upstream-b.example/dict/dict.txt' }
-    })
-    const tamperedDet = Buffer.from(det)
-    tamperedDet[0] = tamperedDet[0]! ^ 0xff
-    const { fetch, requests } = fakeModelFetch({
-      'https://cdn.ztools.cn/models/pp-ocrv5-mobile/det.onnx': { body: tamperedDet },
-      'https://upstream-a.example/det/det.onnx': { body: det },
-      'https://upstream-b.example/dict/dict.txt': { body: dict }
-    })
-    const store = new FormulaModelStore({ directory: dir, fetch, model })
-    assert.equal(store.isReadySync(), false)
-    await store.download()
-    await store.settled()
-    assert.equal(store.isReadySync(), true)
-    assert.deepEqual(requests, [
-      'https://cdn.ztools.cn/models/pp-ocrv5-mobile/det.onnx',
-      'https://upstream-a.example/det/det.onnx',
-      'https://upstream-b.example/dict/dict.txt'
-    ], '首个文件 CDN 失败后，后续文件直接走各自 upstreamUrl 避免重复等超时')
-    assert.deepEqual(await fsp.readFile(path.join(dir, 'det.onnx')), det)
-    assert.deepEqual(await fsp.readFile(path.join(dir, 'dict.txt')), dict)
-  })
-
-  await withTempDir(async dir => {
-    const det = Buffer.from('det-onnx-bytes')
-    const model = buildSmallOcrModel({
-      'det.onnx': { body: det, upstreamUrl: 'https://upstream-a.example/det/det.onnx' }
-    })
-    const { fetch } = fakeModelFetch({
-      'https://cdn.ztools.cn/models/pp-ocrv5-mobile/det.onnx': { body: det, lengthHeader: '9999' },
-      'https://upstream-a.example/det/det.onnx': { networkError: 'ECONNREFUSED' }
-    })
-    const store = new FormulaModelStore({ directory: dir, fetch, model })
-    await store.download()
-    await store.settled()
-    const status = await store.status()
-    assert.equal(status.state, 'failed')
-    assert.equal(store.isReadySync(), false)
-    assert.match((status as { error: string }).error, /File size does not match manifest.*ECONNREFUSED/)
-    assert.deepEqual(fs.readdirSync(dir), [], '下载失败不留下临时文件或就绪标记')
-  })
-})
-
-test('按需下载调度：未就绪非阻塞后台下载、失败退避冷却、就绪后自动启用 PP-OCRv5、运行中删文件自动失效、stop 清理下载与子进程', async () => {
-  await withTempDir(async dir => {
-    const det = Buffer.from('det-bytes-v5')
-    const model = buildSmallOcrModel({
-      'det.onnx': { body: det, upstreamUrl: 'https://upstream.example/det.onnx' }
-    })
-    let online = false
-    let now = 1_000_000
-    const requests: string[] = []
-    const store = new FormulaModelStore({
-      directory: dir,
-      model,
-      fetch: async (url) => {
-        requests.push(url)
-        if (!online) throw new Error('offline')
-        return new Response(det, { status: 200, headers: { 'content-length': String(det.length) } })
-      }
-    })
-    const forkedArgs: string[][] = []
-    let workerKilled = 0
-    let respondError: string | undefined
-    const local = createLocalOcr({
-      store,
-      downloadRetryCooldownMs: 600_000,
-      now: () => now,
-      createImageFromPath: () => validDecodableImage(),
-      forkUtilityProcess: (_modulePath, args) => {
-        forkedArgs.push(args)
-        let onMessage: (message: unknown) => void = () => undefined
-        return {
-          postMessage: (message: unknown) => {
-            const { id } = message as PaddleOcrWorkerRequest
-            setImmediate(() => {
-              if (respondError) {
-                onMessage({ id, ok: false, error: respondError })
-              } else {
-                onMessage({ id, ok: true, lines: ['PP-OCRv5 识别结果'] })
-              }
-            })
-          },
-          on: (event: 'message' | 'exit', listener: (value: never) => void) => {
-            if (event === 'message') onMessage = listener as (message: unknown) => void
-          },
-          kill: () => { workerKilled++; return true }
-        }
-      }
-    })
-
-    // 1. 离线未就绪：triggerBackgroundDownload 非阻塞触发一次后失败，进入 10 分钟退避冷却
-    assert.equal(local.isReady(), false)
-    local.triggerBackgroundDownload?.()
-    await store.settled()
-    await new Promise(resolve => setTimeout(resolve, 10))
-    const failedAttemptCount = requests.length
-    assert.equal(failedAttemptCount, 2, '首次离线会依次尝试 CDN 与 upstreamUrl')
-    assert.equal(local.isReady(), false)
-
-    // 冷却期内重复触发不再发起网络请求
-    now += 60_000
-    local.triggerBackgroundDownload?.()
-    await new Promise(resolve => setTimeout(resolve, 10))
-    assert.equal(requests.length, failedAttemptCount, '冷却期内绝不重复拉起网络请求')
-
-    // 2. 冷却结束且恢复联网：重新触发后台下载并就绪，下次识别自动启用 PP-OCRv5
-    online = true
-    now += 600_000
-    local.triggerBackgroundDownload?.()
-    await store.settled()
-    await new Promise(resolve => setTimeout(resolve, 10))
-    assert.equal(local.isReady(), true)
-    assert.deepEqual(await local.recognizeImage('sample.png'), ['PP-OCRv5 识别结果'])
-    assert.deepEqual(forkedArgs, [[dir]])
-
-    // 3. 运行中模型文件被删除（子进程报 ENOENT）：关闭旧子进程并失效标记，允许上层回退 WinRT
-    online = false
-    now += 600_000
-    fs.rmSync(path.join(dir, 'det.onnx'))
-    respondError = `ENOENT: no such file or directory, open '${path.join(dir, 'det.onnx')}'`
-    await expectCode(local.recognizeImage('sample.png'), errorCodes.fileError, /model files are missing/)
-    await store.settled()
-    await new Promise(resolve => setTimeout(resolve, 10))
-    assert.equal(local.isReady(), false)
-    assert.ok(workerKilled >= 1)
-
-    local.stop()
-  })
-
-  // 4. stop() 取消正在进行的后台下载且不再落盘
-  await withTempDir(async dir => {
-    const det = Buffer.from('slow-det-bytes')
-    const model = buildSmallOcrModel({
-      'det.onnx': { body: det, upstreamUrl: 'https://upstream.example/det.onnx' }
-    })
-    const { fetch, requests } = fakeModelFetch({
-      'https://cdn.ztools.cn/models/pp-ocrv5-mobile/det.onnx': { body: det, stall: true }
-    })
-    const store = new FormulaModelStore({ directory: dir, fetch, model, stallTimeoutMs: 60_000 })
-    const local = createLocalOcr({
-      store,
-      createImageFromPath: () => validDecodableImage(),
-      forkUtilityProcess: () => { throw new Error('未就绪不应启动子进程') }
-    })
-    local.triggerBackgroundDownload?.()
-    for (let i = 0; i < 50 && requests.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 5))
-    assert.equal((await store.status()).state, 'downloading')
-    local.stop()
-    await store.settled()
-    assert.equal((await store.status()).state, 'missing')
-    assert.equal(local.isReady(), false)
-    assert.deepEqual(fs.readdirSync(dir), [])
-  })
 })
 
 test('端到端：真实子进程加载 PP-OCRv5 模型识别小字截图', {

@@ -108,7 +108,7 @@
         class="h-full w-full bg-[var(--rc-canvas)]"
       />
 
-      <!-- 异常状态处理 (Beyond Happy Path: 非法、平台不兼容或客户端版本过低) -->
+      <!-- 异常状态处理 (Beyond Happy Path: 非法或不存在的插件ID) -->
       <DeclEmptyState
         v-else
         class="bg-[var(--rc-surface)] rounded-2xl border border-[var(--rc-border)]"
@@ -118,29 +118,17 @@
         <template #icon>
           <TriangleAlertIcon class="w-5 h-5" aria-hidden="true" />
         </template>
-        <template v-if="loadError && !unsupportedOfficial && !hiddenPlugin && !versionIncompatible" #description>
+        <template v-if="loadError && !unsupportedOfficial && !hiddenPlugin" #description>
           {{ t('declarativePage.errorNotFoundDesc', { id: targetPluginId || pluginId }) }}
           <span class="block mt-2 font-mono text-[var(--rc-error)] break-all">{{ loadError }}</span>
         </template>
-        <div class="flex items-center justify-center gap-2">
-          <button
-            v-if="versionIncompatible"
-            type="button"
-            data-decl-error-update
-            class="declarative-error-update-btn h-8 px-3.5 rounded-[var(--rc-radius-md)] text-xs font-medium bg-[var(--rc-accent-fill)] hover:bg-[var(--rc-accent-fill-hover)] text-[var(--rc-accent-contrast)] border border-transparent transition-colors cursor-pointer"
-            @click="goToCheckUpdate"
-          >
-            {{ t('declarativePage.goToCheckUpdate') }}
-          </button>
-          <button
-            type="button"
-            data-decl-error-back
-            class="declarative-error-back-btn h-8 px-3.5 rounded-[var(--rc-radius-md)] text-xs font-medium bg-[var(--rc-surface-hover)] hover:bg-[var(--rc-surface-active)] text-[var(--rc-text-primary)] border border-[var(--rc-border)] transition-colors cursor-pointer"
-            @click="goBack"
-          >
-            {{ t('declarativePage.backToMyPlugins') }}
-          </button>
-        </div>
+        <button
+          type="button"
+          class="declarative-error-back-btn h-8 px-3.5 rounded-[var(--rc-radius-md)] text-xs font-medium bg-[var(--rc-surface-hover)] hover:bg-[var(--rc-surface-active)] text-[var(--rc-text-primary)] border border-[var(--rc-border)] transition-colors cursor-pointer"
+          @click="goBack"
+        >
+          {{ t('declarativePage.backToMyPlugins') }}
+        </button>
       </DeclEmptyState>
     </div>
   </div>
@@ -153,19 +141,9 @@ import { useRoute, useRouter } from 'vue-router'
 import { getActivePinia } from 'pinia'
 import { useNavStore } from '@/stores/nav'
 import { useUIStore } from '@/stores/ui'
-import { usePluginsStore } from '@/stores/plugins'
 import { getOfficialPlugin } from '@/utils/officialPlugins'
-import { isPluginVisible, isDevLocalPlugin, resolveTargetFeatureCode, resolveTargetPluginId } from '@/utils/pluginVisibility'
-import {
-  isPluginSupportedOnCurrentPlatform,
-  isMacOS,
-  isWindows,
-  shortcutLabel,
-  resolvePlatformMinAppVersion,
-  resolveRawPlatformMinAppVersion
-} from '@/utils/platform'
-import { fetchVersions, checkCompat } from '@/composables/useVersionCompat'
-import { formatVersionForDisplay } from '@/utils/versionDisplay'
+import { isPluginVisible, resolveTargetFeatureCode, resolveTargetPluginId } from '@/utils/pluginVisibility'
+import { isPluginSupportedOnCurrentPlatform, isMacOS, isWindows, shortcutLabel } from '@/utils/platform'
 import { useKeymap, KEYMAP_SCOPES, isModalOpen } from '@/utils/keymap'
 import { SHELL_SHORTCUTS, matchesShellShortcut } from '@/utils/shellShortcuts'
 import { getCachedDeclarativePlugin, loadInstalledDeclarativePlugin } from '@/utils/declarativePluginLoader'
@@ -175,12 +153,12 @@ import { RcSquircle } from '@/components/base'
 import { resolveKeywordGlyph, resolvePluginGlyph } from '@/utils/brandIcons'
 import { ROUTES, routeUtils } from '@/router/routes'
 import { useHostWindowApi } from '@/composables/useHostWindowApi'
-import { getBundledPluginEntry, isBundledPlugin } from '@/utils/bundledPlugins'
+import { getBundledPluginEntry } from '@/utils/bundledPlugins'
 import { useDeclarativePluginSession } from '@/declarative/composables/useDeclarativePluginSession'
 import { isHandoffId, requestPopoutWindow, takePopoutHandoff } from '@/declarative/popoutHandoff'
 import { track } from '@edition'
 import { useAppI18n } from '@/i18n'
-import { getLocalizedPluginField, getLocalizedPluginName } from '@/utils/pluginI18n'
+import { getLocalizedPluginName } from '@/utils/pluginI18n'
 import { resolveErrorMessage } from '@/utils/errorMessage'
 
 const { t, locale } = useAppI18n()
@@ -209,82 +187,6 @@ const router = useRouter()
 const declarativeViewRef = ref(null)
 const dynamicPlugin = ref(null)
 const loadingDynamic = ref(false)
-function hasExplicitPluginName(meta) {
-  if (!meta || typeof meta !== 'object') return false
-  return Boolean(
-    getLocalizedPluginField(meta, 'name') ||
-    (typeof meta.title === 'string' && meta.title.trim())
-  )
-}
-
-/** 解析插件用于错误空态展示的元数据，优先复用已加载 manifest，其次官方/内置与 Store 目录 */
-function resolvePluginMeta(id, explicitMeta = null) {
-  if (hasExplicitPluginName(explicitMeta)) {
-    return explicitMeta
-  }
-  const officialOrBundled = getOfficialPlugin(id) || getBundledPluginEntry(id)
-  if (hasExplicitPluginName(officialOrBundled)) return officialOrBundled
-  if (id && getActivePinia()) {
-    const lowerId = String(id).trim().toLowerCase()
-    const pluginsStore = usePluginsStore()
-    const fromInstalled = (pluginsStore.installedPlugins || []).find(
-      (item) => String(item?.pluginId || item?.id || '').trim().toLowerCase() === lowerId
-    )
-    if (hasExplicitPluginName(fromInstalled)) return fromInstalled
-    const fromCatalog =
-      pluginsStore._catalogManager?.getById?.(id) ||
-      pluginsStore._catalogManager?._catalog?.find?.(
-        (item) => String(item?.pluginId || item?.id || '').trim().toLowerCase() === lowerId
-      ) ||
-      (pluginsStore.items || []).find(
-        (item) => String(item?.pluginId || item?.id || '').trim().toLowerCase() === lowerId
-      )
-    if (hasExplicitPluginName(fromCatalog)) return fromCatalog
-  }
-  return explicitMeta || officialOrBundled || null
-}
-
-/** 提取插件声明的当前平台最低客户端版本（保留损坏原始值以便 Fail-Closed 拦截） */
-function extractRequiredMinAppVersion(meta) {
-  const resolved = resolvePlatformMinAppVersion(meta)
-  const raw = resolveRawPlatformMinAppVersion(meta)
-  return raw !== undefined && resolved === undefined ? raw : resolved
-}
-
-/** 判断插件清单是否存在非默认版本门槛；随当前客户端分发的内置插件天生兼容且保持首帧同步直出 */
-function hasVersionCompatConstraint(meta, id = '') {
-  if (id && isBundledPlugin(id) && !isDevLocalPlugin(id)) return false
-  if (!meta || typeof meta !== 'object') return false
-  const minApp = extractRequiredMinAppVersion(meta)
-  const hasAppConstraint =
-    minApp !== null &&
-    minApp !== undefined &&
-    minApp !== '' &&
-    minApp !== '1.0.0' &&
-    minApp !== '1.0.0.0'
-  const minWeb = meta.minWebVersion
-  const hasWebConstraint = Boolean(minWeb && minWeb !== '1.0.0' && minWeb !== '1.0.0.0')
-  return hasAppConstraint || hasWebConstraint
-}
-
-/** 构造版本不兼容结构化错误态 */
-function buildVersionIncompatibleState(id, meta, ver, compat) {
-  const requiredMinApp = extractRequiredMinAppVersion(meta)
-  const minAppVersion =
-    requiredMinApp !== null && requiredMinApp !== undefined && String(requiredMinApp).trim() !== ''
-      ? String(requiredMinApp).trim()
-      : ''
-  const currentAppVersion = formatVersionForDisplay(ver?.appVersion, ver?.appVersion || '')
-  return {
-    type: 'versionIncompatible',
-    id,
-    meta,
-    minAppVersion,
-    currentAppVersion,
-    compat
-  }
-}
-
 // 结构化记录加载异常，避免切语时固化旧语言的报错文案
 const loadErrorState = ref(null)
 const loadError = computed(() => {
@@ -295,18 +197,8 @@ const loadError = computed(() => {
     return state.params ? t(state.key, state.params) : t(state.key)
   }
   if (state.type === 'unsupported') {
-    const meta = resolvePluginMeta(state.id, state.meta)
+    const meta = getOfficialPlugin(state.id) || getBundledPluginEntry(state.id)
     return t('declarativePage.unsupportedPluginDesc', { name: getLocalizedPluginName(meta) || state.id })
-  }
-  if (state.type === 'versionIncompatible') {
-    if (state.minAppVersion) {
-      const current = state.currentAppVersion || t('declarativePage.unknownVersion')
-      return t('declarativePage.versionIncompatibleDesc', {
-        current,
-        min: state.minAppVersion
-      })
-    }
-    return state.compat?.reason || t('pluginsStore.versionIncompatible')
   }
   return resolveErrorMessage(state.rawError, state.fallbackKey || 'declarativePage.dynamicLoadFailed')
 })
@@ -393,10 +285,8 @@ const unsupportedOfficial = computed(() => {
 
 const hiddenPlugin = computed(() => Boolean(targetPluginId.value) && !isPluginVisible(targetPluginId.value))
 
-const versionIncompatible = computed(() => loadErrorState.value?.type === 'versionIncompatible')
-
 const plugin = computed(() => {
-  if (unsupportedOfficial.value || hiddenPlugin.value || versionIncompatible.value) return null
+  if (unsupportedOfficial.value || hiddenPlugin.value) return null
   return getOfficialPlugin(targetPluginId.value) || dynamicPlugin.value
 })
 
@@ -421,29 +311,22 @@ watch([targetPluginId, targetFeatureCode], () => {
   viewTitle.value = ''
 })
 
-// 异常状态文案：未开放 / 当前系统不可用 / 客户端版本过低 / 未找到或加载失败
+// 异常状态文案：未开放 / 当前系统不可用 / 未找到或加载失败
 const errorTitle = computed(() => {
   if (hiddenPlugin.value) return t('declarativePage.errorHiddenTitle')
   if (unsupportedOfficial.value) return t('declarativePage.errorUnsupportedTitle')
-  if (versionIncompatible.value) return t('declarativePage.errorVersionIncompatibleTitle')
   return t('declarativePage.errorNotFoundTitle')
 })
 
 const errorDescription = computed(() => {
   if (hiddenPlugin.value) return t('declarativePage.errorHiddenDesc')
-  if (unsupportedOfficial.value) {
-    if (loadError.value) return loadError.value
-    const id = targetPluginId.value || props.pluginId
-    const meta = resolvePluginMeta(id)
-    return t('declarativePage.unsupportedPluginDesc', { name: getLocalizedPluginName(meta) || id })
-  }
-  if (versionIncompatible.value) return loadError.value
+  if (unsupportedOfficial.value) return loadError.value
   return t('declarativePage.errorNotFoundDesc', { id: targetPluginId.value || props.pluginId })
 })
 
 const headerPluginMeta = computed(() => {
   void locale.value
-  if (unsupportedOfficial.value || hiddenPlugin.value || versionIncompatible.value) return null
+  if (unsupportedOfficial.value || hiddenPlugin.value) return null
   const bundled = getBundledPluginEntry(targetPluginId.value)
   if (!plugin.value) return bundled
   const i18n = plugin.value.i18n || bundled?.i18n
@@ -559,8 +442,7 @@ watch(
     if (unsupportedOfficial.value) {
       dynamicPlugin.value = null
       loadingDynamic.value = false
-      const officialMeta = getOfficialPlugin(id) || getBundledPluginEntry(id) || null
-      loadErrorState.value = { type: 'unsupported', id, ...(officialMeta ? { meta: officialMeta } : {}) }
+      loadErrorState.value = { type: 'unsupported', id }
       return
     }
 
@@ -572,40 +454,10 @@ watch(
 
     const cached = getCachedDeclarativePlugin(id, { featureCode })
     if (cached) {
-      const cachedMeta = cached.manifest || cached
-      if (!isPluginSupportedOnCurrentPlatform(cachedMeta)) {
+      if (!isPluginSupportedOnCurrentPlatform(cached.manifest || cached)) {
         dynamicPlugin.value = null
         loadingDynamic.value = false
-        loadErrorState.value = { type: 'unsupported', id, meta: cachedMeta }
-        return
-      }
-      if (hasVersionCompatConstraint(cachedMeta, id)) {
-        dynamicPlugin.value = null
-        loadingDynamic.value = true
-        try {
-          const ver = await fetchVersions()
-          if (token !== currentLoadToken) return
-          const compat = checkCompat(cachedMeta, ver.appVersion, ver.webVersion)
-          if (!compat.compatible) {
-            dynamicPlugin.value = null
-            loadErrorState.value = buildVersionIncompatibleState(id, cachedMeta, ver, compat)
-            return
-          }
-          dynamicPlugin.value = cached
-        } catch (err) {
-          if (token === currentLoadToken) {
-            dynamicPlugin.value = null
-            loadErrorState.value = {
-              type: 'error',
-              rawError: err,
-              fallbackKey: 'declarativePage.dynamicLoadFailed'
-            }
-          }
-        } finally {
-          if (token === currentLoadToken) {
-            loadingDynamic.value = false
-          }
-        }
+        loadErrorState.value = { type: 'unsupported', id }
         return
       }
       dynamicPlugin.value = cached
@@ -618,20 +470,9 @@ watch(
     try {
       const loaded = await loadInstalledDeclarativePlugin(id, { featureCode })
       if (token === currentLoadToken) {
-        const loadedMeta = loaded.manifest || loaded
-        if (!isPluginSupportedOnCurrentPlatform(loadedMeta)) {
+        if (!isPluginSupportedOnCurrentPlatform(loaded.manifest || loaded)) {
           dynamicPlugin.value = null
-          loadErrorState.value = { type: 'unsupported', id, meta: loadedMeta }
-        } else if (hasVersionCompatConstraint(loadedMeta, id)) {
-          const ver = await fetchVersions()
-          if (token !== currentLoadToken) return
-          const compat = checkCompat(loadedMeta, ver.appVersion, ver.webVersion)
-          if (!compat.compatible) {
-            dynamicPlugin.value = null
-            loadErrorState.value = buildVersionIncompatibleState(id, loadedMeta, ver, compat)
-          } else {
-            dynamicPlugin.value = loaded
-          }
+          loadErrorState.value = { type: 'unsupported', id }
         } else {
           dynamicPlugin.value = loaded
         }
@@ -726,10 +567,6 @@ async function dockBackToMain() {
   if (targetFeatureCode.value) query.feature = targetFeatureCode.value
 
   router.push(routeUtils.toDeclarative(targetPluginId.value, query))
-}
-
-function goToCheckUpdate() {
-  router.push(ROUTES.ABOUT)
 }
 
 function goBack() {

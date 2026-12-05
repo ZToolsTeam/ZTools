@@ -1,15 +1,8 @@
-import { shell } from 'electron'
+import { app, shell } from 'electron'
 import { spawn } from 'node:child_process'
-import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { getResolvedLocale, SUPPORTED_LOCALES, t } from '../i18n/index.js'
-import {
-  readWindowsIconCached,
-  readWindowsIconFromCacheOnly,
-  readWindowsIconsBatchCached,
-  triggerWindowsTierRefresh
-} from '../platform/windows/application-icon.js'
 import { SYSTEM_TOOLS_ZH_META } from './system-tools.zh-data.js'
 
 export interface SystemToolTarget {
@@ -43,9 +36,6 @@ export interface SystemToolsProvider {
   listTargets(): Promise<SystemToolsListResult>
   openTarget(targetId: string): Promise<SystemToolsOpenResult>
   getIcon?(targetId: string): Promise<string>
-  getCachedIcons?(targetIds: readonly string[]): Promise<Record<string, string>>
-  warmMissingIcons?(targetIds: readonly string[]): Promise<boolean>
-  refreshStaleIcons?(): Promise<boolean>
 }
 
 export interface SystemToolsLauncher {
@@ -74,24 +64,8 @@ interface ExternalCandidate {
 
 type LaunchCandidate = ProcessCandidate | ExternalCandidate
 
-type IconSourceResolver = string | (() => string)
-
-interface TargetDefinition extends Omit<SystemToolTarget, 'iconSource'> {
-  iconSource: IconSourceResolver
+interface TargetDefinition extends SystemToolTarget {
   candidates: readonly LaunchCandidate[]
-}
-
-/** 判断当前进程是否运行在 64 位 Windows 的 32 位 WOW64 兼容层下 */
-export function isWow64Process(
-  arch: string = process.arch,
-  env: NodeJS.ProcessEnv = process.env
-): boolean {
-  return arch === 'ia32' && Boolean(env.PROCESSOR_ARCHITEW6432)
-}
-
-function windowsRootFile(relativePath: string): FileResolver {
-  const segments = relativePath.split('\\')
-  return (systemRoot) => path.join(systemRoot, ...segments)
 }
 
 function system32File(relativePath: string): FileResolver {
@@ -102,48 +76,6 @@ function system32File(relativePath: string): FileResolver {
 function sysnativeFile(relativePath: string): FileResolver {
   const segments = relativePath.split('\\')
   return (systemRoot) => path.join(systemRoot, 'Sysnative', ...segments)
-}
-
-function nativeSystem32File(relativePath: string): FileResolver {
-  return (systemRoot) => (
-    isWow64Process() ? sysnativeFile(relativePath) : system32File(relativePath)
-  )(systemRoot)
-}
-
-function nativeSystem32IconSource(relativePath: string): string {
-  return isWow64Process()
-    ? `%SystemRoot%\\Sysnative\\${relativePath}`
-    : `%SystemRoot%\\System32\\${relativePath}`
-}
-
-const WINDOWS_TERMINAL_RELEASE_PACKAGE = 'Microsoft.WindowsTerminal_8wekyb3d8bbwe'
-const WINDOWS_TERMINAL_PREVIEW_PACKAGE = 'Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe'
-const POWERSHELL_ICON_FALLBACK = '%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
-
-/** 动态探测 Windows Terminal 正式版 / 预览版 UWP 应用图标源，未安装时回退 PowerShell */
-export function resolveWindowsTerminalIconSource(
-  env: NodeJS.ProcessEnv = process.env,
-  existsSync: (filePath: string) => boolean = fs.existsSync
-): string {
-  const localAppData = env.LOCALAPPDATA?.trim() || ''
-  if (localAppData) {
-    const appsDir = path.win32.join(localAppData, 'Microsoft', 'WindowsApps')
-    const releaseDir = path.win32.join(appsDir, WINDOWS_TERMINAL_RELEASE_PACKAGE)
-    const releaseWt = path.win32.join(releaseDir, 'wt.exe')
-    if (existsSync(releaseWt) || existsSync(releaseDir)) {
-      return `shell:AppsFolder\\${WINDOWS_TERMINAL_RELEASE_PACKAGE}!App`
-    }
-    const previewDir = path.win32.join(appsDir, WINDOWS_TERMINAL_PREVIEW_PACKAGE)
-    const previewWt = path.win32.join(previewDir, 'wt.exe')
-    if (existsSync(previewWt) || existsSync(previewDir)) {
-      return `shell:AppsFolder\\${WINDOWS_TERMINAL_PREVIEW_PACKAGE}!App`
-    }
-  }
-  return POWERSHELL_ICON_FALLBACK
-}
-
-function resolveTargetIconSource(target: TargetDefinition): string {
-  return typeof target.iconSource === 'function' ? target.iconSource() : target.iconSource
 }
 
 function processCandidate(
@@ -161,7 +93,7 @@ function externalCandidate(launcher: string, url: string): ExternalCandidate {
 function createTarget(
   id: string,
   category: string,
-  iconSource: IconSourceResolver,
+  iconSource: string,
   candidates: readonly LaunchCandidate[]
 ): TargetDefinition {
   const meta = SYSTEM_TOOLS_ZH_META[id]
@@ -194,13 +126,12 @@ const systemTools: readonly TargetDefinition[] = [
   createTarget('command_prompt', 'terminal', '%SystemRoot%\\System32\\cmd.exe', [
     processCandidate('primary', system32File('cmd.exe'))
   ]),
-  createTarget('windows_terminal', 'terminal', () => resolveWindowsTerminalIconSource(), [
+  createTarget('windows_terminal', 'terminal', '%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe', [
     processCandidate('windows_terminal', () => 'wt.exe'),
     processCandidate('powershell_fallback', system32File('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoLogo'])
   ]),
-  createTarget('registry_editor', 'management', '%SystemRoot%\\regedit.exe', [
-    processCandidate('primary', windowsRootFile('regedit.exe')),
-    processCandidate('regedt32_fallback', system32File('regedt32.exe'))
+  createTarget('registry_editor', 'management', '%SystemRoot%\\System32\\regedit.exe', [
+    processCandidate('primary', system32File('regedit.exe'))
   ]),
   createTarget('task_manager', 'management', '%SystemRoot%\\System32\\Taskmgr.exe', [
     processCandidate('primary', system32File('Taskmgr.exe'))
@@ -244,8 +175,8 @@ const systemTools: readonly TargetDefinition[] = [
   createTarget('programs_features', 'system', 'shell:::{7B81BE6A-CE2B-4676-A29E-EB907A5126C5}', [
     processCandidate('primary', control, ['appwiz.cpl'])
   ]),
-  createTarget('optional_features', 'system', () => nativeSystem32IconSource('OptionalFeatures.exe'), [
-    processCandidate('primary', nativeSystem32File('OptionalFeatures.exe'))
+  createTarget('optional_features', 'system', '%SystemRoot%\\Sysnative\\OptionalFeatures.exe', [
+    processCandidate('primary', sysnativeFile('OptionalFeatures.exe'))
   ]),
   createTarget('network_connections', 'network', 'shell:ConnectionsFolder', [
     processCandidate('primary', control, ['ncpa.cpl'])
@@ -295,7 +226,7 @@ const systemTools: readonly TargetDefinition[] = [
     externalCandidate('settings_uri', 'ms-settings:windowsupdate'),
     processCandidate('classic_fallback', control, ['/name', 'Microsoft.WindowsUpdate'])
   ]),
-  createTarget('windows_security', 'settings', () => nativeSystem32IconSource('SecurityHealthSystray.exe'), [
+  createTarget('windows_security', 'settings', '%SystemRoot%\\Sysnative\\SecurityHealthSystray.exe', [
     externalCandidate('settings_uri', 'ms-settings:windowsdefender'),
     externalCandidate('classic_fallback', 'windowsdefender:')
   ]),
@@ -346,7 +277,7 @@ function expandIconSource(source: string): string {
 }
 
 function defaultIconReader(source: string): Promise<string> {
-  return readWindowsIconCached(expandIconSource(source), { tier: 'system' })
+  return app.getFileIcon(expandIconSource(source), { size: 'large' }).then((image) => image.toDataURL())
 }
 
 function extractLaunchErrorMessage(error: unknown): string {
@@ -390,19 +321,16 @@ export class SystemToolsService implements SystemToolsProvider {
   private readonly launcher: SystemToolsLauncher
   private readonly platform: NodeJS.Platform
   private readonly readIcon: SystemToolsIconReader
-  private readonly hasCustomReadIcon: boolean
   private readonly iconCache = new Map<string, Promise<string>>()
-  private readonly resolvedIcons = new Map<string, string>()
 
   constructor(
     launcher: SystemToolsLauncher = defaultLauncher(),
     platform: NodeJS.Platform = process.platform,
-    readIcon?: SystemToolsIconReader
+    readIcon: SystemToolsIconReader = defaultIconReader
   ) {
     this.launcher = launcher
     this.platform = platform
-    this.hasCustomReadIcon = readIcon !== undefined
-    this.readIcon = readIcon ?? defaultIconReader
+    this.readIcon = readIcon
   }
 
   async listTargets(): Promise<SystemToolsListResult> {
@@ -413,8 +341,7 @@ export class SystemToolsService implements SystemToolsProvider {
       success: true,
       os,
       targets: this.platform === 'win32'
-        ? systemTools.map((target) => {
-          const { id, category } = target
+        ? systemTools.map(({ id, category, iconSource }) => {
           const name = t(`systemTools.${id}.name`, undefined, currentLocale)
           const description = t(`systemTools.${id}.description`, undefined, currentLocale)
           const altNames = alternateLocales
@@ -425,7 +352,7 @@ export class SystemToolsService implements SystemToolsProvider {
             name,
             category,
             description,
-            iconSource: resolveTargetIconSource(target),
+            iconSource,
             ...(altNames.length > 0 ? { altNames } : {})
           }
         })
@@ -465,126 +392,8 @@ export class SystemToolsService implements SystemToolsProvider {
     if (!target) return ''
     const cached = this.iconCache.get(target.id)
     if (cached) return cached
-    const source = resolveTargetIconSource(target)
-    const pending = this.readIcon(source)
-      .catch(() => '')
-      .then((icon) => {
-        if (icon) {
-          this.resolvedIcons.set(target.id, icon)
-        } else if (this.iconCache.get(target.id) === pending) {
-          // 禁止永久负缓存：提取失败时移出缓存，允许后续重试
-          this.iconCache.delete(target.id)
-        }
-        return icon
-      })
+    const pending = this.readIcon(target.iconSource).catch(() => '')
     this.iconCache.set(target.id, pending)
     return pending
-  }
-
-  async getCachedIcons(targetIds: readonly string[]): Promise<Record<string, string>> {
-    if (this.platform !== 'win32') return {}
-    const result: Record<string, string> = {}
-    const uniqueTargets: TargetDefinition[] = []
-    const seen = new Set<string>()
-    for (const targetId of targetIds) {
-      if (seen.has(targetId)) continue
-      seen.add(targetId)
-      const target = systemToolMap.get(targetId)
-      if (!target) continue
-      const resolved = this.resolvedIcons.get(target.id)
-      if (resolved) {
-        result[target.id] = resolved
-      } else {
-        uniqueTargets.push(target)
-      }
-    }
-    if (this.hasCustomReadIcon || uniqueTargets.length === 0) {
-      return result
-    }
-    await Promise.all(uniqueTargets.map(async (target) => {
-      const expanded = expandIconSource(resolveTargetIconSource(target))
-      const cached = await readWindowsIconFromCacheOnly(expanded, { tier: 'system' }).catch(() => '')
-      if (cached) {
-        this.resolvedIcons.set(target.id, cached)
-        this.iconCache.set(target.id, Promise.resolve(cached))
-        result[target.id] = cached
-      }
-    }))
-    return result
-  }
-
-  async warmMissingIcons(targetIds: readonly string[]): Promise<boolean> {
-    if (this.platform !== 'win32') return false
-    const missingTargets: TargetDefinition[] = []
-    const seen = new Set<string>()
-    for (const targetId of targetIds) {
-      if (seen.has(targetId)) continue
-      seen.add(targetId)
-      const target = systemToolMap.get(targetId)
-      if (!target || this.resolvedIcons.has(target.id)) continue
-      missingTargets.push(target)
-    }
-    if (missingTargets.length === 0) return false
-
-    if (this.hasCustomReadIcon) {
-      const icons = await Promise.all(missingTargets.map((target) => this.getIcon(target.id)))
-      return icons.some((icon) => icon.length > 0)
-    }
-
-    const expandedById = new Map<string, string>()
-    const uniqueExpanded: string[] = []
-    const seenExpanded = new Set<string>()
-    for (const target of missingTargets) {
-      const expanded = expandIconSource(resolveTargetIconSource(target))
-      expandedById.set(target.id, expanded)
-      if (!seenExpanded.has(expanded)) {
-        seenExpanded.add(expanded)
-        uniqueExpanded.push(expanded)
-      }
-    }
-
-    const batchIcons = await readWindowsIconsBatchCached(uniqueExpanded, { tier: 'system' }).catch(
-      () => ({} as Record<string, string>)
-    )
-    let updated = false
-    for (const target of missingTargets) {
-      const expanded = expandedById.get(target.id)
-      const icon = expanded ? (batchIcons[expanded] ?? '') : ''
-      if (icon) {
-        this.resolvedIcons.set(target.id, icon)
-        this.iconCache.set(target.id, Promise.resolve(icon))
-        updated = true
-      }
-    }
-    return updated
-  }
-
-  async refreshStaleIcons(): Promise<boolean> {
-    if (this.platform !== 'win32' || this.hasCustomReadIcon) return false
-    const expandedById = new Map<string, string>()
-    const uniqueExpanded: string[] = []
-    const seenExpanded = new Set<string>()
-    for (const target of systemTools) {
-      const expanded = expandIconSource(resolveTargetIconSource(target))
-      expandedById.set(target.id, expanded)
-      if (!seenExpanded.has(expanded)) {
-        seenExpanded.add(expanded)
-        uniqueExpanded.push(expanded)
-      }
-    }
-    const changed = await triggerWindowsTierRefresh('system', uniqueExpanded).catch(() => false)
-    if (!changed) return false
-
-    // 图标字节发生变化后刷新进程内缓存，确保下次读取立即可见最新图标
-    await Promise.all(systemTools.map(async (target) => {
-      const expanded = expandedById.get(target.id)
-      if (!expanded) return
-      const latest = await readWindowsIconFromCacheOnly(expanded, { tier: 'system' }).catch(() => '')
-      if (latest) {
-        this.resolvedIcons.set(target.id, latest)
-        this.iconCache.set(target.id, Promise.resolve(latest))
-      }
-    }))
-    return true
   }
 }

@@ -10,17 +10,11 @@
  * 下载只取模型文件，识别的图片始终在本机处理。
  */
 import { createHash } from 'node:crypto'
-import fsSync, { createReadStream, createWriteStream } from 'node:fs'
+import { createReadStream, createWriteStream } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { errorCodes, ZToolsError } from '../../../contracts/errors.js'
 import { FORMULA_MODEL, FORMULA_MODEL_TOTAL_BYTES, type FormulaModelFile } from './formula-ocr-protocol.js'
-
-/** 模型文件清单条目（兼容公式识别与文字识别模型，可选单文件直连上游回退地址） */
-export interface ModelFileSpec extends FormulaModelFile {
-  /** 统一前缀源（如官方 CDN）全部失败时的单文件直连回退地址 */
-  upstreamUrl?: string
-}
 
 export type FormulaModelStatus =
   | { state: 'missing'; totalBytes: number }
@@ -35,7 +29,7 @@ export interface FormulaModelStoreOptions {
   fetch: (url: string, init: { signal: AbortSignal }) => Promise<Response>
   /** 多久没收到数据就放弃当前地址 */
   stallTimeoutMs?: number
-  model?: { id: string; files: readonly ModelFileSpec[]; sources: readonly string[] }
+  model?: { id: string; files: readonly FormulaModelFile[]; sources: readonly string[] }
 }
 
 const MARKER = 'model.json'
@@ -84,14 +78,6 @@ export class FormulaModelStore {
     return this.#ready
   }
 
-  /** 同步检查模型文件是否齐全且与标记一致（下载进行中视为未就绪） */
-  isReadySync(): boolean {
-    if (this.#download) return false
-    if (this.#ready !== undefined) return this.#ready
-    this.#ready = this.#checkMarkerSync()
-    return this.#ready
-  }
-
   /** 开始下载（已在下载时不重复开始）；立即返回当前状态，进度用 status() 查询 */
   async download(): Promise<FormulaModelStatus> {
     if (!this.#download && !(await this.isReady())) {
@@ -104,7 +90,7 @@ export class FormulaModelStore {
         (error: unknown) => {
           // 取消不算失败：回到“没有模型”，下次重新开始（已校验的文件会保留）
           this.#lastError = controller.signal.aborted ? undefined : (error instanceof Error ? error.message : String(error))
-          if (this.#lastError) console.warn(`[ModelStore:${this.#model.id}] Download failed:`, this.#lastError)
+          if (this.#lastError) console.warn('[FormulaModel] Download failed:', this.#lastError)
         }
       ).finally(() => { if (this.#download === run) this.#download = undefined })
     }
@@ -152,22 +138,6 @@ export class FormulaModelStore {
     }
   }
 
-  #checkMarkerSync(): boolean {
-    try {
-      const marker = JSON.parse(fsSync.readFileSync(path.join(this.directory, MARKER), 'utf8')) as { id?: unknown; files?: unknown }
-      if (marker.id !== this.#model.id || !Array.isArray(marker.files)) return false
-      const recorded = new Map((marker.files as Array<{ name?: unknown; sha256?: unknown }>).map(item => [item.name, item.sha256]))
-      for (const file of this.#model.files) {
-        if (recorded.get(file.name) !== file.sha256) return false
-        const stat = fsSync.statSync(path.join(this.directory, file.name))
-        if (!stat.isFile() || stat.size !== file.size) return false
-      }
-      return true
-    } catch {
-      return false
-    }
-  }
-
   async #downloadAll(run: { controller: AbortController; receivedBytes: number }): Promise<void> {
     await fs.mkdir(this.directory, { recursive: true })
     // 标记先删掉：下载过程中中断不会留下“看起来已就绪”的目录
@@ -182,28 +152,18 @@ export class FormulaModelStore {
       const base = run.receivedBytes
       const issues: string[] = []
       let done = false
-      // 优先尝试未失败的统一前缀源（如官方 CDN）；全部失败过且配有单文件 upstreamUrl 时，先直连 upstreamUrl 避免对已失效源重复等超时
-      const activeSources = this.#model.sources.filter(source => !failedSources.has(source))
-      const candidates: Array<{ url: string; sourceKey?: string }> = []
-      if (activeSources.length > 0) {
-        for (const source of activeSources) candidates.push({ url: source + file.name, sourceKey: source })
-        if (file.upstreamUrl) candidates.push({ url: file.upstreamUrl })
-      } else if (file.upstreamUrl) {
-        candidates.push({ url: file.upstreamUrl })
-        for (const source of this.#model.sources) candidates.push({ url: source + file.name, sourceKey: source })
-      } else {
-        for (const source of this.#model.sources) candidates.push({ url: source + file.name, sourceKey: source })
-      }
-      for (const candidate of candidates) {
+      // 全部地址都失败过时仍逐个重试一遍，不因为前面的文件失败就直接放弃
+      const sources = this.#model.sources.filter(source => !failedSources.has(source))
+      for (const source of sources.length ? sources : this.#model.sources) {
         if (run.controller.signal.aborted) throw new ZToolsError(errorCodes.cancelled, 'Download cancelled')
         try {
-          await this.#downloadFile(candidate.url, file, target, run.controller.signal, bytes => { run.receivedBytes = base + bytes })
+          await this.#downloadFile(source + file.name, file, target, run.controller.signal, bytes => { run.receivedBytes = base + bytes })
           done = true
           break
         } catch (error) {
           if (run.controller.signal.aborted) throw new ZToolsError(errorCodes.cancelled, 'Download cancelled')
-          issues.push(`${new URL(candidate.url).host}: ${error instanceof Error ? error.message : String(error)}`)
-          if (candidate.sourceKey) failedSources.add(candidate.sourceKey)
+          issues.push(`${new URL(source).host}: ${error instanceof Error ? error.message : String(error)}`)
+          failedSources.add(source)
           run.receivedBytes = base
         }
       }
@@ -214,7 +174,7 @@ export class FormulaModelStore {
     await fs.writeFile(path.join(this.directory, MARKER), JSON.stringify(marker, null, 2))
   }
 
-  async #downloadFile(url: string, file: ModelFileSpec, target: string, signal: AbortSignal, progress: (bytes: number) => void): Promise<void> {
+  async #downloadFile(url: string, file: FormulaModelFile, target: string, signal: AbortSignal, progress: (bytes: number) => void): Promise<void> {
     const controller = new AbortController()
     const onAbort = () => controller.abort()
     signal.addEventListener('abort', onAbort, { once: true })

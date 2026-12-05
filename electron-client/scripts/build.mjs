@@ -91,12 +91,6 @@ run(['run', 'build'], frontendRoot, frontendEnvironment)
 buildSandboxPreload()
 buildRuntimeCapabilityPromptPreload()
 
-// 开源版与官方版共用：在预加载脚本落盘后，原地压缩 out/main、out/contracts、out/preload 全部 .js 产物
-const { minifyMainOutput } = await import('./minify-main-output.mjs')
-const esbuildForMain = createRequire(path.join(frontendRoot, 'package.json'))('esbuild')
-const minifiedMain = minifyMainOutput(root, esbuildForMain)
-console.log(`主进程与预加载产物已压缩: ${minifiedMain.files.length} 个文件（${Math.round(minifiedMain.totalBytesBefore / 1024)} KB → ${Math.round(minifiedMain.totalBytesAfter / 1024)} KB）`)
-
 if (!fs.existsSync(path.join(frontendDist, 'index.html'))) {
   throw new Error(`Frontend 生产构建缺少 index.html: ${frontendDist}`)
 }

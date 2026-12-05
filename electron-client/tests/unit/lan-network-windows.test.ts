@@ -8,7 +8,6 @@ import {
   runWindowsTool, scanLan, wakeLan, windowsSystemTool, WindowsLanNetworkProvider, type WindowsToolResult, type WindowsToolRunner
 } from '../../src/main/services/lan-network-provider.js'
 import { LanNetworkService } from '../../src/main/services/lan-network-service.js'
-import { getLocaleSetting, setLocale } from '../../src/main/i18n/index.js'
 
 const caller: CallerIdentity = { type: 'plugin', pluginId: 'lan-scanner', pluginInstanceId: 'test', webContentsId: 917 }
 const signal = () => new AbortController().signal
@@ -161,83 +160,61 @@ test('Windows 集成：协议→服务→ping/TCP→ARP→结果；网关代发�
   } finally { await h.service.stop() }
 })
 
-test('Windows 故障注入：ARP 失败/空表转提示（含空表非零退出），ping 异常退出码使扫描失败，ping 全部无回复时给出提示（中英双语）', async () => {
+test('Windows 故障注入：ARP 失败/空表转提示（含空表非零退出），ping 异常退出码使扫描失败，ping 全部无回复时给出提示', async () => {
   type ScanResult = { warnings: string[]; devices: Array<{ ip: string; mac: string | null; response: string; latencyMs: number | null }> }
-  const prevLocale = getLocaleSetting()
-  setLocale('en-US')
+  const reply8 = { '192.0.2.8': { stdout: 'Reply from 192.0.2.8: bytes=32 time=2ms TTL=64', exitCode: 0, timedOut: false } }
+  const arpFail = windowsHost({ arp: { stdout: 'Interface: 192.0.2.100 --- 0xb\r\n  192.0.2.8  02-11-22-33-44-55  dynamic', exitCode: 5, timedOut: false }, ping: reply8 })
+  const request = { action: 'scan', operationId: 'scan_win', interfaceId: winIface().id, scanAddress: '192.0.2.100' }
   try {
-    const reply8 = { '192.0.2.8': { stdout: 'Reply from 192.0.2.8: bytes=32 time=2ms TTL=64', exitCode: 0, timedOut: false } }
-    const arpFail = windowsHost({ arp: { stdout: 'Interface: 192.0.2.100 --- 0xb\r\n  192.0.2.8  02-11-22-33-44-55  dynamic', exitCode: 5, timedOut: false }, ping: reply8 })
-    const request = { action: 'scan', operationId: 'scan_win', interfaceId: winIface().id, scanAddress: '192.0.2.100' }
-    try {
-      const result = await arpFail.service.handle(request, caller, signal()) as ScanResult
-      assert.deepEqual(result.warnings, ['Failed to read MAC addresses: Failed to read system ARP table (exit code 5)']); assert.ok(result.devices.every(d => d.mac === null))
-    } finally { await arpFail.service.stop() }
-    // 空 ARP 表：退出码 0 与非零退出（无数据行）都按空表提示，不再报“读取失败”
-    for (const arp of [{ stdout: 'No ARP Entries Found.', exitCode: 0, timedOut: false }, { stdout: gbk('未找到 ARP 项。'), exitCode: 1, timedOut: false }]) {
-      const empty = windowsHost({ arp, ping: reply8 })
-      try { assert.deepEqual((await empty.service.handle(request, caller, signal()) as ScanResult).warnings, ['System did not provide neighbor MAC addresses; responding devices and ports are still listed, and you can enter the MAC address manually for Wake-on-LAN']) } finally { await empty.service.stop() }
-    }
-    const broken = windowsHost({ ping: { '192.0.2.50': { stdout: '', exitCode: 2, timedOut: false } } })
-    try { await assert.rejects(broken.service.handle(request, caller, signal()), /ping exited abnormally \(exit code 2\)/i) } finally { await broken.service.stop() }
-    // 系统 ping 全部失败（如源地址失效、General failure，退出码 1 与无回复无法区分）但有 TCP 响应：提示结果只含 TCP 设备
-    const noIcmp = windowsHost()
-    try {
-      const result = await noIcmp.service.handle(request, caller, signal()) as ScanResult
-      assert.deepEqual(result.devices.map(d => `${d.ip}|${d.response}`), ['192.0.2.9|TCP', '192.0.2.100|本机'])
-      assert.equal(result.warnings.length, 1); assert.match(result.warnings[0]!, /No ping replies were received: traffic may be blocked by a firewall or system ping failed; results only include devices with responding TCP ports/)
-    } finally { await noIcmp.service.stop() }
-    // 俄语系统：在线但延迟解析不到，扫描成功、latencyMs 为 null、不产生 ping 提示
-    const russian = windowsHost({ ping: { '192.0.2.8': { stdout: cp866('Ответ от 192.0.2.8: число байт=32 время<1мс TTL=64'), exitCode: 0, timedOut: false } } })
-    try {
-      const result = await russian.service.handle(request, caller, signal()) as ScanResult
-      assert.deepEqual(result.devices.find(d => d.ip === '192.0.2.8'), { ip: '192.0.2.8', mac: mac.toUpperCase(), openPorts: [], response: 'ICMP', latencyMs: null }); assert.deepEqual(result.warnings, [])
-    } finally { await russian.service.stop() }
-    // 共用流程：ICMP 与 TCP 都为空时给出提示，不静默返回空列表；仍读取邻居表给本机补 MAC，空表不提示
-    let neighborCalls = 0
-    const alone = await scanLan(winIface(), ['192.0.2.100', '192.0.2.101'], signal(), async ip => ip === '192.0.2.100' ? { latencyMs: 1 } : null, async () => { neighborCalls++; return new Map() },
-      { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
-    assert.equal(neighborCalls, 1); assert.deepEqual(alone.devices.map(d => d.response), ['本机'])
-    assert.deepEqual(alone.warnings, ['No ping replies or TCP port responses were received from other hosts: there may be no other online devices on the subnet, traffic may be blocked by a firewall, or system ping failed'])
-    const nothing = await scanLan(winIface(), ['192.0.2.101', '192.0.2.102'], signal(), async () => null, async () => new Map(), { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
-    assert.deepEqual(nothing.devices, []); assert.equal(nothing.warnings.length, 1); assert.match(nothing.warnings[0]!, /TCP port responses/i)
-    // 只扫描本机地址（/32）时不提示
-    const self = await scanLan(winIface(), ['192.0.2.100'], signal(), async () => ({ latencyMs: 1 }), async () => new Map(), { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
-    assert.deepEqual(self.warnings, [])
-
-    // 切换中文 locale 验证 4 条告警全部本地化输出
-    setLocale('zh-CN')
-    const zhNone = await scanLan(winIface(), ['192.0.2.100', '192.0.2.101'], signal(), async () => null, async () => new Map(), { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
-    assert.match(zhNone.warnings[0]!, /未收到其他主机的 Ping 回复或 TCP 端口响应/)
-    const zhTcpOnly = await scanLan(winIface(), ['192.0.2.100', '192.0.2.9'], signal(), async () => null, async () => new Map(), { tcp: async (ip, port) => ({ open: ip === '192.0.2.9' && port === 22, responded: ip === '192.0.2.9' && port === 22, ms: 3 }) })
-    assert.match(zhTcpOnly.warnings[0]!, /未收到 Ping 回复/)
-    assert.match(zhTcpOnly.warnings[1]!, /系统未提供邻居 MAC 地址/)
-    const zhReadMacErr = await scanLan(winIface(), ['192.0.2.100', '192.0.2.8'], signal(), async () => ({ latencyMs: 1 }), async () => { throw new Error('ARP 失败') }, { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
-    assert.equal(zhReadMacErr.warnings[0], '读取 MAC 地址失败：ARP 失败')
-  } finally {
-    setLocale(prevLocale)
+    const result = await arpFail.service.handle(request, caller, signal()) as ScanResult
+    assert.deepEqual(result.warnings, ['Failed to read MAC addresses: Failed to read system ARP table (exit code 5)']); assert.ok(result.devices.every(d => d.mac === null))
+  } finally { await arpFail.service.stop() }
+  // 空 ARP 表：退出码 0 与非零退出（无数据行）都按空表提示，不再报“读取失败”
+  for (const arp of [{ stdout: 'No ARP Entries Found.', exitCode: 0, timedOut: false }, { stdout: gbk('未找到 ARP 项。'), exitCode: 1, timedOut: false }]) {
+    const empty = windowsHost({ arp, ping: reply8 })
+    try { assert.deepEqual((await empty.service.handle(request, caller, signal()) as ScanResult).warnings, ['System did not provide neighbor MAC addresses; responding devices and ports are still listed, and you can enter the MAC address manually for Wake-on-LAN']) } finally { await empty.service.stop() }
   }
+  const broken = windowsHost({ ping: { '192.0.2.50': { stdout: '', exitCode: 2, timedOut: false } } })
+  try { await assert.rejects(broken.service.handle(request, caller, signal()), /ping exited abnormally \(exit code 2\)/i) } finally { await broken.service.stop() }
+  // 系统 ping 全部失败（如源地址失效、General failure，退出码 1 与无回复无法区分）但有 TCP 响应：提示结果只含 TCP 设备
+  const noIcmp = windowsHost()
+  try {
+    const result = await noIcmp.service.handle(request, caller, signal()) as ScanResult
+    assert.deepEqual(result.devices.map(d => `${d.ip}|${d.response}`), ['192.0.2.9|TCP', '192.0.2.100|本机'])
+    assert.equal(result.warnings.length, 1); assert.match(result.warnings[0]!, /No ping replies were received: traffic may be blocked by a firewall or system ping failed; results only include devices with responding TCP ports/)
+  } finally { await noIcmp.service.stop() }
+  // 俄语系统：在线但延迟解析不到，扫描成功、latencyMs 为 null、不产生 ping 提示
+  const russian = windowsHost({ ping: { '192.0.2.8': { stdout: cp866('Ответ от 192.0.2.8: число байт=32 время<1мс TTL=64'), exitCode: 0, timedOut: false } } })
+  try {
+    const result = await russian.service.handle(request, caller, signal()) as ScanResult
+    assert.deepEqual(result.devices.find(d => d.ip === '192.0.2.8'), { ip: '192.0.2.8', mac: mac.toUpperCase(), openPorts: [], response: 'ICMP', latencyMs: null }); assert.deepEqual(result.warnings, [])
+  } finally { await russian.service.stop() }
+  // 共用流程：ICMP 与 TCP 都为空时给出提示，不静默返回空列表；仍读取邻居表给本机补 MAC，空表不提示
+  let neighborCalls = 0
+  const alone = await scanLan(winIface(), ['192.0.2.100', '192.0.2.101'], signal(), async ip => ip === '192.0.2.100' ? { latencyMs: 1 } : null, async () => { neighborCalls++; return new Map() },
+    { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
+  assert.equal(neighborCalls, 1); assert.deepEqual(alone.devices.map(d => d.response), ['本机'])
+  assert.deepEqual(alone.warnings, ['No ping replies or TCP port responses were received from other hosts: there may be no other online devices on the subnet, traffic may be blocked by a firewall, or system ping failed'])
+  const nothing = await scanLan(winIface(), ['192.0.2.101', '192.0.2.102'], signal(), async () => null, async () => new Map(), { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
+  assert.deepEqual(nothing.devices, []); assert.equal(nothing.warnings.length, 1); assert.match(nothing.warnings[0]!, /TCP port responses/i)
+  // 只扫描本机地址（/32）时不提示
+  const self = await scanLan(winIface(), ['192.0.2.100'], signal(), async () => ({ latencyMs: 1 }), async () => new Map(), { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
+  assert.deepEqual(self.warnings, [])
 })
 
 test('macOS 回归：始终读取邻居表，本机行也填上邻居表里的本机 MAC；邻居表读取失败转提示', async () => {
-  const prevLocale = getLocaleSetting()
-  setLocale('en-US')
-  try {
-    const neighbors = new Map([['192.0.2.100', '02:AA:AA:AA:AA:01'], ['192.0.2.8', mac.toUpperCase()]])
-    let calls = 0
-    const onlySelf = await scanLan(winIface(), ['192.0.2.100', '192.0.2.8'], signal(), async ip => ip === '192.0.2.100' ? { latencyMs: 0.05 } : null,
-      async () => { calls++; return neighbors }, { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
-    assert.equal(calls, 1); assert.deepEqual(onlySelf.devices, [{ ip: '192.0.2.100', mac: '02:AA:AA:AA:AA:01', openPorts: [], response: '本机', latencyMs: 0.05 }])
-    const withPeer = await scanLan(winIface(), ['192.0.2.100', '192.0.2.8'], signal(), async () => ({ latencyMs: 2 }), async () => neighbors, { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
-    assert.deepEqual(withPeer.devices.map(d => `${d.ip}|${d.mac}|${d.response}`), [`192.0.2.8|${mac.toUpperCase()}|ICMP`, '192.0.2.100|02:AA:AA:AA:AA:01|本机']); assert.deepEqual(withPeer.warnings, [])
-    const failed = await scanLan(winIface(), ['192.0.2.100', '192.0.2.8'], signal(), async () => ({ latencyMs: 2 }), async () => { throw new Error('网络拓扑权限不足') }, { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
-    assert.deepEqual(failed.warnings, ['Failed to read MAC addresses: 网络拓扑权限不足']); assert.ok(failed.devices.every(d => d.mac === null))
-    // 取消时不把取消误报成邻居表读取失败
-    const abort = new AbortController()
-    await assert.rejects(scanLan(winIface(), ['192.0.2.100'], abort.signal, async () => ({ latencyMs: 1 }), async () => { abort.abort(new Error('扫描已取消')); throw new Error('helper killed') }, { tcp: async () => ({ open: false, responded: false, ms: 0 }) }), /扫描已取消/)
-  } finally {
-    setLocale(prevLocale)
-  }
+  const neighbors = new Map([['192.0.2.100', '02:AA:AA:AA:AA:01'], ['192.0.2.8', mac.toUpperCase()]])
+  let calls = 0
+  const onlySelf = await scanLan(winIface(), ['192.0.2.100', '192.0.2.8'], signal(), async ip => ip === '192.0.2.100' ? { latencyMs: 0.05 } : null,
+    async () => { calls++; return neighbors }, { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
+  assert.equal(calls, 1); assert.deepEqual(onlySelf.devices, [{ ip: '192.0.2.100', mac: '02:AA:AA:AA:AA:01', openPorts: [], response: '本机', latencyMs: 0.05 }])
+  const withPeer = await scanLan(winIface(), ['192.0.2.100', '192.0.2.8'], signal(), async () => ({ latencyMs: 2 }), async () => neighbors, { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
+  assert.deepEqual(withPeer.devices.map(d => `${d.ip}|${d.mac}|${d.response}`), [`192.0.2.8|${mac.toUpperCase()}|ICMP`, '192.0.2.100|02:AA:AA:AA:AA:01|本机']); assert.deepEqual(withPeer.warnings, [])
+  const failed = await scanLan(winIface(), ['192.0.2.100', '192.0.2.8'], signal(), async () => ({ latencyMs: 2 }), async () => { throw new Error('网络拓扑权限不足') }, { tcp: async () => ({ open: false, responded: false, ms: 0 }) })
+  assert.deepEqual(failed.warnings, ['Failed to read MAC addresses: 网络拓扑权限不足']); assert.ok(failed.devices.every(d => d.mac === null))
+  // 取消时不把取消误报成邻居表读取失败
+  const abort = new AbortController()
+  await assert.rejects(scanLan(winIface(), ['192.0.2.100'], abort.signal, async () => ({ latencyMs: 1 }), async () => { abort.abort(new Error('扫描已取消')); throw new Error('helper killed') }, { tcp: async () => ({ open: false, responded: false, ms: 0 }) }), /扫描已取消/)
 })
 
 test('平台装配与唤醒：win32/darwin 选择对应实现，其他平台明确拒绝；点对点网段拒绝广播', async () => {

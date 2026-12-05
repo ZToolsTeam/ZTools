@@ -29,12 +29,6 @@ export interface ToolTaskProgressPayload {
   readonly retryable?: boolean
   readonly userAction?: ToolRuntimeUserAction
   readonly message?: string
-  readonly captureState?: string
-  readonly durationMs?: number
-  readonly outputPath?: string
-  readonly outputBytes?: number
-  readonly includeSystemAudio?: boolean
-  readonly includeMicrophone?: boolean
 }
 
 export interface ManagedToolTask {
@@ -56,7 +50,6 @@ interface ActiveTaskRecord {
   readonly caller: CallerIdentity
   readonly controller: AbortController
   readonly cleanupUpstream?: () => void
-  readonly shouldCancelOnOwnerClose?: () => boolean
   finished: boolean
 }
 
@@ -99,8 +92,6 @@ export class ToolTaskManager {
     readonly primitiveId: string
     readonly caller: CallerIdentity
     readonly upstreamSignal?: AbortSignal
-    /** 窗口销毁时是否自动取消任务，默认 true；交互式录制开录后可返回 false 交由宿主遮罩接管 */
-    readonly shouldCancelOnOwnerClose?: () => boolean
   }): ManagedToolTask {
     if (this.#stopped) {
       throw createToolRuntimeError(
@@ -145,7 +136,6 @@ export class ToolTaskManager {
       caller: params.caller,
       controller,
       ...(cleanupUpstream ? { cleanupUpstream } : {}),
-      ...(params.shouldCancelOnOwnerClose ? { shouldCancelOnOwnerClose: params.shouldCancelOnOwnerClose } : {}),
       finished: false
     }
     this.#tasks.set(taskId, record)
@@ -165,12 +155,6 @@ export class ToolTaskManager {
         ...(payload.retryable !== undefined ? { retryable: payload.retryable } : {}),
         ...(payload.userAction !== undefined ? { userAction: payload.userAction } : {}),
         ...(payload.message !== undefined ? { message: payload.message } : {}),
-        ...(payload.captureState !== undefined ? { captureState: payload.captureState } : {}),
-        ...(payload.durationMs !== undefined ? { durationMs: payload.durationMs } : {}),
-        ...(payload.outputPath !== undefined ? { outputPath: payload.outputPath } : {}),
-        ...(payload.outputBytes !== undefined ? { outputBytes: payload.outputBytes } : {}),
-        ...(payload.includeSystemAudio !== undefined ? { includeSystemAudio: payload.includeSystemAudio } : {}),
-        ...(payload.includeMicrophone !== undefined ? { includeMicrophone: payload.includeMicrophone } : {}),
         timestamp: this.#now()
       }
       try {
@@ -284,9 +268,6 @@ export class ToolTaskManager {
     let cancelled = 0
     for (const record of this.#tasks.values()) {
       if (record.ownerWebContentsId === ownerWebContentsId) {
-        if (record.shouldCancelOnOwnerClose && !record.shouldCancelOnOwnerClose()) {
-          continue
-        }
         record.controller.abort(TOOL_RUNTIME_ERROR_CODES.taskCancelled)
         cancelled += 1
       }

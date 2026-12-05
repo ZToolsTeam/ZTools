@@ -608,7 +608,6 @@ export function syncDevPlugins({
   rootDir = DEFAULT_ROOT_DIR,
   sourcePluginsDir,
   destPluginsDir,
-  pluginStatePath,
   dllPluginsDir,
   dllOutputsDir,
   devTrustRoot,
@@ -627,9 +626,6 @@ export function syncDevPlugins({
   const paths = resolveDevSandboxPaths(rootDir)
   const srcRoot = sourcePluginsDir ? path.resolve(sourcePluginsDir) : path.join(paths.rootDir, 'plugins')
   const dstRoot = destPluginsDir ? path.resolve(destPluginsDir) : paths.pluginsRoot
-  const resolvedPluginStatePath = pluginStatePath
-    ? path.resolve(pluginStatePath)
-    : path.join(path.dirname(dstRoot), 'plugin_state.json')
   const nativeBaseDir = dllPluginsDir ? path.resolve(dllPluginsDir) : path.join(paths.rootDir, 'DLLPlugins')
   const nativeOutputsRoot = dllOutputsDir ? path.resolve(dllOutputsDir) : path.join(nativeBaseDir, 'outputs')
   const trustRoot = devTrustRoot ? path.resolve(devTrustRoot) : paths.devTrustRoot
@@ -644,7 +640,6 @@ export function syncDevPlugins({
       updatedPlugins: 0,
       draftCount: 0,
       revokedCount: 0,
-      clearedStaleRevoked: [],
       nativePlugins: [],
       updatedNativePlugins: [],
       cachedNativePlugins: [],
@@ -717,7 +712,6 @@ export function syncDevPlugins({
   const skippedNativePlugins = []
   const skippedRevoked = []
   const skippedMissingEntry = []
-  const activeSyncedIdsLower = new Set()
 
   const entries = fs.readdirSync(srcRoot, { withFileTypes: true })
   for (const entry of entries) {
@@ -910,38 +904,6 @@ export function syncDevPlugins({
 
     if (pluginChanged) updatedPlugins += 1
     else unchangedPlugins += 1
-    if (manifest.revoked !== true) {
-      activeSyncedIdsLower.add(pluginId.toLowerCase())
-    }
-  }
-
-  // 清理 .ztools-dev/DataV2/plugin_state.json 中已恢复活跃插件的历史下架残留
-  const clearedStaleRevoked = []
-  if (activeSyncedIdsLower.size > 0 && fs.existsSync(resolvedPluginStatePath)) {
-    const stateDoc = readJsonOrNull(resolvedPluginStatePath)
-    if (stateDoc && typeof stateDoc === 'object' && !Array.isArray(stateDoc)) {
-      let stateDirty = false
-      for (const [stateKey, stateEntry] of Object.entries(stateDoc)) {
-        if (!activeSyncedIdsLower.has(stateKey.toLowerCase())) continue
-        if (!stateEntry || typeof stateEntry !== 'object' || Array.isArray(stateEntry)) continue
-        if (stateEntry.revoked !== true) continue
-        delete stateEntry.revoked
-        delete stateEntry.revoked_reason
-        delete stateEntry.revokedReason
-        delete stateEntry.revoked_at
-        if (stateEntry.enabled === false) {
-          stateEntry.enabled = true
-        }
-        clearedStaleRevoked.push(stateKey)
-        stateDirty = true
-      }
-      if (stateDirty) {
-        fs.writeFileSync(resolvedPluginStatePath, `${JSON.stringify(stateDoc, null, 2)}\n`, 'utf8')
-        log(
-          `♻️ [dev-sync] 已清理 plugin_state.json 中 ${clearedStaleRevoked.length} 款已恢复活跃插件的历史下架状态: ${clearedStaleRevoked.join(', ')}`
-        )
-      }
-    }
   }
 
   if (nativeCacheDirty) {
@@ -965,7 +927,6 @@ export function syncDevPlugins({
     unchangedPlugins,
     draftCount,
     revokedCount,
-    clearedStaleRevoked,
     nativePlugins,
     updatedNativePlugins,
     cachedNativePlugins,
@@ -1179,8 +1140,7 @@ function signCatalogBytes(rawBytes, privateKey, keyId) {
 function readJsonOrNull(filePath) {
   if (!fs.existsSync(filePath)) return null
   try {
-    // 兼容 Windows / 历史客户端写出的 UTF-8 BOM JSON 文件
-    return JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''))
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'))
   } catch {
     return null
   }

@@ -439,10 +439,6 @@
     "errorHiddenTitle": "Plugin Not Yet Available",
     "errorHiddenDesc": "This plugin is still being finalized and will be available soon.",
     "errorUnsupportedTitle": "Unavailable on This OS",
-    "errorVersionIncompatibleTitle": "ZTools Update Required",
-    "versionIncompatibleDesc": "Current ZTools version {current} is lower than the required {min}",
-    "unknownVersion": "Unknown",
-    "goToCheckUpdate": "Check for Updates",
     "errorNotFoundTitle": "Extension Not Found",
     "errorNotFoundDesc": "Plugin \"{id}\" is not registered or failed to load.",
     "handoffRestoreFailed": "Failed to restore previous window state",
@@ -975,9 +971,9 @@
           "description": "Open OCR and start screen capture recognition immediately."
         },
         "screenshot_region": {
-          "pluginName": "Screenshot & Pin",
+          "pluginName": "Screenshot",
           "featureName": "Region Capture",
-          "description": "Start region capture directly and copy the result to the clipboard."
+          "description": "Start region capture directly and overwrite the last cached screenshot."
         },
         "screenshot_screen": {
           "pluginName": "Screenshot",
@@ -995,8 +991,12 @@
       "title": "Feature Shortcuts",
       "tipTitle": "Feature Shortcut Settings",
       "tipDesc": "Assign global hotkeys to built-in plugin features to trigger actions directly.",
-      "emptyList": "No configurable features from installed plugins",
+      "openPluginConfig": "Open Plugin Settings",
       "clickToRecord": "Click to record",
+      "statusScreenshot": "Captures directly and saves to cache when triggered",
+      "statusDynamic": "Opens this plugin feature directly when triggered",
+      "statusOcr": "Launches and enters screen OCR directly when triggered",
+      "openPluginFailed": "Failed to open plugin: {reason}",
       "conflictFeature": "Shortcut conflicts with \"{plugin} - {feature}\"",
       "conflictLaunch": "Shortcut conflicts with this plugin's launch shortcut",
       "conflictOther": "Shortcut conflicts with another shortcut of {plugin}",

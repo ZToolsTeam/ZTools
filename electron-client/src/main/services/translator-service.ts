@@ -18,110 +18,13 @@ import {
 
 export { SUPPORTED_LANGUAGES, type SupportedLanguage }
 
-const DEFAULT_ONLINE_ENDPOINT = 'https://api.mymemory.translated.net/get'
-const DEFAULT_AI_TIMEOUT_MS = 15_000
-const DEFAULT_ONLINE_TIMEOUT_MS = 10_000
-
-const VALID_TRANSLATOR_MODES = new Set<TranslatorMode>(['auto', 'online', 'ai', 'offline'])
-
-/**
- * 常见开发与办公高频扩展离线词条（与静态基础词典合并）
- */
-const EXTENDED_OFFLINE_DICTIONARY: Record<string, Record<string, string>> = {
-  'zh-CN': {
-    commit: '提交',
-    branch: '分支',
-    merge: '合并',
-    'pull request': '拉取请求',
-    deploy: '部署',
-    debug: '调试',
-    refactor: '重构',
-    repository: '代码仓库',
-    terminal: '终端',
-    clipboard: '剪贴板',
-    translate: '翻译',
-    translation: '翻译',
-    screenshot: '截图',
-    shortcut: '快捷键',
-    plugin: '插件',
-    extension: '扩展',
-    configuration: '配置',
-    database: '数据库',
-    endpoint: '接口地址',
-    timeout: '超时',
-    authentication: '身份认证',
-    permission: '权限',
-    notification: '通知',
-    workspace: '工作区',
-    cache: '缓存',
-    workflow: '工作流',
-    summary: '摘要',
-    review: '审查',
-    release: '发布',
-    fallback: '兜底回退',
-    snapshot: '快照',
-    selection: '选区'
-  },
-  en: {
-    提交: 'Commit',
-    分支: 'Branch',
-    合并: 'Merge',
-    拉取请求: 'Pull request',
-    部署: 'Deploy',
-    调试: 'Debug',
-    重构: 'Refactor',
-    代码仓库: 'Repository',
-    终端: 'Terminal',
-    剪贴板: 'Clipboard',
-    翻译: 'Translate',
-    截图: 'Screenshot',
-    快捷键: 'Shortcut',
-    插件: 'Plugin',
-    扩展: 'Extension',
-    配置: 'Configuration',
-    数据库: 'Database',
-    接口地址: 'Endpoint',
-    超时: 'Timeout',
-    身份认证: 'Authentication',
-    权限: 'Permission',
-    通知: 'Notification',
-    工作区: 'Workspace',
-    缓存: 'Cache',
-    工作流: 'Workflow',
-    摘要: 'Summary',
-    审查: 'Review',
-    发布: 'Release',
-    兜底回退: 'Fallback',
-    快照: 'Snapshot',
-    选区: 'Selection'
-  }
-}
-
 function _translatorText(zh: string, en: string): string {
   return getResolvedLocale() === 'zh-CN' ? zh : en
-}
-
-export type TranslatorMode = 'auto' | 'online' | 'ai' | 'offline'
-export type TranslationEngine = 'offline' | 'web' | 'ai'
-export type TranslateEngineOverride = TranslatorMode | 'web'
-
-export interface TranslatorAiConfig {
-  baseUrl: string
-  apiKey?: string | undefined
-  model: string
-}
-
-export interface TranslatorConfig {
-  mode: TranslatorMode
-  enableOnline?: boolean | undefined
-  onlineEndpoint?: string | undefined
-  ai?: TranslatorAiConfig | undefined
 }
 
 export interface TranslateOptions {
   sourceLanguage?: string | undefined
   targetLanguage?: string | undefined
-  engine?: TranslateEngineOverride | undefined
   signal?: AbortSignal | undefined
 }
 
@@ -131,7 +34,7 @@ export interface TranslateResult {
   readonly sourceLanguage: string
   readonly targetLanguage: string
   readonly detectedSourceLanguage?: string
-  readonly engine: TranslationEngine
+  readonly engine: 'offline' | 'web' | 'ai'
   readonly cached?: boolean
 }
 
@@ -140,55 +43,11 @@ export interface TranslationHistoryItem extends TranslateResult {
   readonly timestamp: number
 }
 
-export interface TranslationProviderResult {
-  translatedText: string
-  detectedSourceLanguage?: string | undefined
-}
-
 export interface TranslationProvider {
-  translate(
-    text: string,
-    sourceLang: string,
-    targetLang: string,
-    signal?: AbortSignal
-  ): Promise<TranslationProviderResult>
-}
-
-export interface AiOpenAICompatibleProviderOptions {
-  baseUrl?: string | undefined
-  apiKey?: string | undefined
-  model?: string | undefined
-  getConfig?: (() => TranslatorAiConfig | undefined) | undefined
-  fetcher?: typeof fetch | undefined
-  timeoutMs?: number | undefined
-}
-
-export interface PublicOnlineTranslationProviderOptions {
-  endpoint?: string | undefined
-  getEndpoint?: (() => string | undefined) | undefined
-  fetcher?: typeof fetch | undefined
-  timeoutMs?: number | undefined
-}
-
-export interface TranslatorServiceOptions {
-  initialConfig?: Partial<TranslatorConfig> | undefined
-  onConfigChanged?: ((config: TranslatorConfig) => void) | undefined
-  fetcher?: typeof fetch | undefined
-  offlineProvider?: TranslationProvider | undefined
-  onlineProvider?: TranslationProvider | undefined
-  aiProvider?: TranslationProvider | undefined
-  customProvider?: TranslationProvider | undefined
-  customProviderEngine?: TranslationEngine | undefined
-}
-
-export class TranslatorError extends Error {
-  public readonly code: string
-
-  constructor(code: string, message: string) {
-    super(message)
-    this.name = 'TranslatorError'
-    this.code = code
-  }
+  translate(text: string, sourceLang: string, targetLang: string, signal?: AbortSignal): Promise<{
+    translatedText: string
+    detectedSourceLanguage?: string
+  }>
 }
 
 export function normalizeLanguageCode(lang?: string): string {
@@ -205,466 +64,29 @@ export function normalizeLanguageCode(lang?: string): string {
   if (lower.startsWith('de')) return 'de'
   if (lower.startsWith('es')) return 'es'
   if (lower.startsWith('ru')) return 'ru'
-  if (lower.startsWith('pt')) return 'pt'
-  if (lower.startsWith('it')) return 'it'
   return raw
 }
 
 /**
- * 组合外部 AbortSignal 与内部超时控制器，确保定时器和事件监听可靠回收
- */
-function createTimedAbortContext(
-  timeoutMs: number,
-  externalSignal?: AbortSignal
-): { signal: AbortSignal; cleanup: () => void; isTimedOut: () => boolean } {
-  const controller = new AbortController()
-  let timedOut = false
-
-  const onExternalAbort = (): void => {
-    controller.abort(externalSignal?.reason)
-  }
-
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      controller.abort(externalSignal.reason)
-    } else {
-      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
-    }
-  }
-
-  const timer = setTimeout(() => {
-    timedOut = true
-    controller.abort(new Error(`Translation request timed out after ${timeoutMs}ms`))
-  }, timeoutMs)
-
-  return {
-    signal: controller.signal,
-    isTimedOut: () => timedOut,
-    cleanup: () => {
-      clearTimeout(timer)
-      if (externalSignal) {
-        externalSignal.removeEventListener('abort', onExternalAbort)
-      }
-    }
-  }
-}
-
-function getLanguageDisplayName(code: string): string {
-  const matched = SUPPORTED_LANGUAGES.find(lang => lang.code === code)
-  return matched ? `${matched.name} (${matched.code})` : code
-}
-
-function isAiConfigReady(ai?: TranslatorAiConfig): ai is TranslatorAiConfig {
-  return Boolean(ai && typeof ai.baseUrl === 'string' && ai.baseUrl.trim() && typeof ai.model === 'string' && ai.model.trim())
-}
-
-function cloneTranslatorConfig(config: TranslatorConfig): TranslatorConfig {
-  const cloned: TranslatorConfig = {
-    mode: config.mode
-  }
-  if (config.enableOnline !== undefined) cloned.enableOnline = config.enableOnline
-  if (config.onlineEndpoint !== undefined) cloned.onlineEndpoint = config.onlineEndpoint
-  if (config.ai) {
-    cloned.ai = {
-      baseUrl: config.ai.baseUrl,
-      model: config.ai.model,
-      ...(config.ai.apiKey !== undefined ? { apiKey: config.ai.apiKey } : {})
-    }
-  }
-  return cloned
-}
-
-function isTranslationProvider(value: unknown): value is TranslationProvider {
-  return Boolean(
-    value &&
-      typeof value === 'object' &&
-      'translate' in value &&
-      typeof (value as { translate?: unknown }).translate === 'function'
-  )
-}
-
-/**
- * 离线本地翻译适配器（内置基础 + 开发办公高频词典，零网络延迟）
+ * 离线本地翻译适配器
  */
 export class OfflineTranslationProvider implements TranslationProvider {
-  async translate(text: string, sourceLang: string, targetLang: string): Promise<TranslationProviderResult> {
-    const trimmed = text.trim()
-    const lookupKey = trimmed.toLowerCase()
+  async translate(text: string, sourceLang: string, targetLang: string): Promise<{
+    translatedText: string
+    detectedSourceLanguage?: string
+  }> {
+    const trimmed = text.trim().toLowerCase()
     const normTarget = normalizeLanguageCode(targetLang)
     const normSource = normalizeLanguageCode(sourceLang)
-
-    const baseDict = OFFLINE_DICTIONARY[normTarget]
-    const extraDict = EXTENDED_OFFLINE_DICTIONARY[normTarget]
-    const matched = baseDict?.[lookupKey] ?? baseDict?.[trimmed] ?? extraDict?.[lookupKey] ?? extraDict?.[trimmed]
-
-    if (matched) {
+    const targetDict = OFFLINE_DICTIONARY[normTarget]
+    if (targetDict && targetDict[trimmed]) {
       return {
-        translatedText: matched,
+        translatedText: targetDict[trimmed],
         detectedSourceLanguage: normSource === 'auto' ? (normTarget === 'zh-CN' ? 'en' : 'zh-CN') : normSource
       }
     }
 
-    throw new TranslatorError(
-      'TRANSLATOR_OFFLINE_NOT_FOUND',
-      _translatorText(
-        `离线词典未收录该词条 (${normSource} -> ${normTarget}): ${trimmed}`,
-        `Offline dictionary entry not found (${normSource} -> ${normTarget}): ${trimmed}`
-      )
-    )
-  }
-}
-
-/**
- * OpenAI 兼容大模型翻译适配器：
- * 支持 BYOK（DeepSeek / OpenAI / SiliconFlow）及本机免 Key 服务（Ollama / LM Studio）。
- */
-export class AiOpenAICompatibleProvider implements TranslationProvider {
-  private readonly staticConfig: TranslatorAiConfig | undefined
-  private readonly getConfigFn: (() => TranslatorAiConfig | undefined) | undefined
-  private readonly fetcher: typeof fetch
-  private readonly timeoutMs: number
-
-  constructor(options: AiOpenAICompatibleProviderOptions = {}) {
-    if (options.baseUrl !== undefined || options.model !== undefined || options.apiKey !== undefined) {
-      this.staticConfig = {
-        baseUrl: options.baseUrl ?? '',
-        model: options.model ?? '',
-        ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {})
-      }
-    }
-    this.getConfigFn = options.getConfig
-    this.fetcher = options.fetcher ?? globalThis.fetch
-    this.timeoutMs =
-      typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_AI_TIMEOUT_MS
-  }
-
-  private resolveConfig(): TranslatorAiConfig {
-    const cfg = this.getConfigFn ? this.getConfigFn() : this.staticConfig
-    if (!isAiConfigReady(cfg)) {
-      throw new TranslatorError(
-        'TRANSLATOR_AI_NOT_CONFIGURED',
-        _translatorText(
-          '未配置 AI 翻译模型：请填写兼容 OpenAI 的接口地址（baseUrl，例如 https://api.deepseek.com/v1 或本机 http://127.0.0.1:11434/v1）与模型名称（model）。',
-          'AI translation model is not configured: please set an OpenAI-compatible baseUrl (e.g. https://api.deepseek.com/v1 or local http://127.0.0.1:11434/v1) and model name.'
-        )
-      )
-    }
-
-    const baseUrl = cfg.baseUrl.trim()
-    if (!/^https?:\/\//i.test(baseUrl)) {
-      throw new TranslatorError(
-        'TRANSLATOR_AI_INVALID_BASE_URL',
-        _translatorText(
-          `AI 翻译接口地址无效（必须以 http:// 或 https:// 开头）：${baseUrl}`,
-          `Invalid AI translation baseUrl (must start with http:// or https://): ${baseUrl}`
-        )
-      )
-    }
-
-    return {
-      baseUrl,
-      model: cfg.model.trim(),
-      ...(cfg.apiKey !== undefined ? { apiKey: cfg.apiKey.trim() } : {})
-    }
-  }
-
-  private buildEndpointUrl(baseUrl: string): string {
-    const trimmed = baseUrl.replace(/\/+$/, '')
-    if (/\/chat\/completions$/i.test(trimmed)) {
-      return trimmed
-    }
-    return `${trimmed}/chat/completions`
-  }
-
-  private extractAssistantText(payload: unknown): string {
-    if (!payload || typeof payload !== 'object') {
-      throw new TranslatorError(
-        'TRANSLATOR_AI_INVALID_RESPONSE',
-        _translatorText('AI 翻译接口返回了非法的 JSON 响应体', 'AI translation endpoint returned invalid JSON payload')
-      )
-    }
-    const choices = (payload as { choices?: unknown }).choices
-    if (!Array.isArray(choices) || choices.length === 0) {
-      throw new TranslatorError(
-        'TRANSLATOR_AI_EMPTY_CHOICES',
-        _translatorText('AI 翻译接口未返回任何候选译文（choices 为空）', 'AI translation endpoint returned empty choices')
-      )
-    }
-
-    const first = choices[0] as { message?: { content?: unknown }; text?: unknown } | undefined
-    const content = first?.message?.content ?? first?.text
-
-    if (typeof content === 'string') {
-      const cleaned = content.trim()
-      if (!cleaned) {
-        throw new TranslatorError(
-          'TRANSLATOR_AI_EMPTY_TRANSLATION',
-          _translatorText('AI 翻译接口返回了空译文', 'AI translation endpoint returned empty text')
-        )
-      }
-      return cleaned
-    }
-
-    if (Array.isArray(content)) {
-      const joined = content
-        .map(part => (part && typeof part === 'object' && 'text' in part && typeof part.text === 'string' ? part.text : ''))
-        .join('')
-        .trim()
-      if (joined) return joined
-    }
-
-    throw new TranslatorError(
-      'TRANSLATOR_AI_EMPTY_TRANSLATION',
-      _translatorText('AI 翻译接口返回内容格式不受支持或为空', 'AI translation response format is unsupported or empty')
-    )
-  }
-
-  async translate(
-    text: string,
-    sourceLang: string,
-    targetLang: string,
-    signal?: AbortSignal
-  ): Promise<TranslationProviderResult> {
-    if (signal?.aborted) {
-      throw new TranslatorError('TRANSLATOR_ABORTED', _translatorText('翻译请求已取消', 'Translation request cancelled'))
-    }
-
-    const cfg = this.resolveConfig()
-    if (typeof this.fetcher !== 'function') {
-      throw new TranslatorError(
-        'TRANSLATOR_FETCH_UNAVAILABLE',
-        _translatorText('当前运行环境缺少 fetch 接口，无法发起 AI 翻译请求', 'Global fetch is unavailable for AI translation')
-      )
-    }
-
-    const endpoint = this.buildEndpointUrl(cfg.baseUrl)
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json'
-    }
-    if (cfg.apiKey && cfg.apiKey.length > 0) {
-      headers['Authorization'] = `Bearer ${cfg.apiKey}`
-    }
-
-    const sourceDesc = sourceLang === 'auto' ? 'the detected source language' : getLanguageDisplayName(sourceLang)
-    const targetDesc = getLanguageDisplayName(targetLang)
-    const body = JSON.stringify({
-      model: cfg.model,
-      temperature: 0.1,
-      messages: [
-        {
-          role: 'system',
-          content: `You are a professional translator. Translate the user text from ${sourceDesc} into ${targetDesc}. Output ONLY the translated text without explanations, quotes, or extra commentary.`
-        },
-        {
-          role: 'user',
-          content: text
-        }
-      ]
-    })
-
-    const abortCtx = createTimedAbortContext(this.timeoutMs, signal)
-    try {
-      const response = await this.fetcher(endpoint, {
-        method: 'POST',
-        headers,
-        body,
-        signal: abortCtx.signal
-      })
-
-      if (!response.ok) {
-        let detail = ''
-        try {
-          detail = (await response.text()).trim().slice(0, 300)
-        } catch (readErr) {
-          detail = response.statusText || (readErr instanceof Error ? readErr.message : '')
-        }
-        throw new TranslatorError(
-          'TRANSLATOR_AI_HTTP_ERROR',
-          _translatorText(
-            `AI 翻译请求失败（HTTP ${response.status}）${detail ? `: ${detail}` : ''}`,
-            `AI translation request failed (HTTP ${response.status})${detail ? `: ${detail}` : ''}`
-          )
-        )
-      }
-
-      const data: unknown = await response.json()
-      const translatedText = this.extractAssistantText(data)
-      return {
-        translatedText,
-        detectedSourceLanguage: sourceLang === 'auto' ? detectLanguage(text) : sourceLang
-      }
-    } catch (err) {
-      if (err instanceof TranslatorError) {
-        throw err
-      }
-      if (abortCtx.isTimedOut()) {
-        throw new TranslatorError(
-          'TRANSLATOR_AI_TIMEOUT',
-          _translatorText(
-            `AI 翻译请求超时（超过 ${this.timeoutMs}ms）`,
-            `AI translation request timed out after ${this.timeoutMs}ms`
-          )
-        )
-      }
-      if (signal?.aborted) {
-        throw new TranslatorError('TRANSLATOR_ABORTED', _translatorText('翻译请求已取消', 'Translation request cancelled'))
-      }
-      const message = err instanceof Error ? err.message : String(err)
-      throw new TranslatorError(
-        'TRANSLATOR_AI_REQUEST_FAILED',
-        _translatorText(`AI 翻译网络或服务异常：${message}`, `AI translation request failed: ${message}`)
-      )
-    } finally {
-      abortCtx.cleanup()
-    }
-  }
-}
-
-/**
- * 免 Key 公共在线翻译适配器（默认 MyMemory，支持自定义端点与 fetcher 注入）
- */
-export class PublicOnlineTranslationProvider implements TranslationProvider {
-  private readonly endpoint: string
-  private readonly getEndpointFn: (() => string | undefined) | undefined
-  private readonly fetcher: typeof fetch
-  private readonly timeoutMs: number
-
-  constructor(options: PublicOnlineTranslationProviderOptions = {}) {
-    this.endpoint = options.endpoint?.trim() || DEFAULT_ONLINE_ENDPOINT
-    this.getEndpointFn = options.getEndpoint
-    this.fetcher = options.fetcher ?? globalThis.fetch
-    this.timeoutMs =
-      typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_ONLINE_TIMEOUT_MS
-  }
-
-  private resolveEndpoint(): string {
-    const dynamicEndpoint = this.getEndpointFn?.()?.trim()
-    return dynamicEndpoint || this.endpoint
-  }
-
-  async translate(
-    text: string,
-    sourceLang: string,
-    targetLang: string,
-    signal?: AbortSignal
-  ): Promise<TranslationProviderResult> {
-    if (signal?.aborted) {
-      throw new TranslatorError('TRANSLATOR_ABORTED', _translatorText('翻译请求已取消', 'Translation request cancelled'))
-    }
-
-    if (typeof this.fetcher !== 'function') {
-      throw new TranslatorError(
-        'TRANSLATOR_FETCH_UNAVAILABLE',
-        _translatorText('当前运行环境缺少 fetch 接口，无法发起在线翻译请求', 'Global fetch is unavailable for online translation')
-      )
-    }
-
-    const effectiveSource = sourceLang === 'auto' ? detectLanguage(text) : sourceLang
-    const endpoint = this.resolveEndpoint()
-    const url = new URL(endpoint)
-    url.searchParams.set('q', text)
-    url.searchParams.set('langpair', `${effectiveSource}|${targetLang}`)
-
-    const abortCtx = createTimedAbortContext(this.timeoutMs, signal)
-    try {
-      const response = await this.fetcher(url.toString(), {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json'
-        },
-        signal: abortCtx.signal
-      })
-
-      if (!response.ok) {
-        throw new TranslatorError(
-          'TRANSLATOR_ONLINE_HTTP_ERROR',
-          _translatorText(
-            `公共在线翻译请求失败（HTTP ${response.status}）`,
-            `Public online translation request failed (HTTP ${response.status})`
-          )
-        )
-      }
-
-      const payload: unknown = await response.json()
-      if (!payload || typeof payload !== 'object') {
-        throw new TranslatorError(
-          'TRANSLATOR_ONLINE_INVALID_RESPONSE',
-          _translatorText('公共在线翻译返回了非法的 JSON 响应', 'Public online translation returned invalid JSON payload')
-        )
-      }
-
-      const record = payload as {
-        responseStatus?: unknown
-        responseDetails?: unknown
-        responseData?: { translatedText?: unknown; match?: unknown }
-      }
-
-      if (record.responseStatus !== undefined && Number(record.responseStatus) !== 200) {
-        const detail = typeof record.responseDetails === 'string' ? record.responseDetails.trim() : ''
-        throw new TranslatorError(
-          'TRANSLATOR_ONLINE_API_ERROR',
-          _translatorText(
-            `公共在线翻译服务返回错误（状态 ${String(record.responseStatus)}）${detail ? `: ${detail}` : ''}`,
-            `Public online translation API error (status ${String(record.responseStatus)})${detail ? `: ${detail}` : ''}`
-          )
-        )
-      }
-
-      const rawTranslated = record.responseData?.translatedText
-      if (typeof rawTranslated !== 'string' || rawTranslated.trim().length === 0) {
-        throw new TranslatorError(
-          'TRANSLATOR_ONLINE_EMPTY_TRANSLATION',
-          _translatorText('公共在线翻译未返回有效译文', 'Public online translation returned empty text')
-        )
-      }
-
-      const cleaned = rawTranslated.trim()
-      if (/^(MYMEMORY WARNING:|INVALID LANGUAGE PAIR|PLEASE SELECT TWO DISTINCT LANGUAGES|QUERY LENGTH LIMIT EXCEEDED)/i.test(cleaned)) {
-        throw new TranslatorError(
-          'TRANSLATOR_ONLINE_QUOTA_OR_PAIR_ERROR',
-          _translatorText(`公共在线翻译服务拒绝请求：${cleaned}`, `Public online translation rejected request: ${cleaned}`)
-        )
-      }
-
-      if (
-        effectiveSource !== targetLang &&
-        record.responseData?.match === 0 &&
-        cleaned.toLowerCase() === text.trim().toLowerCase()
-      ) {
-        throw new TranslatorError(
-          'TRANSLATOR_ONLINE_UNTRANSLATED',
-          _translatorText('公共在线翻译未能识别并翻译该文本', 'Public online translation could not translate the text')
-        )
-      }
-
-      return {
-        translatedText: cleaned,
-        detectedSourceLanguage: effectiveSource
-      }
-    } catch (err) {
-      if (err instanceof TranslatorError) {
-        throw err
-      }
-      if (abortCtx.isTimedOut()) {
-        throw new TranslatorError(
-          'TRANSLATOR_ONLINE_TIMEOUT',
-          _translatorText(
-            `公共在线翻译请求超时（超过 ${this.timeoutMs}ms）`,
-            `Public online translation request timed out after ${this.timeoutMs}ms`
-          )
-        )
-      }
-      if (signal?.aborted) {
-        throw new TranslatorError('TRANSLATOR_ABORTED', _translatorText('翻译请求已取消', 'Translation request cancelled'))
-      }
-      const message = err instanceof Error ? err.message : String(err)
-      throw new TranslatorError(
-        'TRANSLATOR_ONLINE_REQUEST_FAILED',
-        _translatorText(`公共在线翻译网络异常：${message}`, `Public online translation network error: ${message}`)
-      )
-    } finally {
-      abortCtx.cleanup()
-    }
+    throw new Error(`Offline dictionary entry not found (${normSource} -> ${normTarget}): ${text}`)
   }
 }
 
@@ -694,147 +116,33 @@ export function detectLanguage(text: string): string {
 }
 
 export class TranslatorService {
-  private config: TranslatorConfig
-  private readonly onConfigChanged: ((config: TranslatorConfig) => void) | undefined
-  private readonly offlineProvider: TranslationProvider
-  private readonly onlineProvider: TranslationProvider
-  private readonly aiProvider: TranslationProvider
-  private customProvider: TranslationProvider | null = null
-  private customProviderEngine: TranslationEngine = 'web'
+  private primaryProvider: TranslationProvider
+  private offlineProvider = new OfflineTranslationProvider()
   private readonly cache = new Map<string, TranslateResult>()
   private readonly history: TranslationHistoryItem[] = []
   private readonly maxCacheSize = 200
 
-  constructor(providerOrOptions?: TranslationProvider | TranslatorServiceOptions) {
-    const options: TranslatorServiceOptions = isTranslationProvider(providerOrOptions)
-      ? { customProvider: providerOrOptions }
-      : (providerOrOptions ?? {})
-
-    const initialMode = options.initialConfig?.mode
-    if (initialMode !== undefined && !VALID_TRANSLATOR_MODES.has(initialMode)) {
-      throw new TranslatorError(
-        'TRANSLATOR_INVALID_MODE',
-        _translatorText(`不支持的翻译模式：${String(initialMode)}`, `Unsupported translator mode: ${String(initialMode)}`)
-      )
-    }
-
-    this.config = {
-      mode: initialMode ?? 'auto',
-      enableOnline: options.initialConfig?.enableOnline ?? true,
-      ...(options.initialConfig?.onlineEndpoint !== undefined
-        ? { onlineEndpoint: options.initialConfig.onlineEndpoint }
-        : {}),
-      ...(options.initialConfig?.ai
-        ? {
-            ai: {
-              baseUrl: options.initialConfig.ai.baseUrl,
-              model: options.initialConfig.ai.model,
-              ...(options.initialConfig.ai.apiKey !== undefined ? { apiKey: options.initialConfig.ai.apiKey } : {})
-            }
-          }
-        : {})
-    }
-
-    this.onConfigChanged = options.onConfigChanged
-    this.offlineProvider = options.offlineProvider ?? new OfflineTranslationProvider()
-    this.onlineProvider =
-      options.onlineProvider ??
-      new PublicOnlineTranslationProvider({
-        getEndpoint: () => this.config.onlineEndpoint,
-        fetcher: options.fetcher
-      })
-    this.aiProvider =
-      options.aiProvider ??
-      new AiOpenAICompatibleProvider({
-        getConfig: () => this.config.ai,
-        fetcher: options.fetcher
-      })
-
-    if (options.customProvider) {
-      this.customProvider = options.customProvider
-      this.customProviderEngine = options.customProviderEngine ?? 'web'
-    }
+  constructor(customProvider?: TranslationProvider) {
+    this.primaryProvider = customProvider || this.offlineProvider
   }
 
-  public getConfig(): TranslatorConfig {
-    return cloneTranslatorConfig(this.config)
-  }
-
-  public setConfig(patch: Partial<TranslatorConfig>): TranslatorConfig {
-    if (patch.mode !== undefined && !VALID_TRANSLATOR_MODES.has(patch.mode)) {
-      throw new TranslatorError(
-        'TRANSLATOR_INVALID_MODE',
-        _translatorText(`不支持的翻译模式：${String(patch.mode)}`, `Unsupported translator mode: ${String(patch.mode)}`)
-      )
-    }
-
-    const next: TranslatorConfig = cloneTranslatorConfig(this.config)
-    if (patch.mode !== undefined) {
-      next.mode = patch.mode
-    }
-    if ('enableOnline' in patch) {
-      next.enableOnline = patch.enableOnline
-    }
-    if ('onlineEndpoint' in patch) {
-      next.onlineEndpoint = patch.onlineEndpoint
-    }
-    if ('ai' in patch) {
-      if (patch.ai === undefined) {
-        delete next.ai
-      } else {
-        next.ai = {
-          baseUrl: patch.ai.baseUrl,
-          model: patch.ai.model,
-          ...(patch.ai.apiKey !== undefined ? { apiKey: patch.ai.apiKey } : {})
-        }
-      }
-    }
-
-    this.config = next
-    this.cache.clear()
-
-    const snapshot = this.getConfig()
-    if (this.onConfigChanged) {
-      this.onConfigChanged(snapshot)
-    }
-    return snapshot
-  }
-
-  public setProvider(provider: TranslationProvider, engine: TranslationEngine = 'web'): void {
-    this.customProvider = provider
-    this.customProviderEngine = engine
-    this.cache.clear()
+  public setProvider(provider: TranslationProvider): void {
+    this.primaryProvider = provider
   }
 
   public detectLanguage(text: string): string {
     return detectLanguage(text)
   }
 
-  private resolveEffectiveMode(engineOverride?: TranslateEngineOverride): TranslatorMode {
-    if (!engineOverride) return this.config.mode
-    if (engineOverride === 'web') return 'online'
-    if (!VALID_TRANSLATOR_MODES.has(engineOverride)) {
-      throw new TranslatorError(
-        'TRANSLATOR_INVALID_MODE',
-        _translatorText(`不支持的翻译引擎选项：${String(engineOverride)}`, `Unsupported translator engine: ${String(engineOverride)}`)
-      )
-    }
-    return engineOverride
-  }
-
   /**
-   * 极速多源翻译主方法
+   * 极速翻译主方法
    */
-  public async translate(text: string, options: TranslateOptions = {}): Promise<TranslateResult> {
+  public async translate(
+    text: string,
+    options: TranslateOptions = {}
+  ): Promise<TranslateResult> {
     if (!text || typeof text !== 'string' || text.trim().length === 0) {
-      throw new TranslatorError(
-        'TRANSLATOR_EMPTY_INPUT',
-        _translatorText('翻译内容不能为空', 'Translation text cannot be empty')
-      )
-    }
-
-    if (options.signal?.aborted) {
-      throw new TranslatorError('TRANSLATOR_ABORTED', _translatorText('翻译请求已取消', 'Translation request cancelled'))
+      throw new Error(_translatorText('翻译内容不能为空', 'Translation text cannot be empty'))
     }
 
     const trimmed = text.trim()
@@ -850,8 +158,7 @@ export class TranslatorService {
           : 'zh-CN'
         : rawTarget
 
-    const effectiveMode = this.resolveEffectiveMode(options.engine)
-    const cacheKey = `${effectiveMode}:${detectedSource}->${targetLang}:${trimmed}`
+    const cacheKey = `${detectedSource}->${targetLang}:${trimmed}`
     if (this.cache.has(cacheKey)) {
       const cachedResult = this.cache.get(cacheKey)!
       return {
@@ -860,15 +167,42 @@ export class TranslatorService {
       }
     }
 
-    const executed = await this.executeByMode(effectiveMode, trimmed, detectedSource, targetLang, options.signal)
+    if (options.signal?.aborted) {
+      throw new Error(_translatorText('翻译请求已取消', 'Translation request cancelled'))
+    }
+
+    let translatedText = ''
+    let engine: 'offline' | 'web' | 'ai' = 'offline'
+
+    // 1. 尝试优先通过主要 Provider 请求
+    try {
+      if (this.primaryProvider !== this.offlineProvider) {
+        const res = await this.primaryProvider.translate(trimmed, detectedSource, targetLang, options.signal)
+        translatedText = res.translatedText
+        engine = 'web'
+      } else {
+        const res = await this.offlineProvider.translate(trimmed, detectedSource, targetLang)
+        translatedText = res.translatedText
+        engine = 'offline'
+      }
+    } catch (err) {
+      if (this.primaryProvider === this.offlineProvider) {
+        throw err
+      }
+      console.warn('[TranslatorService] Primary provider failed, falling back to offline dictionary:', err)
+      // 容灾平滑降级至本地离线 Provider
+      const fallback = await this.offlineProvider.translate(trimmed, detectedSource, targetLang)
+      translatedText = fallback.translatedText
+      engine = 'offline'
+    }
 
     const result: TranslateResult = {
       originalText: trimmed,
-      translatedText: executed.translatedText,
+      translatedText,
       sourceLanguage: detectedSource,
       targetLanguage: targetLang,
-      detectedSourceLanguage: executed.detectedSourceLanguage ?? detectedSource,
-      engine: executed.engine
+      detectedSourceLanguage: detectedSource,
+      engine
     }
 
     // 写入内存缓存
@@ -891,174 +225,21 @@ export class TranslatorService {
     return result
   }
 
-  private async executeByMode(
-    mode: TranslatorMode,
-    text: string,
-    detectedSource: string,
-    targetLang: string,
-    signal?: AbortSignal
-  ): Promise<{ translatedText: string; detectedSourceLanguage?: string | undefined; engine: TranslationEngine }> {
-    // 1. 纯离线模式
-    if (mode === 'offline') {
-      const res = await this.offlineProvider.translate(text, detectedSource, targetLang, signal)
-      return {
-        translatedText: res.translatedText,
-        detectedSourceLanguage: res.detectedSourceLanguage,
-        engine: 'offline'
-      }
-    }
-
-    // 2. 强制 AI 模式
-    if (mode === 'ai') {
-      if (!isAiConfigReady(this.config.ai)) {
-        throw new TranslatorError(
-          'TRANSLATOR_AI_NOT_CONFIGURED',
-          _translatorText(
-            '当前处于 AI 翻译模式，但尚未配置 AI 模型（请设置 baseUrl 与 model，支持 DeepSeek / OpenAI / SiliconFlow / 本机 Ollama）。',
-            'Translator is in AI mode but no AI model is configured (please set baseUrl and model for DeepSeek / OpenAI / SiliconFlow / local Ollama).'
-          )
-        )
-      }
-      const res = await this.aiProvider.translate(text, detectedSource, targetLang, signal)
-      return {
-        translatedText: res.translatedText,
-        detectedSourceLanguage: res.detectedSourceLanguage,
-        engine: 'ai'
-      }
-    }
-
-    // 3. 强制公共在线模式
-    if (mode === 'online') {
-      const res = await this.onlineProvider.translate(text, detectedSource, targetLang, signal)
-      return {
-        translatedText: res.translatedText,
-        detectedSourceLanguage: res.detectedSourceLanguage,
-        engine: 'web'
-      }
-    }
-
-    // 4. 自动模式（auto）：
-    // 若通过旧版 API 显式注入了 customProvider，则优先尝试 customProvider 并在其失败时仅于离线词典命中时容灾
-    if (this.customProvider) {
-      try {
-        const res = await this.customProvider.translate(text, detectedSource, targetLang, signal)
-        return {
-          translatedText: res.translatedText,
-          detectedSourceLanguage: res.detectedSourceLanguage,
-          engine: this.customProviderEngine
-        }
-      } catch (err) {
-        if (signal?.aborted) {
-          throw err
-        }
-        console.warn('[TranslatorService] Custom provider failed, checking offline dictionary:', err)
-        const fallback = await this.offlineProvider.translate(text, detectedSource, targetLang, signal)
-        return {
-          translatedText: fallback.translatedText,
-          detectedSourceLanguage: fallback.detectedSourceLanguage,
-          engine: 'offline'
-        }
-      }
-    }
-
-    // 4a. 先查离线词典精确命中（高频短词零延迟）
-    try {
-      const offlineRes = await this.offlineProvider.translate(text, detectedSource, targetLang, signal)
-      return {
-        translatedText: offlineRes.translatedText,
-        detectedSourceLanguage: offlineRes.detectedSourceLanguage,
-        engine: 'offline'
-      }
-    } catch (offlineErr) {
-      // 离线词典未命中属于正常路径，继续流转至 AI / 公共在线引擎
-      if (!(offlineErr instanceof TranslatorError) || offlineErr.code !== 'TRANSLATOR_OFFLINE_NOT_FOUND') {
-        console.warn('[TranslatorService] Offline lookup error:', offlineErr)
-      }
-    }
-
-    const errors: string[] = []
-
-    // 4b. 若已配置 AI，优先走 AI 翻译
-    if (isAiConfigReady(this.config.ai)) {
-      try {
-        const aiRes = await this.aiProvider.translate(text, detectedSource, targetLang, signal)
-        return {
-          translatedText: aiRes.translatedText,
-          detectedSourceLanguage: aiRes.detectedSourceLanguage,
-          engine: 'ai'
-        }
-      } catch (aiErr) {
-        if (signal?.aborted || (aiErr instanceof TranslatorError && aiErr.code === 'TRANSLATOR_ABORTED')) {
-          throw aiErr
-        }
-        const msg = aiErr instanceof Error ? aiErr.message : String(aiErr)
-        errors.push(_translatorText(`AI 引擎失败：${msg}`, `AI provider failed: ${msg}`))
-      }
-    }
-
-    // 4c. 否则若允许在线翻译，顺位走公共在线翻译
-    if (this.config.enableOnline !== false) {
-      try {
-        const onlineRes = await this.onlineProvider.translate(text, detectedSource, targetLang, signal)
-        return {
-          translatedText: onlineRes.translatedText,
-          detectedSourceLanguage: onlineRes.detectedSourceLanguage,
-          engine: 'web'
-        }
-      } catch (onlineErr) {
-        if (signal?.aborted || (onlineErr instanceof TranslatorError && onlineErr.code === 'TRANSLATOR_ABORTED')) {
-          throw onlineErr
-        }
-        const msg = onlineErr instanceof Error ? onlineErr.message : String(onlineErr)
-        errors.push(_translatorText(`公共在线引擎失败：${msg}`, `Public online provider failed: ${msg}`))
-      }
-    }
-
-    if (errors.length > 0) {
-      const joinedErrors = errors.join('; ')
-      throw new TranslatorError(
-        'TRANSLATOR_ALL_PROVIDERS_FAILED',
-        _translatorText(
-          `翻译失败（${joinedErrors}）。请检查网络连接，或在设置中配置有效的 AI 翻译模型（DeepSeek / OpenAI / 本机 Ollama）。`,
-          `Translation failed (${joinedErrors}). Please check your network or configure an AI model (DeepSeek / OpenAI / local Ollama) in settings.`
-        )
-      )
-    }
-
-    throw new TranslatorError(
-      'TRANSLATOR_NO_AVAILABLE_PROVIDER',
-      _translatorText(
-        '离线词典未收录该内容，且未配置 AI 翻译模型并已关闭公共在线翻译。请在设置中开启在线翻译，或配置 AI 模型（如 DeepSeek / 本机 Ollama）。',
-        'Entry not found in offline dictionary, and both AI translation and public online translation are unavailable. Please enable online translation or configure an AI model in settings.'
-      )
-    )
-  }
-
   /**
-   * 极速划词翻译：结合外部抓取的选中文本自动带入，同时支持旧版位置参数与新 options 对象
+   * 极速划词翻译：结合外部抓取的选中文本自动带入
    */
   public async translateSelected(
     selectedText?: string,
-    targetLanguageOrOptions?: string | TranslateOptions,
+    targetLanguage?: string,
     signal?: AbortSignal
   ): Promise<TranslateResult> {
     const textToTranslate = selectedText?.trim()
     if (!textToTranslate) {
-      throw new TranslatorError(
-        'TRANSLATOR_NO_SELECTED_TEXT',
-        _translatorText('未检测到选中文本', 'No selected text detected')
-      )
+      throw new Error(_translatorText('未检测到选中文本', 'No selected text detected'))
     }
-
-    const options: TranslateOptions =
-      typeof targetLanguageOrOptions === 'string'
-        ? { targetLanguage: targetLanguageOrOptions }
-        : { ...(targetLanguageOrOptions ?? {}) }
-
-    if (signal !== undefined && options.signal === undefined) {
-      options.signal = signal
-    }
-
+    const options: TranslateOptions = {}
+    if (targetLanguage !== undefined) options.targetLanguage = targetLanguage
+    if (signal !== undefined) options.signal = signal
     return this.translate(textToTranslate, options)
   }
 

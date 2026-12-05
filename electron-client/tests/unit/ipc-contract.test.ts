@@ -6,13 +6,7 @@ import { errorCodes, toPublicError, ZToolsError } from '../../src/contracts/erro
 import { INFINITE_TIMEOUT, MAX_REQUEST_BYTES, MAX_TIMEOUT_MS, parseRequest } from '../../src/contracts/ipc.js'
 import { validateMethodParams } from '../../src/contracts/method-params.js'
 import { RUNTIME_CAPABILITY_IDS } from '../../src/contracts/runtime-capability.js'
-import {
-  isAllowedMethod,
-  isPlatformSupportedMethod,
-  isPrivilegedMethod,
-  methodCapabilities,
-  type CallerIdentity
-} from '../../src/contracts/capabilities.js'
+import { isAllowedMethod, type CallerIdentity } from '../../src/contracts/capabilities.js'
 import { dispatchAuthorizedIpcRequest } from '../../src/main/ipc/router.js'
 import type { FileSystemService } from '../../src/main/services/file-system-service.js'
 import { ScreenService, type ScreenAdapter } from '../../src/main/services/screen-service.js'
@@ -413,59 +407,6 @@ assert.throws(() => validateMethodParams('runtime_capability_get', {
     properties: ['openFile', 'multiSelections'],
     timeout: MAX_TIMEOUT_MS
   }))
-  assert.doesNotThrow(() => validateMethodParams('window_show_open_dialog', {
-    title: '选择图片',
-    filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
-    properties: ['openFile', 'multiSelections']
-  }))
-  assert.doesNotThrow(() => validateMethodParams('window_show_save_dialog', {
-    title: '保存图片',
-    defaultName: 'edited.png',
-    filters: [{ name: 'PNG', extensions: ['png'] }]
-  }))
-  assert.throws(() => validateMethodParams('window_show_open_dialog', {
-    filters: [{ name: 'Images', extensions: ['../bad'] }]
-  }))
-  assert.throws(() => validateMethodParams('window_show_open_dialog', {
-    filters: 123
-  }))
-  assert.throws(() => validateMethodParams('window_show_select_folder_dialog', {
-    filters: [{ name: 'Images', extensions: ['png'] }]
-  }))
-  // 归档创建 excludeSensitive 契约与异常边界
-  assert.doesNotThrow(() => validateMethodParams('tool_archive_create', {
-    taskId: 'backup-1',
-    inputs: [{ path: '/tmp/a' }],
-    output: { path: '/tmp/out.zip' },
-    format: 'zip',
-    excludeSensitive: true
-  }))
-  assert.throws(() => validateMethodParams('tool_archive_create', {
-    inputs: [{ path: '/tmp/a' }],
-    output: { path: '/tmp/out.zip' },
-    excludeSensitive: 'yes'
-  }))
-  // 剪贴板历史查询与片段导入/展开契约（含数值 0 边界与死字段拒绝）
-  assert.doesNotThrow(() => validateMethodParams('clipboard_history_query', {
-    search: 'hello',
-    format: 'text',
-    pinnedOnly: true,
-    limit: 0,
-    offset: 0
-  }))
-  assert.throws(() => validateMethodParams('clipboard_history_query', { query: 'legacy' }))
-  assert.throws(() => validateMethodParams('clipboard_history_query', { pinnedOnly: 'true' }))
-  assert.throws(() => validateMethodParams('clipboard_history_query', { limit: -1 }))
-  assert.throws(() => validateMethodParams('clipboard_history_delete', { id: 'item-1', pinned: true }))
-  assert.doesNotThrow(() => validateMethodParams('snippets_match_and_expand', {
-    typedText: ';sig',
-    clipboardContent: 'clip'
-  }))
-  assert.throws(() => validateMethodParams('snippets_match_and_expand', { text: ';sig' }))
-  assert.doesNotThrow(() => validateMethodParams('snippets_import', { snippets: '[]' }))
-  assert.doesNotThrow(() => validateMethodParams('snippets_import', { snippets: [{ keyword: ';a', content: 'A' }] }))
-  assert.throws(() => validateMethodParams('snippets_import', { snippets: { invalid: true } }))
-  assert.throws(() => validateMethodParams('snippets_import', { data: '[]' }))
   for (const method of [
     'window_show_open_dialog',
     'window_show_save_dialog',
@@ -950,120 +891,5 @@ test('已下线的 system_get_panel_local_apps、launch_local_app 与 localapp:*
       () => validateMethodParams('trigger_check_conflict', { pluginId, key: 'Ctrl+Alt+F24' }),
       (error) => error instanceof ZToolsError && error.code === errorCodes.invalidRequest
     )
-  }
-})
-
-test('受控回收站 IPC 契约校验参数边界、平台支持与精细权限拦截', () => {
-  // 1. 能力与平台声明：仅主窗口且仅 win32，不进 PRIVILEGED_METHODS（由精细权限校验把关）
-  assert.deepEqual(methodCapabilities.system_list_recycle_bin, ['main'])
-  assert.deepEqual(methodCapabilities.system_restore_recycle_item, ['main'])
-  assert.equal(isPrivilegedMethod('system_list_recycle_bin'), false)
-  assert.equal(isPrivilegedMethod('system_restore_recycle_item'), false)
-  assert.equal(isPlatformSupportedMethod('system_list_recycle_bin', 'win32'), true)
-  assert.equal(isPlatformSupportedMethod('system_list_recycle_bin', 'darwin'), false)
-  assert.equal(isPlatformSupportedMethod('system_restore_recycle_item', 'win32'), true)
-  assert.equal(isPlatformSupportedMethod('system_restore_recycle_item', 'darwin'), false)
-
-  // 2. 参数白名单与边界校验
-  assert.doesNotThrow(() => validateMethodParams('system_list_recycle_bin', {}))
-  assert.doesNotThrow(() => validateMethodParams('system_list_recycle_bin', { drives: ['C', 'D:', 'E:\\'] }))
-  assert.throws(
-    () => validateMethodParams('system_list_recycle_bin', { drives: ['C'], unknown: true }),
-    (error) => error instanceof ZToolsError && error.code === errorCodes.invalidRequest
-  )
-  assert.throws(
-    () => validateMethodParams('system_list_recycle_bin', { drives: ['../evil'] }),
-    (error) => error instanceof ZToolsError && error.code === errorCodes.invalidRequest
-  )
-  assert.throws(
-    () => validateMethodParams('system_list_recycle_bin', { drives: Array.from({ length: 27 }, () => 'C') }),
-    (error) => error instanceof ZToolsError && error.code === errorCodes.invalidRequest
-  )
-
-  const validToken = 'A'.repeat(32)
-  assert.doesNotThrow(() => validateMethodParams('system_restore_recycle_item', {
-    restoreToken: validToken,
-    targetDir: 'D:\\Recovered'
-  }))
-  assert.doesNotThrow(() => validateMethodParams('system_restore_recycle_item', {
-    restoreToken: validToken,
-    targetDir: 'D:\\Recovered',
-    fileName: 'report.txt'
-  }))
-  for (const invalid of [
-    { restoreToken: 'short', targetDir: 'D:\\Recovered' },
-    { restoreToken: 'bad token with spaces!', targetDir: 'D:\\Recovered' },
-    { restoreToken: validToken, targetDir: '   ' },
-    { restoreToken: validToken, targetDir: 'D:\\Recovered', fileName: 'bad\u0000name.txt' },
-    { restoreToken: validToken, targetDir: 'D:\\Recovered', extra: 1 }
-  ]) {
-    assert.throws(
-      () => validateMethodParams('system_restore_recycle_item', invalid),
-      (error) => error instanceof ZToolsError && error.code === errorCodes.invalidRequest
-    )
-  }
-
-  // 3. 精细权限鉴权：宿主自身 & 同时具备 fs + system 的声明式插件放行；缺权限 / 失效会话 / 第三方插件窗口均拦截
-  const mainSender = { getURL: () => 'ztools://web/index.html' }
-  const pluginSender = { getURL: () => 'ztools://plugins/third-party/index.html' }
-  const hostCaller: CallerIdentity = { type: 'main', webContentsId: 1 }
-  const dataRecoveryCaller: CallerIdentity = {
-    type: 'main',
-    webContentsId: 1,
-    attributedPlugin: {
-      pluginId: 'data-recovery',
-      sessionId: 'ds_abcdef1234567890',
-      permissions: new Set(['fs', 'system']),
-      source: 'bundled'
-    }
-  }
-  const missingSystemCaller: CallerIdentity = {
-    type: 'main',
-    webContentsId: 1,
-    attributedPlugin: {
-      pluginId: 'fs-only-plugin',
-      sessionId: 'ds_1234567890abcdef',
-      permissions: new Set(['fs']),
-      source: 'installed'
-    }
-  }
-  const missingFsCaller: CallerIdentity = {
-    type: 'main',
-    webContentsId: 1,
-    attributedPlugin: {
-      pluginId: 'sys-only-plugin',
-      sessionId: 'ds_fedcba0987654321',
-      permissions: new Set(['system']),
-      source: 'installed'
-    }
-  }
-  const staleSessionCaller: CallerIdentity = {
-    type: 'main',
-    webContentsId: 1,
-    stalePluginSession: true
-  }
-  const thirdPartyPluginWindow: CallerIdentity = {
-    type: 'plugin',
-    webContentsId: 2,
-    pluginId: 'third-party'
-  }
-
-  for (const method of ['system_list_recycle_bin', 'system_restore_recycle_item'] as const) {
-    const req = { messageId: `rb:${method}`, method, params: {} }
-    assert.equal(dispatchAuthorizedIpcRequest(hostCaller, req, mainSender).success, true)
-    assert.equal(dispatchAuthorizedIpcRequest(dataRecoveryCaller, req, mainSender).success, true)
-
-    for (const [deniedCaller, sender] of [
-      [missingSystemCaller, mainSender],
-      [missingFsCaller, mainSender],
-      [staleSessionCaller, mainSender],
-      [thirdPartyPluginWindow, pluginSender]
-    ] as const) {
-      const res = dispatchAuthorizedIpcRequest(deniedCaller, req, sender)
-      assert.equal(res.success, false)
-      if (!res.success) {
-        assert.equal(res.error.code, errorCodes.permissionDenied)
-      }
-    }
   }
 })

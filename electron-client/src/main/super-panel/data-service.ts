@@ -34,8 +34,6 @@ export interface SuperPanelDataServiceOptions {
   resolveAuthorizedReadPath?: (rawPath: string, caller?: CallerIdentity) => Promise<string>
   revealPath?: (fullPath: string) => void | Promise<void>
   readMacosApplicationIcon?: (appPath: string) => Promise<string>
-  syncPinnedIconTargets?: (targets: readonly string[]) => void
-  refreshStalePinnedIcons?: (targets: readonly string[]) => Promise<boolean>
   onChanged?: () => void
 }
 
@@ -189,14 +187,9 @@ export class SuperPanelDataService {
   readonly #resolveAuthorizedReadPath: ((rawPath: string, caller?: CallerIdentity) => Promise<string>) | undefined
   readonly #revealPath: ((fullPath: string) => void | Promise<void>) | undefined
   readonly #readMacosApplicationIcon: ((appPath: string) => Promise<string>) | undefined
-  readonly #syncPinnedIconTargets: ((targets: readonly string[]) => void) | undefined
-  readonly #refreshStalePinnedIcons: ((targets: readonly string[]) => Promise<boolean>) | undefined
   readonly #onChanged: (() => void) | undefined
   readonly #fileIconCache = new Map<string, string>()
   #configWriteQueue: Promise<void> = Promise.resolve()
-  #systemToolsWarming = false
-  #systemToolsStaleRefreshed = false
-  #pinnedStaleRefreshed = false
   #stopped = false
 
   constructor(
@@ -220,17 +213,12 @@ export class SuperPanelDataService {
     this.#resolveAuthorizedReadPath = options.resolveAuthorizedReadPath
     this.#revealPath = options.revealPath
     this.#readMacosApplicationIcon = options.readMacosApplicationIcon
-    this.#syncPinnedIconTargets = options.syncPinnedIconTargets
-    this.#refreshStalePinnedIcons = options.refreshStalePinnedIcons
     this.#onChanged = options.onChanged
   }
 
   stop(): void {
     if (this.#stopped) return
     this.#stopped = true
-    this.#systemToolsWarming = false
-    this.#systemToolsStaleRefreshed = false
-    this.#pinnedStaleRefreshed = false
     this.#fileIconCache.clear()
   }
 
@@ -471,81 +459,17 @@ export class SuperPanelDataService {
       return []
     }
     if (response.success !== true || !Array.isArray(response.targets)) return []
-
-    const baseItems: SuperPanelItem[] = []
-    for (const target of response.targets.slice(0, 256)) {
+    return Promise.all(response.targets.slice(0, 256).map(async (target) => {
       const item = this.#systemToolItem(target)
-      if (item) baseItems.push(item)
-    }
-
-    if (this.systemTools.getCachedIcons && this.systemTools.warmMissingIcons) {
-      const targetIds = baseItems
-        .map((item) => item.target ?? '')
-        .filter((targetId) => targetId.length > 0)
-      let cachedIcons: Record<string, string> = {}
-      try {
-        cachedIcons = await this.systemTools.getCachedIcons(targetIds)
-      } catch {
-        // 读取系统工具图标缓存失败时回退为空映射，交由后台预热补齐
-      }
-
-      const missingIds: string[] = []
-      const seenMissing = new Set<string>()
-      const resolvedItems = baseItems.map((item) => {
-        const targetId = item.target ?? ''
-        const iconUrl = iconDataUrl(cachedIcons[targetId] ?? '')
-        if (!iconUrl && targetId && !seenMissing.has(targetId)) {
-          seenMissing.add(targetId)
-          missingIds.push(targetId)
-        }
-        return { ...item, iconUrl }
-      })
-
-      if (missingIds.length > 0) {
-        if (!this.#stopped && !this.#systemToolsWarming) {
-          this.#systemToolsWarming = true
-          void this.systemTools.warmMissingIcons(missingIds)
-            .then((updated) => {
-              if (updated && !this.#stopped) {
-                this.#notifyChanged()
-              }
-            })
-            .catch((error: unknown) => {
-              console.warn('后台预热系统工具图标失败:', error instanceof Error ? error.message : String(error))
-            })
-            .finally(() => {
-              this.#systemToolsWarming = false
-            })
-        }
-      } else if (
-        this.systemTools.refreshStaleIcons &&
-        !this.#systemToolsStaleRefreshed &&
-        !this.#stopped
-      ) {
-        this.#systemToolsStaleRefreshed = true
-        void this.systemTools.refreshStaleIcons()
-          .then((changed) => {
-            if (changed && !this.#stopped) {
-              this.#notifyChanged()
-            }
-          })
-          .catch((error: unknown) => {
-            console.warn('后台静默刷新系统工具图标失败:', error instanceof Error ? error.message : String(error))
-          })
-      }
-
-      return resolvedItems
-    }
-
-    return Promise.all(baseItems.map(async (item) => {
+      if (!item) return undefined
       let iconUrl = ''
       try {
         iconUrl = iconDataUrl(await this.systemTools?.getIcon?.(item.target ?? '') ?? '')
       } catch {
-        // 单个系统工具图标缺失不应隐藏该合法系统工具项
+        // A missing shell icon must not hide an otherwise valid system target.
       }
       return { ...item, iconUrl }
-    }))
+    })).then((items) => items.filter((item): item is SuperPanelItem => item !== undefined))
   }
 
   #systemToolItem(target: SystemToolTarget): SuperPanelItem | undefined {
@@ -759,7 +683,7 @@ export class SuperPanelDataService {
   }
 
   async #resolvePinnedEntries(entries: readonly PinnedEntry[]): Promise<ResolvedPinnedEntry[]> {
-    const resolved = await mapWithConcurrency(entries, FILE_CHECK_CONCURRENCY, async (entry): Promise<ResolvedPinnedEntry> => {
+    return mapWithConcurrency(entries, FILE_CHECK_CONCURRENCY, async (entry): Promise<ResolvedPinnedEntry> => {
       const pinKey = resolvePinKey(entry, this.#platform)
       if (entry.kind !== 'file') {
         return { pinKey, entry, available: true }
@@ -780,45 +704,6 @@ export class SuperPanelDataService {
       const iconUrl = await this.#readPinnedFileIcon(pinKey, entry.path, stat.mtimeMs)
       return iconUrl ? { pinKey, entry, available: true, iconUrl } : { pinKey, entry, available: true }
     })
-
-    const pinnedIconTargets: string[] = []
-    const seenTargets = new Set<string>()
-    for (const item of resolved) {
-      if (!item.available || item.entry.kind !== 'file') continue
-      const isAppOrExecutable = item.entry.isApplication || /\.(?:exe|lnk)$/i.test(item.entry.path)
-      if (!isAppOrExecutable || seenTargets.has(item.entry.path)) continue
-      seenTargets.add(item.entry.path)
-      pinnedIconTargets.push(item.entry.path)
-    }
-
-    if (this.#syncPinnedIconTargets) {
-      try {
-        this.#syncPinnedIconTargets(pinnedIconTargets)
-      } catch (error) {
-        console.warn('同步固定应用图标保护集合失败:', error instanceof Error ? error.message : String(error))
-      }
-    }
-
-    if (
-      this.#refreshStalePinnedIcons &&
-      pinnedIconTargets.length > 0 &&
-      !this.#pinnedStaleRefreshed &&
-      !this.#stopped
-    ) {
-      this.#pinnedStaleRefreshed = true
-      void this.#refreshStalePinnedIcons(pinnedIconTargets)
-        .then((changed) => {
-          if (changed && !this.#stopped) {
-            this.#fileIconCache.clear()
-            this.#notifyChanged()
-          }
-        })
-        .catch((error: unknown) => {
-          console.warn('后台静默刷新固定应用图标失败:', error instanceof Error ? error.message : String(error))
-        })
-    }
-
-    return resolved
   }
 
   async #readPinnedFileIcon(pinKey: string, filePath: string, mtimeMs: number): Promise<string> {

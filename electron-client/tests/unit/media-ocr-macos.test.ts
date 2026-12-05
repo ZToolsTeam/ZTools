@@ -292,7 +292,6 @@ test('Windows 先用本机 PP-OCRv5：成功不调用系统识别，空结果直
   await withImage(Buffer.from('png'), image => onPlatform('win32', async () => {
     const calls: string[] = []
     const localOcr = (result: () => Promise<string[]>) => ({
-      isReady: () => true,
       recognizeImage: async (imagePath: string) => { calls.push(imagePath); return result() },
       stop: () => undefined
     })
@@ -330,67 +329,12 @@ test('Windows 先用本机 PP-OCRv5：成功不调用系统识别，空结果直
   }))
 })
 
-test('Windows PP-OCRv5 未就绪时非阻塞触发后台下载并无缝回退 WinRT，下载完成后 info 与识别自动切回 PP-OCRv5', async () => {
-  await withImage(Buffer.from('png'), image => onPlatform('win32', async () => {
-    let ready = false
-    let downloadsTriggered = 0
-    let localCalls = 0
-    let winrtCalls = 0
-    const { handler } = handlerWith({
-      localOcr: {
-        isReady: () => ready,
-        triggerBackgroundDownload: () => { downloadsTriggered++ },
-        recognizeImage: async () => { localCalls++; return ['本机 PP-OCRv5 文字'] },
-        stop: () => undefined
-      },
-      runPowerShell: async () => {
-        winrtCalls++
-        return JSON.stringify({ text: '系 统 回 退', lines: ['系 统 回 退'] })
-      }
-    })
-
-    // 未就绪时 info 报告 Windows.Media.Ocr
-    const infoBefore = await handler.handleOcr('info', {}) as { engine?: string }
-    assert.equal(infoBefore.engine, 'Windows.Media.Ocr')
-
-    // 未就绪时识别立即回退系统 WinRT OCR，并触发一次后台下载
-    const first = await handler.handleOcr('recognizeImage', { path: image, lang: 'zh-Hans-CN' }) as OcrResult
-    assert.deepEqual([first.ok, first.text, first.engine], [true, '系统回退', 'Windows.Media.Ocr'])
-    assert.deepEqual([downloadsTriggered, localCalls, winrtCalls], [1, 0, 1])
-
-    // 后台下载完成后：info 动态切回 PP-OCRv5，下一次识别直接走 PP-OCRv5
-    ready = true
-    const infoAfter = await handler.handleOcr('info', {}) as { engine?: string }
-    assert.equal(infoAfter.engine, 'PP-OCRv5')
-    const second = await handler.handleOcr('recognizeImage', { path: image, lang: 'zh-Hans-CN' }) as OcrResult
-    assert.deepEqual([second.ok, second.text, second.engine], [true, '本机 PP-OCRv5 文字', 'PP-OCRv5'])
-    assert.deepEqual([downloadsTriggered, localCalls, winrtCalls], [1, 1, 1])
-
-    // 未就绪且 WinRT 与 Tesseract 均失败时，不把“模型尚未下载”污染为 PP-OCRv5 故障
-    ready = false
-    const offlineHandler = handlerWith({
-      localOcr: {
-        isReady: () => false,
-        triggerBackgroundDownload: () => { downloadsTriggered++ },
-        recognizeImage: async () => { throw new Error('不应调用') },
-        stop: () => undefined
-      },
-      runPowerShell: async () => { throw new Error('系统识别不可用') }
-    }).handler
-    const offlineFailed = await offlineHandler.handleOcr('recognizeImage', { path: image }) as OcrResult
-    assert.equal(offlineFailed.ok, false)
-    assert.doesNotMatch(offlineFailed.error ?? '', /PP-OCRv5：/)
-    assert.match(offlineFailed.error ?? '', /Windows\.Media\.Ocr：系统识别不可用/)
-  }))
-})
-
 test('Windows 本机识别中取消：直接返回已取消，不改用系统识别', async () => {
   await withImage(Buffer.from('png'), image => onPlatform('win32', async () => {
     const controller = new AbortController()
     const scripts: string[] = []
     const { handler, commands } = handlerWith({
       localOcr: {
-        isReady: () => true,
         recognizeImage: async () => { controller.abort(); throw new Error('OCR 识别已取消') },
         stop: () => undefined
       },
@@ -398,7 +342,7 @@ test('Windows 本机识别中取消：直接返回已取消，不改用系统识
     })
     assert.deepEqual(await handler.handleOcr('recognizeImage', { path: image }, undefined, controller.signal), { ok: false, success: false, errorCode: 'CANCELLED', error: 'OCR 识别已取消' })
     assert.deepEqual([scripts, commands], [[], []])
-    const late = handlerWith({ localOcr: { isReady: () => true, recognizeImage: async () => { controller.abort(); return ['迟到的文字'] }, stop: () => undefined } })
+    const late = handlerWith({ localOcr: { recognizeImage: async () => { controller.abort(); return ['迟到的文字'] }, stop: () => undefined } })
     const lateController = controller
     assert.deepEqual(await late.handler.handleOcr('recognizeImage', { path: image }, undefined, lateController.signal), { ok: false, success: false, errorCode: 'CANCELLED', error: 'OCR 识别已取消' })
   }))
@@ -414,7 +358,7 @@ test('Windows 系统识别小字时放大再识别一次；宿主退出时结束
     assert.match(scripts[0]!, /BitmapInterpolationMode\]::Cubic/)
   }))
   let stopped = 0
-  const { handler } = handlerWith({ localOcr: { isReady: () => true, recognizeImage: async () => [], stop: () => { stopped++ } } })
+  const { handler } = handlerWith({ localOcr: { recognizeImage: async () => [], stop: () => { stopped++ } } })
   await handler.stop()
   assert.equal(stopped, 1)
 })

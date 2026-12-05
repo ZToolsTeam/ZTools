@@ -121,8 +121,8 @@ export class MacRegionSelection implements RegionSelectionBackend {
           const window = (this.dependencies.createWindow ?? ((rect, token) => {
             // macOS 的 panel 自带跨桌面与覆盖全屏桌面的能力；不调用 setVisibleOnAllWorkspaces，它会隐藏 Dock 并改变整个应用的激活策略。
             // Windows 用普通的置顶透明窗口（下面设为 screen-saver 层级）。
-            const overlay = new BrowserWindow({ ...rect, ...(platform === 'darwin' ? { type: 'panel' } : { thickFrame: false }), frame: false, transparent: true, resizable: false, movable: false,
-              hasShadow: false, show: false, alwaysOnTop: true, skipTaskbar: true, enableLargerThanScreen: true, fullscreenable: true, acceptFirstMouse: true,
+            const overlay = new BrowserWindow({ ...rect, ...(platform === 'darwin' ? { type: 'panel' } : {}), frame: false, transparent: true, resizable: false, movable: false,
+              hasShadow: false, show: false, alwaysOnTop: true, skipTaskbar: true, fullscreenable: false, acceptFirstMouse: true,
               webPreferences: { preload: this.preload, nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true,
                 additionalArguments: [`--ztools-region-selection=${token}`, `--ztools-locale=${getResolvedLocale()}`] } })
             return overlay
@@ -139,21 +139,7 @@ export class MacRegionSelection implements RegionSelectionBackend {
             overlay.webContents.on('will-attach-webview', (event) => event.preventDefault())
           }
           if (finished) break
-          void window.loadURL(REGION_SELECTION_URL).then(() => {
-            if (!finished && !window.isDestroyed()) {
-              if (!this.dependencies.createWindow) {
-                const overlay = window as BrowserWindow
-                overlay.setBounds(display, false)
-                overlay.setAlwaysOnTop(true, 'screen-saver', 1)
-              }
-              window.show()
-              if (!this.dependencies.createWindow) {
-                const overlay = window as BrowserWindow
-                overlay.setBounds(display, false)
-                overlay.setAlwaysOnTop(true, 'screen-saver', 1)
-              }
-            }
-          }).catch(() => { if (!finished) finish(undefined, failed()) })
+          void window.loadURL(REGION_SELECTION_URL).then(() => { if (!finished && !window.isDestroyed()) window.show() }).catch(() => { if (!finished) finish(undefined, failed()) })
         }
         if (combined.aborted) onAbort()
       })

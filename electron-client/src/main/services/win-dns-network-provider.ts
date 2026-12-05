@@ -2,7 +2,6 @@ import { isIP } from 'node:net'
 import { validDnsServers, validNetworkService, type DnsNetworkService } from '../../contracts/dns-benchmark.js'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
 import type { DnsNetworkProvider } from './dns-network-provider.js'
-import { sortByNetworkInterfacePriority } from './network-interface-priority.js'
 import {
   escapePsSingleQuoted,
   isAccessDeniedCommandResult,
@@ -32,8 +31,6 @@ export interface WinAdapterDnsRecord {
   /** 当前网卡实际生效的 DNS（含 DHCP 下发地址） */
   effectiveDns: string[]
   isDhcp: boolean
-  /** 当前网卡是否配置有 IPv4 默认网关（用于物理联网主网卡优先排序） */
-  hasDefaultGateway?: boolean
 }
 
 /** 校验 Windows 网卡名称（兼容 Hyper-V `vEthernet (Default Switch)` 等含空格与括号的名称，拦截命令元字符） */
@@ -107,7 +104,6 @@ $list = @(Get-NetIPConfiguration | Where-Object { $_.IPv4Address -and $_.NetAdap
     device = if ($guid) { $guid } else { "if-$ifIndex" }
     description = [string]$_.InterfaceDescription
     addresses = @($_.IPv4Address | ForEach-Object { [string]$_.IPAddress } | Where-Object { $_ })
-    hasDefaultGateway = [bool]($_.IPv4DefaultGateway)
     isDhcp = [bool]$dhcpDns
     staticDns = $staticDnsRaw
     effectiveDns = @(if ($dnsInfo) { $dnsInfo.ServerAddresses } else { @() })
@@ -166,18 +162,12 @@ export class WinDnsNetworkProvider implements DnsNetworkProvider {
         : []
       if (addresses.length === 0) continue
       const isDhcp = rec.isDhcp === true
-      const hasDefaultGateway = rec.hasDefaultGateway === true
       const effectiveDns = parseWinStaticDnsList(rec.effectiveDns)
       const staticServers = isDhcp ? [] : parseWinStaticDnsList(rec.staticDns)
       const servers = isDhcp ? [] : (staticServers.length > 0 ? staticServers : effectiveDns)
-      result.push({ name, device, description, addresses, servers, effectiveDns, isDhcp, hasDefaultGateway })
+      result.push({ name, device, description, addresses, servers, effectiveDns, isDhcp })
     }
-    return sortByNetworkInterfacePriority(result, item => ({
-      name: item.name,
-      description: item.description,
-      addresses: item.addresses,
-      hasDefaultGateway: item.hasDefaultGateway
-    }))
+    return result
   }
 
   async list(signal: AbortSignal): Promise<DnsNetworkService[]> {

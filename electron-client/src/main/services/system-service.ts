@@ -4,7 +4,7 @@ import { winHelperPath } from '../platform/windows/win-helper-path.js'
 export type { SystemAudioDevice } from '../platform/macos/audio-controller.js'
 import { readWifiProfiles, readWifiPassword, type SystemWifiProfile } from './wifi-service.js'
 export type { SystemWifiProfile } from './wifi-service.js'
-import { readHardwareSummaryAsync } from './hardware-summary.js'
+import { readHardwareSummary } from './hardware-summary.js'
 import { readSystemBatteryStatus, type SystemBatteryStatus } from './battery-status.js'
 export { readSystemBatteryStatus, parseMacBatteryStatusOutput, parseWindowsBatteryStatusOutput, type SystemBatteryStatus } from './battery-status.js'
 import { PowerSessionService } from './power-session-service.js'
@@ -778,13 +778,7 @@ export class SystemService {
     this.#powerSessions.releasePlugin(pluginId)
   }
 
-  async getHardwareSummary() {
-    const data = await readHardwareSummaryAsync(
-      this.runtimePlatform,
-      this.runtimePlatform === 'darwin' ? this.readMacosProductVersion() : undefined
-    )
-    return { success: true as const, data }
-  }
+  getHardwareSummary() { return { success: true as const, data: readHardwareSummary(this.runtimePlatform, this.runtimePlatform === 'darwin' ? this.readMacosProductVersion() : undefined) } }
 
   getCpuUsage(): { success: true; data: { total: number; perCore: number[] } } {
     const next = currentCpuTimes()
@@ -829,10 +823,7 @@ export class SystemService {
           percent: total > 0 ? Math.round(used * 100 / total) : 0
         }
       }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        throw new ZToolsError(errorCodes.fileNotFound, 'Drive or volume path not found')
-      }
+    } catch {
       throw new ZToolsError(errorCodes.fileError, 'Failed to read drive capacity')
     }
   }

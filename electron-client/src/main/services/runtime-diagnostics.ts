@@ -1,5 +1,4 @@
 import { app } from 'electron'
-import { resolveRuntimeAppVersion } from '../runtime/runtime-app-version.js'
 import { resolveRuntimeArchitecture } from '../platform/runtime-architecture.js'
 import type { CallerIdentity } from '../../contracts/capabilities.js'
 import { errorCodes } from '../../contracts/errors.js'
@@ -227,12 +226,7 @@ export function getRuntimeDiagnostics(): RuntimeDiagnostics {
     processorArchitew6432: process.env.PROCESSOR_ARCHITEW6432
   })
   return {
-    appVersion: resolveRuntimeAppVersion({
-      isPackaged: app.isPackaged,
-      packageVersion: app.getVersion(),
-      platform: process.platform,
-      appPath: app.getAppPath()
-    }),
+    appVersion: app.getVersion(),
     electronVersion: process.versions.electron ?? ELECTRON_VERSION,
     platform: process.platform,
     arch: process.arch,

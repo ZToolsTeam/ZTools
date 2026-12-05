@@ -23,9 +23,8 @@ test('native dialog provider reuses filter/property policy and shows requested a
     await provider.select('open', { properties: ['multiSelections'], filters: '文本|*.txt' }, caller)
     assert.deepEqual(opened[1]!.properties, ['openFile', 'multiSelections']); assert.deepEqual(opened[1]!.filters, [{ name: '文本', extensions: ['txt'] }])
     assert.equal(opened[1]!.title, '选择文件（只读授权）')
-    await provider.select('save', { defaultName: 'output.txt', filters: [{ name: 'Images', extensions: ['.png', '*.jpg'] }] }, caller)
+    await provider.select('save', { defaultName: 'output.txt' }, caller)
     assert.equal(saved[0]!.defaultPath, 'output.txt'); assert.equal(saved[0]!.title, '保存文件（写入授权）')
-    assert.deepEqual(saved[0]!.filters, [{ name: 'Images', extensions: ['png', 'jpg'] }])
 
     setLocale('en-US', 'en-US')
     await provider.select('folder', { access: 'read-write' }, caller)
