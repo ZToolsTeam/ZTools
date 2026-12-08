@@ -366,20 +366,18 @@ const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed, showImgOverlay, 
   border-color: var(--rc-border-highlight);
 }
 
-/* 标题 */
+/* 标题：固定单行显示，超出宽度省略 */
 .card-title {
+  display: block;
   min-width: 0;
   flex: 0 1 auto;
   font-size: var(--rc-fs-emph);
   font-weight: 500;
   line-height: 1.35;
   color: var(--rc-text-primary);
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  white-space: nowrap;
   overflow: hidden;
-  white-space: normal;
-  word-break: break-word;
+  text-overflow: ellipsis;
 }
 
 /* 平台标志：名称后的小号灰色标志 */

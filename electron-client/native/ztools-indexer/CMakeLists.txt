@@ -8,15 +8,29 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 # 正式 Release 构建默认禁用测试 mock 分支，仅独立测试构建显式开启
 option(ZTOOLS_ENABLE_SIDECAR_MOCK "Enable test mock hooks" OFF)
 
-add_executable(ztools-indexer
+set(ZTOOLS_INDEXER_SOURCES
   main.cpp
   file_scanner.hpp
   flat_trie.hpp
   index_cache.hpp
+  indexer_engine.hpp
   pinyin.hpp
   pinyin_table.hpp
   query_engine.hpp
 )
+
+if(WIN32)
+  list(APPEND ZTOOLS_INDEXER_SOURCES
+    usn_watcher.hpp
+    win_service.hpp
+    win_service.cpp
+    win_service_bridge.hpp
+    win_service_bridge.cpp
+    indexer.rc
+  )
+endif()
+
+add_executable(ztools-indexer ${ZTOOLS_INDEXER_SOURCES})
 
 target_include_directories(ztools-indexer PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -25,6 +39,18 @@ target_include_directories(ztools-indexer PRIVATE
 
 if(ZTOOLS_ENABLE_SIDECAR_MOCK)
   target_compile_definitions(ztools-indexer PRIVATE ZTOOLS_ENABLE_SIDECAR_MOCK=1)
+endif()
+
+if(WIN32)
+  target_link_libraries(ztools-indexer PRIVATE
+    advapi32
+    bcrypt
+    ole32
+    shell32
+    userenv
+    uuid
+    wtsapi32
+  )
 endif()
 
 if(MSVC)

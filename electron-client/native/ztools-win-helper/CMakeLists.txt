@@ -16,6 +16,7 @@ add_executable(ztools-win-helper
   selection_gesture_handler.hpp
   icon_handler.hpp
   window_target_handler.hpp
+  screen_capture_handler.hpp
 )
 
 target_include_directories(ztools-win-helper PRIVATE
@@ -35,6 +36,9 @@ target_link_libraries(ztools-win-helper PRIVATE
   user32
   dwmapi
   dxva2
+  d3d11
+  dxgi
+  mscms
   bcrypt
   wbemuuid
   advapi32

@@ -137,7 +137,9 @@ export function parseRequest(value: unknown): ZToolsRequest {
       ? 35_000 // 留出 30 秒系统授权和结果传输时间。
       : value.timeoutMs === undefined && value.method === 'wifi_get_profiles'
         ? 15_000
-        : value.timeoutMs
+        : value.timeoutMs === undefined && value.method === 'system_indexer_rebuild'
+          ? MAX_TIMEOUT_MS
+          : value.timeoutMs
   const maxTimeoutMs = value.method === 'network_http_request'
     ? MAX_NETWORK_REQUEST_IPC_TIMEOUT_MS
     : MAX_TIMEOUT_MS
@@ -335,5 +337,52 @@ export interface DictionarySuggestionsParams {
 
 export interface DictionaryToggleFavoriteParams {
   readonly word: string
+}
+
+// =============================================================================
+// 索引引擎内部受控诊断通道契约（仅宿主外壳主窗口可调用）
+// =============================================================================
+
+export const IPC_SYSTEM_INDEXER_STATUS_CHANNEL = 'system_indexer_status' as const
+export const IPC_SYSTEM_INDEXER_REBUILD_CHANNEL = 'system_indexer_rebuild' as const
+
+export type SystemIndexerMode = 'service' | 'sidecar' | 'degraded'
+export type SystemIndexerSidecarState = 'stopped' | 'starting' | 'running' | 'restarting' | 'degraded'
+export type SystemIndexerServiceState =
+  | 'unsupported'
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'unavailable'
+  | 'security-blocked'
+  | 'degraded'
+
+export interface SystemIndexerStatusResult {
+  readonly mode: SystemIndexerMode
+  readonly state: SystemIndexerSidecarState
+  readonly serviceState: SystemIndexerServiceState
+  readonly totalIndexed: number
+  readonly indexedDrives: readonly string[]
+  readonly indexing: boolean
+  readonly lastError: string | null
+}
+
+export interface SystemIndexerRebuildParams {
+  readonly targetPath?: string
+  readonly scanner?: 'auto' | 'usn' | 'directory'
+}
+
+export interface SystemIndexerRebuildResult {
+  readonly success: boolean
+  readonly recovered: boolean
+  readonly mode: SystemIndexerMode
+  readonly state: SystemIndexerSidecarState
+  readonly serviceState: SystemIndexerServiceState
+  readonly totalIndexed: number
+  readonly indexedDrives: readonly string[]
+  readonly scannerUsed: string
+  readonly elapsedMs: number
+  readonly lastError: string | null
 }
 

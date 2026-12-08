@@ -177,10 +177,12 @@ public:
     }
   }
 
+  static constexpr int kMaxParseDepth = 64;
+
   static bool Parse(std::string_view s, JsonValue& out, std::string& err) {
     size_t pos = 0;
     skip_whitespace(s, pos);
-    if (!parse_value(s, pos, out, err)) return false;
+    if (!parse_value(s, pos, out, err, 0)) return false;
     skip_whitespace(s, pos);
     if (pos < s.size()) {
       err = "Unexpected trailing characters";
@@ -196,7 +198,55 @@ private:
     }
   }
 
-  static bool parse_value(std::string_view s, size_t& pos, JsonValue& out, std::string& err) {
+  static void append_utf8_codepoint(std::string& res, uint32_t codepoint) {
+    if (codepoint < 0x80) {
+      res.push_back(static_cast<char>(codepoint));
+    } else if (codepoint < 0x800) {
+      res.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
+      res.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+    } else if (codepoint < 0x10000) {
+      res.push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
+      res.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+      res.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+    } else if (codepoint <= 0x10FFFF) {
+      res.push_back(static_cast<char>(0xF0 | (codepoint >> 18)));
+      res.push_back(static_cast<char>(0x80 | ((codepoint >> 12) & 0x3F)));
+      res.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
+      res.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
+    } else {
+      // 非法码点兜底替换为 U+FFFD
+      res.push_back(static_cast<char>(0xEF));
+      res.push_back(static_cast<char>(0xBF));
+      res.push_back(static_cast<char>(0xBD));
+    }
+  }
+
+  static bool parse_hex4(std::string_view s, size_t& pos, uint32_t& out, std::string& err) {
+    if (pos + 4 > s.size()) {
+      err = "Incomplete unicode escape";
+      return false;
+    }
+    uint32_t codepoint = 0;
+    for (int i = 0; i < 4; ++i) {
+      char h = s[pos++];
+      codepoint <<= 4;
+      if (h >= '0' && h <= '9') codepoint |= static_cast<uint32_t>(h - '0');
+      else if (h >= 'a' && h <= 'f') codepoint |= static_cast<uint32_t>(h - 'a' + 10);
+      else if (h >= 'A' && h <= 'F') codepoint |= static_cast<uint32_t>(h - 'A' + 10);
+      else {
+        err = "Invalid hex in unicode escape";
+        return false;
+      }
+    }
+    out = codepoint;
+    return true;
+  }
+
+  static bool parse_value(std::string_view s, size_t& pos, JsonValue& out, std::string& err, int depth) {
+    if (depth > kMaxParseDepth) {
+      err = "JSON nesting depth limit exceeded";
+      return false;
+    }
     skip_whitespace(s, pos);
     if (pos >= s.size()) {
       err = "Unexpected end of input";
@@ -206,8 +256,8 @@ private:
     if (c == 'n') return parse_null(s, pos, out, err);
     if (c == 't' || c == 'f') return parse_bool(s, pos, out, err);
     if (c == '"') return parse_string(s, pos, out, err);
-    if (c == '[') return parse_array(s, pos, out, err);
-    if (c == '{') return parse_object(s, pos, out, err);
+    if (c == '[') return parse_array(s, pos, out, err, depth + 1);
+    if (c == '{') return parse_object(s, pos, out, err, depth + 1);
     if (c == '-' || (c >= '0' && c <= '9')) return parse_number(s, pos, out, err);
     err = std::string("Unexpected character: ") + c;
     return false;
@@ -263,30 +313,29 @@ private:
           case 'r': res.push_back('\r'); break;
           case 't': res.push_back('\t'); break;
           case 'u': {
-            if (pos + 4 > s.size()) {
-              err = "Incomplete unicode escape";
-              return false;
-            }
             uint32_t codepoint = 0;
-            for (int i = 0; i < 4; ++i) {
-              char h = s[pos++];
-              codepoint <<= 4;
-              if (h >= '0' && h <= '9') codepoint |= (h - '0');
-              else if (h >= 'a' && h <= 'f') codepoint |= (h - 'a' + 10);
-              else if (h >= 'A' && h <= 'F') codepoint |= (h - 'A' + 10);
-              else { err = "Invalid hex in unicode escape"; return false; }
+            if (!parse_hex4(s, pos, codepoint, err)) return false;
+            // 处理 UTF-16 代理对（支持 Emoji 与扩展 CJK 字符）
+            if (codepoint >= 0xD800 && codepoint <= 0xDBFF) {
+              if (pos + 2 <= s.size() && s[pos] == '\\' && s[pos + 1] == 'u') {
+                size_t saved_pos = pos;
+                pos += 2;
+                uint32_t low = 0;
+                if (!parse_hex4(s, pos, low, err)) return false;
+                if (low >= 0xDC00 && low <= 0xDFFF) {
+                  codepoint = 0x10000u + (((codepoint - 0xD800u) << 10) | (low - 0xDC00u));
+                } else {
+                  // 高代理后非低代理，回退并替换孤立高代理为 U+FFFD
+                  pos = saved_pos;
+                  codepoint = 0xFFFDu;
+                }
+              } else {
+                codepoint = 0xFFFDu;
+              }
+            } else if (codepoint >= 0xDC00 && codepoint <= 0xDFFF) {
+              codepoint = 0xFFFDu;
             }
-            // Encode to UTF-8
-            if (codepoint < 0x80) {
-              res.push_back(static_cast<char>(codepoint));
-            } else if (codepoint < 0x800) {
-              res.push_back(static_cast<char>(0xC0 | (codepoint >> 6)));
-              res.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
-            } else {
-              res.push_back(static_cast<char>(0xE0 | (codepoint >> 12)));
-              res.push_back(static_cast<char>(0x80 | ((codepoint >> 6) & 0x3F)));
-              res.push_back(static_cast<char>(0x80 | (codepoint & 0x3F)));
-            }
+            append_utf8_codepoint(res, codepoint);
             break;
           }
           default:
@@ -343,7 +392,11 @@ private:
     }
   }
 
-  static bool parse_array(std::string_view s, size_t& pos, JsonValue& out, std::string& err) {
+  static bool parse_array(std::string_view s, size_t& pos, JsonValue& out, std::string& err, int depth) {
+    if (depth > kMaxParseDepth) {
+      err = "JSON nesting depth limit exceeded";
+      return false;
+    }
     ++pos; // skip '['
     JsonValue arr = JsonValue::Array();
     skip_whitespace(s, pos);
@@ -354,7 +407,7 @@ private:
     }
     while (pos < s.size()) {
       JsonValue item;
-      if (!parse_value(s, pos, item, err)) return false;
+      if (!parse_value(s, pos, item, err, depth)) return false;
       arr.push_back(item);
       skip_whitespace(s, pos);
       if (pos >= s.size()) break;
@@ -375,7 +428,11 @@ private:
     return false;
   }
 
-  static bool parse_object(std::string_view s, size_t& pos, JsonValue& out, std::string& err) {
+  static bool parse_object(std::string_view s, size_t& pos, JsonValue& out, std::string& err, int depth) {
+    if (depth > kMaxParseDepth) {
+      err = "JSON nesting depth limit exceeded";
+      return false;
+    }
     ++pos; // skip '{'
     JsonValue obj = JsonValue::Object();
     skip_whitespace(s, pos);
@@ -399,7 +456,7 @@ private:
       }
       ++pos; // skip ':'
       JsonValue val;
-      if (!parse_value(s, pos, val, err)) return false;
+      if (!parse_value(s, pos, val, err, depth)) return false;
       obj.set(key_val.str_val, val);
       skip_whitespace(s, pos);
       if (pos >= s.size()) break;

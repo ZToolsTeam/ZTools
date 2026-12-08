@@ -4,6 +4,7 @@ import path from 'node:path'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
 import { getResolvedLocale, t } from '../i18n/index.js'
 import type { ScreenRectangle } from '../services/screen-service.js'
+import { captureWindowsDisplaySnapshots } from './windows/native-screen-capture.js'
 
 export const COLOR_PICKER_OVERLAY_URL = 'ztools://web/platform/color-picker-overlay.html'
 export const COLOR_PICKER_RESULT_CHANNEL = 'ztools:color-picker'
@@ -126,9 +127,31 @@ function observeDisplayChanges(source: ScreenEventSource, listener: () => void):
 }
 
 /**
- * 抓取全部显示器的原始物理分辨率冻结快照（跨 Windows Per-Monitor DPI 与 macOS Retina）
+ * 抓取全部显示器的原始物理分辨率冻结快照（跨 Windows Per-Monitor DPI 与 macOS Retina）。
+ * Windows 平台优先走原生色彩感知抓屏（兼容 HDR / Win11 ACM / 广色域 ICC），异常时回退 desktopCapturer。
  */
-async function captureAllDisplaySnapshots(): Promise<DisplaySnapshot[]> {
+async function captureAllDisplaySnapshots(signal?: AbortSignal): Promise<DisplaySnapshot[]> {
+  if (process.platform === 'win32') {
+    try {
+      const nativeSnapshots = await captureWindowsDisplaySnapshots({ signal })
+      if (nativeSnapshots && nativeSnapshots.length > 0) {
+        return nativeSnapshots.map(snap => ({
+          displayId: snap.displayId,
+          bounds: snap.bounds,
+          scaleFactor: snap.scaleFactor,
+          dataUrl: `data:image/png;base64,${Buffer.from(snap.pngBytes).toString('base64')}`,
+          pixelWidth: snap.pixelWidth,
+          pixelHeight: snap.pixelHeight
+        }))
+      }
+    } catch (err) {
+      if ((err instanceof Error && err.name === 'AbortError') || signal?.aborted) {
+        throw cancelled()
+      }
+      console.warn('[ScreenColorPicker] Windows 原生色彩抓屏失败，回退至 desktopCapturer:', err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const displays = screen.getAllDisplays()
   if (!displays.length) {
     throw failed(t('colorPicker.error.noDisplay'))
@@ -220,7 +243,7 @@ export class CrossPlatformScreenColorPicker implements ScreenColorPickerBackend 
     let closing = false
 
     try {
-      const snapshots = await (this.dependencies.captureSnapshots ?? captureAllDisplaySnapshots)()
+      const snapshots = await (this.dependencies.captureSnapshots ?? (() => captureAllDisplaySnapshots(combined)))()
       if (combined.aborted) {
         throw cancelled()
       }

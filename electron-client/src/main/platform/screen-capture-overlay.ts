@@ -8,6 +8,7 @@ import {
 } from '../../contracts/method-params.js'
 import { getResolvedLocale, t } from '../i18n/index.js'
 import type { ScreenRectangle } from '../services/screen-service.js'
+import { captureWindowsDisplaySnapshots } from './windows/native-screen-capture.js'
 
 export const SCREEN_CAPTURE_OVERLAY_URL = 'ztools://web/platform/screen-capture-overlay.html'
 export const SCREEN_CAPTURE_READY_CHANNEL = 'ztools:screen-capture-ready'
@@ -166,9 +167,32 @@ function observeDisplayChanges(source: ScreenEventSource, listener: () => void):
 
 /**
  * 抓取全部显示器的原始物理分辨率冻结快照（跨 Windows Per-Monitor DPI 与 macOS Retina）。
+ * Windows 平台优先走原生侧车（兼容 HDR / Win11 ACM / 广色域 ICC），异常时平滑回退至 desktopCapturer；
  * 主进程保留 NativeImage 供无标注直裁，同时编码 pngBytes 下发给覆盖窗显示。
  */
-export async function captureAllDisplaySnapshots(): Promise<CaptureDisplaySnapshot[]> {
+export async function captureAllDisplaySnapshots(signal?: AbortSignal): Promise<CaptureDisplaySnapshot[]> {
+  if (process.platform === 'win32') {
+    try {
+      const nativeSnapshots = await captureWindowsDisplaySnapshots({ signal })
+      if (nativeSnapshots && nativeSnapshots.length > 0) {
+        return nativeSnapshots.map(snap => ({
+          displayId: snap.displayId,
+          bounds: snap.bounds,
+          scaleFactor: snap.scaleFactor,
+          pixelWidth: snap.pixelWidth,
+          pixelHeight: snap.pixelHeight,
+          image: snap.image,
+          pngBytes: snap.pngBytes
+        }))
+      }
+    } catch (err) {
+      if ((err instanceof Error && err.name === 'AbortError') || signal?.aborted) {
+        throw cancelled()
+      }
+      console.warn('[ScreenCaptureOverlay] Windows 原生色彩抓屏失败，回退至 desktopCapturer:', err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const displays = screen.getAllDisplays()
   if (!displays.length) {
     throw failed(t('screenCapture.error.noDisplay'), 'screenCapture.error.noDisplay')
@@ -297,7 +321,7 @@ export class InteractiveScreenCapture implements InteractiveCaptureBackend {
     const resolvedTools = resolveTools(options.tools)
 
     try {
-      snapshots = await (this.dependencies.captureSnapshots ?? captureAllDisplaySnapshots)()
+      snapshots = await (this.dependencies.captureSnapshots ?? (() => captureAllDisplaySnapshots(combined)))()
       if (combined.aborted) {
         throw cancelled()
       }

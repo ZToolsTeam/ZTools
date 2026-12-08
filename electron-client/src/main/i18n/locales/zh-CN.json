@@ -1553,6 +1553,7 @@
   "pinnedImage.error.saveFailed": "保存贴图文件失败",
   "pinnedImage.error.ocrUnavailable": "本地文字识别服务不可用",
   "pinnedImage.error.ocrFailed": "贴图文字识别失败",
+  "pinnedImage.error.saveSettingFailed": "保存贴图编辑工具栏设置失败",
   "pinnedImage.dialog.saveAsTitle": "另存为贴图",
   "pinnedImage.hud.copied": "已复制贴图到剪贴板",
   "pinnedImage.hud.saved": "贴图已保存",

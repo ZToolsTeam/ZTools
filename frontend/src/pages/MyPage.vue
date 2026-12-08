@@ -1968,9 +1968,13 @@ onUnmounted(() => {
 }
 
 .recent-name {
+  min-width: 0;
   font-size: var(--rc-fs-body);
   font-weight: 500;
   color: var(--rc-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .recent-desc {

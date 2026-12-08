@@ -1553,6 +1553,7 @@
   "pinnedImage.error.saveFailed": "Failed to save pinned image",
   "pinnedImage.error.ocrUnavailable": "Local OCR service is unavailable",
   "pinnedImage.error.ocrFailed": "Failed to recognize text from pinned image",
+  "pinnedImage.error.saveSettingFailed": "Failed to save pinned image edit toolbar setting",
   "pinnedImage.dialog.saveAsTitle": "Save Pinned Image As",
   "pinnedImage.hud.copied": "Pinned image copied to clipboard",
   "pinnedImage.hud.saved": "Pinned image saved",

@@ -1380,6 +1380,18 @@ if (screenRecordOverlayToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.
 // 跨平台贴图置顶窗（Pin to Screen）安全通道（独立于 WindowRegistry，靠单次 UUID nonce 校验）
 const pinnedImageToken = process.argv.find(value => value.startsWith('--ztools-pinned-image='))?.slice('--ztools-pinned-image='.length)
 if (pinnedImageToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(pinnedImageToken)) {
+  const MAX_PINNED_PNG_BYTES = 32 * 1024 * 1024
+  const MAX_CHROME_DIMENSION = 1600
+  const sanitizePngBytes = (raw: unknown): Uint8Array | undefined => {
+    if (raw === undefined || raw === null) return undefined
+    if (!(raw instanceof Uint8Array)) return undefined
+    if (raw.byteLength === 0 || raw.byteLength > MAX_PINNED_PNG_BYTES) return undefined
+    return raw
+  }
+  const sanitizeChromeNumber = (raw: unknown): number | null => {
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0 || raw > MAX_CHROME_DIMENSION) return null
+    return Math.round(raw)
+  }
   contextBridge.exposeInMainWorld('__ztoolsPinnedImage', Object.freeze({
     ready: () => ipcRenderer.send('ztools:pinned-image-ready', { nonce: pinnedImageToken }),
     onInit: (callback: (payload: unknown) => void) => {
@@ -1390,6 +1402,15 @@ if (pinnedImageToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(pin
       }
       ipcRenderer.on('ztools:pinned-image-init', listener)
       return () => ipcRenderer.removeListener('ztools:pinned-image-init', listener)
+    },
+    onLayout: (callback: (payload: unknown) => void) => {
+      if (typeof callback !== 'function') return () => {}
+      const listener = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+        if (!payload || typeof payload !== 'object' || (payload as Record<string, unknown>).nonce !== pinnedImageToken) return
+        callback(payload)
+      }
+      ipcRenderer.on('ztools:pinned-image-layout', listener)
+      return () => ipcRenderer.removeListener('ztools:pinned-image-layout', listener)
     },
     moveBy: (dx: unknown, dy: unknown) => {
       if (
@@ -1412,9 +1433,65 @@ if (pinnedImageToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(pin
       if (typeof opacity !== 'number' || !Number.isFinite(opacity)) return
       ipcRenderer.send('ztools:pinned-image-action', { nonce: pinnedImageToken, type: 'set-opacity', opacity })
     },
-    copy: () => ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'copy' }),
-    saveAs: () => ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'save-as' }),
-    ocr: () => ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'ocr' }),
+    setChromeLayout: (layout: unknown) => {
+      if (layout === null) {
+        ipcRenderer.send('ztools:pinned-image-action', { nonce: pinnedImageToken, type: 'set-chrome-layout', layout: null })
+        return
+      }
+      if (!layout || typeof layout !== 'object' || Array.isArray(layout)) return
+      const rec = layout as Record<string, unknown>
+      const barWidth = sanitizeChromeNumber(rec.barWidth)
+      const barHeight = sanitizeChromeNumber(rec.barHeight)
+      const subBarWidth = sanitizeChromeNumber(rec.subBarWidth ?? 0)
+      const subBarHeight = sanitizeChromeNumber(rec.subBarHeight ?? 0)
+      if (barWidth === null || barHeight === null || subBarWidth === null || subBarHeight === null) return
+      ipcRenderer.send('ztools:pinned-image-action', {
+        nonce: pinnedImageToken,
+        type: 'set-chrome-layout',
+        layout: { barWidth, barHeight, subBarWidth, subBarHeight }
+      })
+    },
+    syncLayout: () => {
+      ipcRenderer.send('ztools:pinned-image-action', { nonce: pinnedImageToken, type: 'sync-layout' })
+    },
+    setPassthrough: (ignore: unknown) => {
+      if (typeof ignore !== 'boolean') return
+      ipcRenderer.send('ztools:pinned-image-action', { nonce: pinnedImageToken, type: 'set-passthrough', ignore })
+    },
+    setEditToolbarVisible: (visible: unknown) => {
+      if (typeof visible !== 'boolean') {
+        return Promise.resolve({ ok: false, error: 'INVALID_VISIBLE' })
+      }
+      return ipcRenderer.invoke('ztools:pinned-image-invoke', {
+        nonce: pinnedImageToken,
+        type: 'set-edit-toolbar-visible',
+        visible
+      })
+    },
+    copy: (pngBytes?: unknown) => {
+      if (pngBytes !== undefined && pngBytes !== null) {
+        const valid = sanitizePngBytes(pngBytes)
+        if (!valid) return Promise.resolve({ ok: false, error: 'INVALID_PNG_BYTES' })
+        return ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'copy', pngBytes: valid })
+      }
+      return ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'copy' })
+    },
+    saveAs: (pngBytes?: unknown) => {
+      if (pngBytes !== undefined && pngBytes !== null) {
+        const valid = sanitizePngBytes(pngBytes)
+        if (!valid) return Promise.resolve({ ok: false, error: 'INVALID_PNG_BYTES' })
+        return ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'save-as', pngBytes: valid })
+      }
+      return ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'save-as' })
+    },
+    ocr: (pngBytes?: unknown) => {
+      if (pngBytes !== undefined && pngBytes !== null) {
+        const valid = sanitizePngBytes(pngBytes)
+        if (!valid) return Promise.resolve({ ok: false, error: 'INVALID_PNG_BYTES' })
+        return ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'ocr', pngBytes: valid })
+      }
+      return ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'ocr' })
+    },
     close: () => ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'close' }),
     closeAll: () => ipcRenderer.invoke('ztools:pinned-image-invoke', { nonce: pinnedImageToken, type: 'close-all' })
   }))

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <functional>
 #include <future>
 #include <iostream>
@@ -77,38 +78,66 @@ public:
   void ParallelFor(size_t total_items, std::function<void(size_t start, size_t end)> fn) {
     if (total_items == 0) return;
     size_t count = workers_.size();
-    if (count == 0) count = 1;
+    if (count == 0) {
+      fn(0, total_items);
+      return;
+    }
     size_t chunk = (total_items + count - 1) / count;
 
-    size_t remaining = 0;
-    std::mutex done_mutex;
-    std::condition_variable done_cv;
-
+    std::vector<std::pair<size_t, size_t>> slices;
+    slices.reserve(count);
     for (size_t i = 0; i < count; ++i) {
       size_t s = i * chunk;
-      size_t e = (s + chunk < total_items) ? (s + chunk) : total_items;
       if (s >= total_items) break;
+      size_t e = (s + chunk < total_items) ? (s + chunk) : total_items;
+      slices.emplace_back(s, e);
+    }
+    if (slices.empty()) return;
 
-      {
-        std::lock_guard<std::mutex> lock(done_mutex);
-        ++remaining;
-      }
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        tasks_.push([s, e, &fn, &remaining, &done_mutex, &done_cv]() {
-          fn(s, e);
-          // 完成计数与等待谓词共用锁，避免最后一次通知落在检查与睡眠之间。
-          std::lock_guard<std::mutex> done_lock(done_mutex);
-          if (--remaining == 0) {
-            done_cv.notify_all();
+    size_t remaining = slices.size();
+    std::mutex done_mutex;
+    std::condition_variable done_cv;
+    std::exception_ptr first_exception;
+
+    // 单次持锁批量入队所有切片，减少锁竞争；RAII 守卫确保抛异常时也必然递减计数防死锁
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      for (const auto& [s, e] : slices) {
+        tasks_.push([s, e, &fn, &remaining, &done_mutex, &done_cv, &first_exception]() {
+          struct CompletionGuard {
+            size_t& rem;
+            std::mutex& mtx;
+            std::condition_variable& cv;
+            ~CompletionGuard() {
+              std::lock_guard<std::mutex> done_lock(mtx);
+              if (--rem == 0) {
+                cv.notify_all();
+              }
+            }
+          } guard{remaining, done_mutex, done_cv};
+
+          try {
+            fn(s, e);
+          } catch (...) {
+            std::lock_guard<std::mutex> done_lock(done_mutex);
+            if (!first_exception) {
+              first_exception = std::current_exception();
+            }
           }
         });
       }
+    }
+    if (slices.size() == 1) {
       cv_.notify_one();
+    } else {
+      cv_.notify_all();
     }
 
     std::unique_lock<std::mutex> lock(done_mutex);
     done_cv.wait(lock, [&remaining]() { return remaining == 0; });
+    if (first_exception) {
+      std::rethrow_exception(first_exception);
+    }
   }
 
 private:
@@ -209,6 +238,10 @@ public:
   }
 
   SearchResponse Search(std::string_view query, const SearchOptions& opts) const {
+    return Search(query, opts, pool_.get());
+  }
+
+  SearchResponse Search(std::string_view query, const SearchOptions& opts, IndexerThreadPool* external_pool) const {
     auto start_time = std::chrono::high_resolution_clock::now();
 
     SearchResponse resp;
@@ -219,6 +252,8 @@ public:
 
     const ParsedQuery pq = ParseSearchQuery(query);
     const std::string norm_prefix = NormalizePathPrefixFilter(opts.path_prefix);
+    const std::string norm_users_root = NormalizeLowerSlashPath(opts.isolate_users_root);
+    const std::string norm_allowed_profile = NormalizeLowerSlashPath(opts.allowed_user_profile);
 
     // Keep legacy empty-query contract when no filter or path scope is active
     if (pq.is_empty &&
@@ -323,6 +358,9 @@ public:
 
         const FileEntry& e = entries_[i];
         if (!norm_prefix.empty() && !MatchesPathPrefix(e.path_lower, norm_prefix)) continue;
+        if (!norm_users_root.empty() && !IsPathAllowedForUserProfile(e.path_lower, norm_users_root, norm_allowed_profile)) {
+          continue;
+        }
 
         int score = 0;
         if (!EvaluateEntryAgainstQuery(e, pq, score, &dir_memo)) continue;
@@ -348,11 +386,12 @@ public:
     size_t total_matches = 0;
 
     // Avoid thread-pool dispatch overhead on small datasets (< 4096 entries)
-    if (!pool_ || entries_.size() < 4096) {
+    IndexerThreadPool* active_pool = external_pool ? external_pool : pool_.get();
+    if (!active_pool || entries_.size() < 4096) {
       scan_range(0, entries_.size(), merged, total_matches);
     } else {
       std::mutex merge_mutex;
-      pool_->ParallelFor(entries_.size(), [&](size_t start_idx, size_t end_idx) {
+      active_pool->ParallelFor(entries_.size(), [&](size_t start_idx, size_t end_idx) {
         std::vector<SearchResult> local_top;
         size_t local_matches = 0;
         scan_range(start_idx, end_idx, local_top, local_matches);

@@ -55,7 +55,63 @@ struct SearchOptions {
   SearchSortBy sort_by = SearchSortBy::Relevance;
   bool include_hidden = true;
   std::string path_prefix;
+  // 多用户路径隔离：非空时仅允许访问公共用户目录或 allowed_user_profile 对应用户目录
+  std::string isolate_users_root;
+  std::string allowed_user_profile;
 };
+
+inline std::string NormalizeLowerSlashPath(std::string_view raw) {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+  std::string out;
+  out.reserve(raw.size());
+  for (char c : raw) {
+    if (c == '\\') {
+      out.push_back('/');
+    } else if (c >= 'A' && c <= 'Z') {
+      out.push_back(static_cast<char>(c - 'A' + 'a'));
+    } else {
+      out.push_back(c);
+    }
+  }
+  while (out.size() > 1 && out.back() == '/') {
+    if (out.size() == 3 && out[1] == ':') break;
+    out.pop_back();
+  }
+  return out;
+}
+
+// 校验路径是否满足 Windows 多用户隔离规则（path_lower/users_root_lower/allowed_profile_lower 均须已归一化）
+inline bool IsPathAllowedForUserProfile(
+  std::string_view path_lower,
+  std::string_view users_root_lower,
+  std::string_view allowed_profile_lower
+) noexcept {
+  if (users_root_lower.empty()) return true;
+  if (path_lower.size() <= users_root_lower.size()) return true;
+  if (path_lower.compare(0, users_root_lower.size(), users_root_lower) != 0) return true;
+  if (path_lower[users_root_lower.size()] != '/') return true;
+
+  // 若允许的当前用户 Profile 匹配则直接放行
+  if (!allowed_profile_lower.empty() &&
+      path_lower.size() >= allowed_profile_lower.size() &&
+      path_lower.compare(0, allowed_profile_lower.size(), allowed_profile_lower) == 0 &&
+      (path_lower.size() == allowed_profile_lower.size() || path_lower[allowed_profile_lower.size()] == '/')) {
+    return true;
+  }
+
+  // 提取 Users 下的账号目录段，仅放行公共共享目录
+  const size_t seg_start = users_root_lower.size() + 1;
+  const size_t slash_pos = path_lower.find('/', seg_start);
+  const std::string_view account = (slash_pos == std::string_view::npos)
+    ? path_lower.substr(seg_start)
+    : path_lower.substr(seg_start, slash_pos - seg_start);
+
+  if (account == "public" || account == "default" || account == "default user" || account == "all users") {
+    return true;
+  }
+  return false;
+}
 
 inline uint16_t ClassifyContentType(std::string_view ext_lower, bool is_dir) noexcept {
   if (is_dir) return kContentTypeFolder;

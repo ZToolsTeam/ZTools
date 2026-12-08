@@ -251,12 +251,15 @@ describe('screen-capture-annotations 双环境加载与安全约束', () => {
     const html = fs.readFileSync(htmlPath, 'utf8')
     const js = fs.readFileSync(jsPath, 'utf8')
 
-    // 严禁内联 <script> 代码块，仅允许一个外置 defer script
+    // 严禁内联 <script> 代码块，仅允许 screen-capture-annotations.js 与 pinned-image-window.js 两个外置 defer script
     const scriptTags = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
-    assert.equal(scriptTags.length, 1, '贴图窗口应仅通过单个外置 defer script 引入逻辑')
-    assert.match(scriptTags[0]?.[1] || '', /src="ztools:\/\/web\/platform\/pinned-image-window\.js"/, '贴图脚本必须来自 ztools://web/platform/pinned-image-window.js')
-    assert.match(scriptTags[0]?.[1] || '', /\bdefer\b/, '贴图外置脚本必须携带 defer')
-    assert.equal((scriptTags[0]?.[2] || '').trim(), '', '禁止存在任何内联脚本内容')
+    assert.equal(scriptTags.length, 2, '贴图窗口应仅通过两个外置 defer script 引入标注引擎与窗口逻辑')
+    assert.match(scriptTags[0]?.[1] || '', /src="ztools:\/\/web\/platform\/screen-capture-annotations\.js"/, '首脚本必须来自 ztools://web/platform/screen-capture-annotations.js')
+    assert.match(scriptTags[1]?.[1] || '', /src="ztools:\/\/web\/platform\/pinned-image-window\.js"/, '次脚本必须来自 ztools://web/platform/pinned-image-window.js')
+    for (const tag of scriptTags) {
+      assert.match(tag[1] || '', /\bdefer\b/, '贴图外置脚本必须携带 defer')
+      assert.equal((tag[2] || '').trim(), '', '禁止存在任何内联脚本内容')
+    }
 
     // 严禁内联 on* 事件属性
     assert.equal(/\son[a-z]+\s*=/i.test(html), false, '贴图窗口禁止内联 HTML 事件属性')
@@ -265,15 +268,46 @@ describe('screen-capture-annotations 双环境加载与安全约束', () => {
     assert.equal(/\p{Extended_Pictographic}/u.test(html), false, '禁止在贴图窗口 HTML 中使用彩色 Emoji')
     assert.equal(/\p{Extended_Pictographic}/u.test(js), false, '禁止在贴图窗口 JS 中使用彩色 Emoji')
 
-    // 核心交互元素与桥接契约检查
-    for (const id of ['canvas', 'floating-bar', 'btn-copy', 'btn-ocr', 'btn-save', 'btn-reset', 'btn-close', 'context-menu', 'status-pill', 'toast']) {
+    // 核心交互元素与编辑工具栏契约检查
+    for (const id of [
+      'image-stage',
+      'canvas',
+      'annotation-stage',
+      'floating-bar',
+      'btn-copy',
+      'btn-ocr',
+      'btn-save',
+      'btn-edit-toggle',
+      'btn-reset',
+      'btn-close',
+      'edit-toolbar',
+      'edit-sub-toolbar',
+      'btn-undo',
+      'btn-redo',
+      'text-editor',
+      'brush-cursor',
+      'menu-edit-toggle',
+      'context-menu',
+      'status-pill',
+      'toast'
+    ]) {
       assert.ok(html.includes(`id="${id}"`), `贴图窗口必须包含 #${id} 元素`)
+    }
+    for (const group of ['shape', 'line', 'pen', 'mosaic', 'text', 'step', 'eraser']) {
+      assert.ok(html.includes(`data-tool-group="${group}"`), `贴图编辑工具栏必须包含 ${group} 分组按钮`)
+    }
+    for (const variant of ['rect', 'ellipse', 'arrow', 'tapered-arrow', 'line', 'dashed-line', 'brush', 'highlighter']) {
+      assert.ok(html.includes(`data-variant="${variant}"`), `贴图二级属性条必须包含 ${variant} 子形态按钮`)
     }
     assert.match(js, /window\.__ztoolsPinnedImage/, '贴图脚本必须对接 window.__ztoolsPinnedImage 桥接对象')
     assert.match(js, /api\.ready\(\)/, '贴图脚本加载完成后必须调用 api.ready()')
     assert.match(js, /api\.moveBy\(/, '贴图脚本必须支持 moveBy 拖拽平移')
     assert.match(js, /api\.setScale\(/, '贴图脚本必须支持 setScale 缩放')
     assert.match(js, /api\.setOpacity\(/, '贴图脚本必须支持 setOpacity 调透明度')
+    assert.match(js, /api\.setEditToolbarVisible\(/, '贴图脚本必须支持 setEditToolbarVisible 开关持久化')
+    assert.match(js, /api\.setChromeLayout\(/, '贴图脚本必须支持 setChromeLayout 外置工具栏布局上报')
+    assert.match(js, /api\.setPassthrough\(/, '贴图脚本必须支持 setPassthrough 空白区鼠标穿透')
+    assert.match(js, /core\.exportCompositePng\(/, '贴图脚本必须复用 exportCompositePng 合成标注图片')
 
     // node --check 语法校验
     execFileSync(process.execPath, ['--check', jsPath], { stdio: 'pipe' })

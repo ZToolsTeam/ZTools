@@ -10,20 +10,43 @@
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background: #0b0f17;
+      background: transparent;
       user-select: none;
       -webkit-user-select: none;
-      cursor: grab;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
       color: #f3f5f8;
     }
-    body.dragging {
+
+    /* 贴图本体容器：与图片逻辑位置严格 1:1 对齐，独立于外置工具栏透明扩展区 */
+    #image-stage {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: 100%;
+      height: 100%;
+      background: #0b0f17;
+      cursor: grab;
+      overflow: hidden;
+    }
+    body.dragging #image-stage {
       cursor: grabbing;
     }
+    body.annotating #image-stage {
+      cursor: crosshair;
+    }
+    body.annotating-text #image-stage {
+      cursor: text;
+    }
+    body.annotating-move #image-stage {
+      cursor: move;
+    }
+    body.has-chrome #image-stage {
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+    }
 
-    /* 贴图高清画布铺满窗口 */
+    /* 贴图高清原图画布 */
     #canvas {
-      position: fixed;
+      position: absolute;
       inset: 0;
       width: 100%;
       height: 100%;
@@ -32,23 +55,77 @@
       pointer-events: none;
     }
 
+    /* 贴图矢量标注叠加层 */
+    #annotation-stage {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      pointer-events: none;
+      z-index: 10;
+    }
+
     /* 四周 1.5px 细腻高亮边框，清晰区分浮窗与底层画面 */
     #frame-border {
-      position: fixed;
+      position: absolute;
       inset: 0;
       pointer-events: none;
       box-shadow: inset 0 0 0 1.5px rgba(59, 130, 246, 0.72);
       transition: box-shadow 0.14s ease;
       z-index: 15;
     }
-    body.hovered #frame-border,
-    body:hover #frame-border {
+    body.hovered #frame-border {
       box-shadow: inset 0 0 0 1.5px rgba(96, 165, 250, 0.96), inset 0 0 0 2.5px rgba(15, 23, 42, 0.25);
+    }
+
+    /* 马赛克涂抹模式实时笔刷预览圈 */
+    #brush-cursor {
+      position: absolute;
+      left: 0;
+      top: 0;
+      display: none;
+      border-radius: 999px;
+      border: 1.5px solid rgba(255, 255, 255, 0.92);
+      box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.72), inset 0 0 0 1px rgba(15, 23, 42, 0.45);
+      pointer-events: none;
+      transform: translate3d(-9999px, -9999px, 0);
+      z-index: 22;
+    }
+
+    /* 文本标注透明内联编辑器 */
+    #text-editor {
+      position: absolute;
+      left: 0;
+      top: 0;
+      display: none;
+      min-width: 96px;
+      min-height: 28px;
+      max-width: calc(100% - 12px);
+      padding: 3px 6px;
+      margin: 0;
+      border: 1.5px dashed rgba(59, 130, 246, 0.95);
+      border-radius: 4px;
+      background: rgba(15, 23, 42, 0.42);
+      color: #ef4444;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      font-weight: 600;
+      font-size: 20px;
+      line-height: 1.35;
+      outline: none;
+      resize: none;
+      overflow: hidden;
+      white-space: pre;
+      text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+      user-select: text;
+      -webkit-user-select: text;
+      cursor: text;
+      z-index: 35;
     }
 
     /* 左上角缩放 / 透明度半透明胶囊提示 */
     #status-pill {
-      position: fixed;
+      position: absolute;
       left: 8px;
       top: 8px;
       display: inline-flex;
@@ -78,13 +155,13 @@
       transform: translateY(0);
     }
 
-    /* 悬停极简悬浮操作条（移入淡入，移出隐身，不遮挡主体） */
+    /* 顶部悬停极简悬浮操作条（移入淡入，移出隐身，不遮挡主体） */
     #floating-bar {
-      position: fixed;
+      position: absolute;
       top: 8px;
       left: 50%;
       transform: translateX(-50%) translateY(-4px);
-      max-width: calc(100vw - 16px);
+      max-width: calc(100% - 12px);
       display: inline-flex;
       align-items: center;
       gap: 2px;
@@ -101,8 +178,7 @@
       transition: opacity 0.15s ease, transform 0.15s ease;
       z-index: 40;
     }
-    body.hovered:not(.dragging):not(.menu-open) #floating-bar,
-    body:hover:not(.dragging):not(.menu-open) #floating-bar,
+    body.hovered:not(.dragging):not(.menu-open):not(.drawing) #floating-bar,
     #floating-bar:focus-within {
       opacity: 1;
       pointer-events: auto;
@@ -148,24 +224,54 @@
       stroke-linejoin: round;
       flex-shrink: 0;
     }
+    .icon-btn svg .svg-fill {
+      fill: currentColor;
+      stroke: none;
+    }
     .icon-btn:hover:not(:disabled) {
       background: rgba(255, 255, 255, 0.12);
       color: #ffffff;
+    }
+    .icon-btn.active {
+      background: rgba(59, 130, 246, 0.26);
+      border-color: rgba(96, 165, 250, 0.62);
+      color: #93c5fd;
+    }
+    .icon-btn.active:hover:not(:disabled) {
+      background: rgba(59, 130, 246, 0.34);
+      color: #bfdbfe;
     }
     .icon-btn.danger:hover:not(:disabled) {
       background: rgba(239, 68, 68, 0.22);
       color: #fca5a5;
     }
     .icon-btn:disabled {
-      opacity: 0.38;
+      opacity: 0.34;
       cursor: default;
     }
     .icon-btn.loading svg {
       opacity: 0.55;
     }
+    .icon-btn.has-submenu::before {
+      content: "";
+      position: absolute;
+      right: 3px;
+      bottom: 3px;
+      width: 0;
+      height: 0;
+      border-style: solid;
+      border-width: 0 0 4px 4px;
+      border-color: transparent transparent currentColor transparent;
+      opacity: 0.55;
+      pointer-events: none;
+    }
+    .icon-btn.has-submenu.active::before,
+    .icon-btn.has-submenu:hover::before {
+      opacity: 0.92;
+    }
 
     /* 顶部悬浮操作条向下弹出的轻量 Tooltip */
-    .icon-btn[data-tooltip]::after {
+    #floating-bar .icon-btn[data-tooltip]::after {
       content: attr(data-tooltip);
       position: absolute;
       left: 50%;
@@ -186,12 +292,235 @@
       box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
       z-index: 60;
     }
-    .icon-btn[data-tooltip]:hover:not(:disabled)::after {
+    #floating-bar .icon-btn[data-tooltip]:hover:not(:disabled)::after {
       opacity: 1;
       transform: translateX(-50%) translateY(0);
     }
     #floating-bar.compact .icon-btn[data-tooltip]::after {
       display: none;
+    }
+
+    /* 外置底部编辑工具栏与二级属性条（复用截屏浮层深色磨砂胶囊美学） */
+    .edit-floating-bar {
+      position: fixed;
+      left: 0;
+      top: 0;
+      width: max-content;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 5px 7px;
+      border-radius: 10px;
+      background: rgba(18, 22, 30, 0.92);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+      cursor: default;
+      z-index: 45;
+    }
+    .edit-floating-bar.inset-compact {
+      max-width: calc(100vw - 12px);
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .edit-floating-bar.inset-compact::-webkit-scrollbar {
+      display: none;
+    }
+    #edit-toolbar {
+      height: 40px;
+    }
+    #edit-sub-toolbar {
+      gap: 6px;
+      padding: 5px 9px;
+      height: 36px;
+      z-index: 44;
+    }
+    .sub-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .bar-divider {
+      width: 1px;
+      height: 18px;
+      margin: 0 3px;
+      background: rgba(255, 255, 255, 0.14);
+      flex-shrink: 0;
+    }
+    #edit-toolbar .icon-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: 7px;
+    }
+
+    /* 底部编辑栏 Tooltip（按避让方位自适应向上/向下） */
+    .edit-floating-bar .icon-btn[data-tooltip]::after,
+    .edit-floating-bar .sub-tool-btn[data-tooltip]::after {
+      content: attr(data-tooltip);
+      position: absolute;
+      left: 50%;
+      bottom: calc(100% + 7px);
+      transform: translateX(-50%) translateY(3px);
+      padding: 3px 7px;
+      border-radius: 5px;
+      background: rgba(15, 23, 42, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #f8fafc;
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1.25;
+      white-space: nowrap;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.12s ease, transform 0.12s ease;
+      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
+      z-index: 65;
+    }
+    .edit-floating-bar .icon-btn[data-tooltip]:hover:not(:disabled)::after,
+    .edit-floating-bar .sub-tool-btn[data-tooltip]:hover::after {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+    .edit-floating-bar.tooltip-below .icon-btn[data-tooltip]::after,
+    .edit-floating-bar.tooltip-below .sub-tool-btn[data-tooltip]::after {
+      bottom: auto;
+      top: calc(100% + 7px);
+      transform: translateX(-50%) translateY(-3px);
+    }
+    .edit-floating-bar.tooltip-below .icon-btn[data-tooltip]:hover:not(:disabled)::after,
+    .edit-floating-bar.tooltip-below .sub-tool-btn[data-tooltip]:hover::after {
+      transform: translateX(-50%) translateY(0);
+    }
+    .edit-floating-bar.inset-compact .icon-btn[data-tooltip]::after,
+    .edit-floating-bar.inset-compact .sub-tool-btn[data-tooltip]::after {
+      display: none;
+    }
+
+    .sub-tool-btn {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 26px;
+      height: 26px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      color: #cbd5e1;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    .sub-tool-btn svg {
+      width: 15px;
+      height: 15px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.75;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+    }
+    .sub-tool-btn svg .svg-fill {
+      fill: currentColor;
+      stroke: none;
+    }
+    .sub-tool-btn:hover {
+      background: rgba(255, 255, 255, 0.11);
+      color: #ffffff;
+    }
+    .sub-tool-btn.active {
+      background: rgba(59, 130, 246, 0.26);
+      border-color: rgba(96, 165, 250, 0.6);
+      color: #93c5fd;
+    }
+
+    .size-btn {
+      width: 24px;
+      height: 24px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      background: transparent;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .size-btn:hover {
+      background: rgba(255, 255, 255, 0.1);
+    }
+    .size-btn.active {
+      background: rgba(59, 130, 246, 0.24);
+      border-color: rgba(96, 165, 250, 0.55);
+    }
+    .size-dot {
+      display: block;
+      border-radius: 999px;
+      background: #e2e8f0;
+    }
+    .size-dot.s { width: 5px; height: 5px; }
+    .size-dot.m { width: 8px; height: 8px; }
+    .size-dot.l { width: 12px; height: 12px; }
+
+    .color-btn {
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      border: 1.5px solid rgba(255, 255, 255, 0.35);
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: transform 0.12s ease, box-shadow 0.12s ease;
+    }
+    .color-btn:hover {
+      transform: scale(1.12);
+    }
+    .color-btn.active {
+      transform: scale(1.12);
+      border-color: #ffffff;
+      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.9);
+    }
+
+    .mode-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.05);
+      color: #cbd5e1;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+    .mode-pill svg {
+      width: 13px;
+      height: 13px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.75;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+    }
+    .mode-pill:hover {
+      background: rgba(255, 255, 255, 0.12);
+      color: #ffffff;
+    }
+    .mode-pill.active {
+      background: rgba(59, 130, 246, 0.26);
+      border-color: rgba(96, 165, 250, 0.6);
+      color: #ffffff;
     }
 
     /* 右键上下文菜单（防裁剪 + 极小窗口紧凑回退） */
@@ -201,7 +530,7 @@
       top: 0;
       display: none;
       flex-direction: column;
-      min-width: 196px;
+      min-width: 210px;
       max-width: calc(100vw - 12px);
       max-height: calc(100vh - 12px);
       overflow-y: auto;
@@ -219,7 +548,7 @@
       display: flex;
     }
     #context-menu.compact {
-      min-width: 146px;
+      min-width: 152px;
       padding: 4px;
       border-radius: 8px;
     }
@@ -277,6 +606,17 @@
       stroke-linejoin: round;
       flex-shrink: 0;
       opacity: 0.88;
+    }
+    .menu-check {
+      width: 12px;
+      height: 12px;
+      margin-left: 4px;
+      color: #60a5fa;
+      opacity: 0;
+      transition: opacity 0.1s ease;
+    }
+    .menu-item.checked .menu-check {
+      opacity: 1;
     }
     .menu-shortcut {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -339,13 +679,13 @@
       color: #ffffff;
     }
 
-    /* 底部操作反馈 Toast */
+    /* 操作反馈 Toast（位于贴图本体底部内侧，inset 模式自动上移避让） */
     #toast {
-      position: fixed;
+      position: absolute;
       left: 50%;
       bottom: 10px;
       transform: translateX(-50%) translateY(6px);
-      max-width: calc(100vw - 20px);
+      max-width: calc(100% - 20px);
       display: inline-flex;
       align-items: center;
       padding: 6px 12px;
@@ -367,6 +707,12 @@
       transition: opacity 0.16s ease, transform 0.16s ease;
       z-index: 70;
     }
+    body.edit-inset #toast {
+      bottom: 58px;
+    }
+    body.edit-inset.edit-sub-open #toast {
+      bottom: 100px;
+    }
     #toast.visible {
       opacity: 1;
       transform: translateX(-50%) translateY(0);
@@ -379,31 +725,151 @@
 
     .hidden { display: none !important; }
   </style>
+  <script src="ztools://web/platform/screen-capture-annotations.js" defer></script>
   <script src="ztools://web/platform/pinned-image-window.js" defer></script>
 </head>
 <body>
-  <canvas id="canvas"></canvas>
-  <div id="frame-border" aria-hidden="true"></div>
+  <div id="image-stage">
+    <canvas id="canvas"></canvas>
+    <canvas id="annotation-stage"></canvas>
+    <div id="frame-border" aria-hidden="true"></div>
+    <div id="brush-cursor" aria-hidden="true"></div>
+    <textarea id="text-editor" rows="1" spellcheck="false" autocomplete="off"></textarea>
 
-  <div id="status-pill" role="status" aria-live="polite"></div>
+    <div id="status-pill" role="status" aria-live="polite"></div>
 
-  <!-- 悬停极简悬浮操作条 -->
-  <div id="floating-bar" role="toolbar">
-    <button type="button" id="btn-copy" class="icon-btn" aria-label="Copy Image">
-      <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
-    </button>
-    <button type="button" id="btn-ocr" class="icon-btn hidden" aria-label="Extract Text (OCR)">
-      <svg viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"></path><path d="M17 3h2a2 2 0 0 1 2 2v2"></path><path d="M21 17v2a2 2 0 0 1-2 2h-2"></path><path d="M7 21H5a2 2 0 0 1-2-2v-2"></path><path d="M8 9h8"></path><path d="M12 9v7"></path></svg>
-    </button>
-    <button type="button" id="btn-save" class="icon-btn" aria-label="Save As">
-      <svg viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
-    </button>
-    <button type="button" id="btn-reset" class="icon-btn" aria-label="Reset 100%">
-      <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><polyline points="3 3 3 8 8 8"></polyline></svg>
-    </button>
-    <button type="button" id="btn-close" class="icon-btn danger" aria-label="Close">
-      <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
-    </button>
+    <!-- 顶部悬停极简悬浮操作条 -->
+    <div id="floating-bar" role="toolbar">
+      <button type="button" id="btn-copy" class="icon-btn" aria-label="Copy Image">
+        <svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+      </button>
+      <button type="button" id="btn-ocr" class="icon-btn hidden" aria-label="Extract Text (OCR)">
+        <svg viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"></path><path d="M17 3h2a2 2 0 0 1 2 2v2"></path><path d="M21 17v2a2 2 0 0 1-2 2h-2"></path><path d="M7 21H5a2 2 0 0 1-2-2v-2"></path><path d="M8 9h8"></path><path d="M12 9v7"></path></svg>
+      </button>
+      <button type="button" id="btn-save" class="icon-btn" aria-label="Save As">
+        <svg viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path><polyline points="17 21 17 13 7 13 7 21"></polyline><polyline points="7 3 7 8 15 8"></polyline></svg>
+      </button>
+      <button type="button" id="btn-edit-toggle" class="icon-btn" aria-pressed="false" aria-label="Show Edit Toolbar">
+        <svg viewBox="0 0 24 24"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
+      </button>
+      <button type="button" id="btn-reset" class="icon-btn" aria-label="Reset 100%">
+        <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><polyline points="3 3 3 8 8 8"></polyline></svg>
+      </button>
+      <button type="button" id="btn-close" class="icon-btn danger" aria-label="Close">
+        <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+      </button>
+    </div>
+
+    <div id="toast" role="status" aria-live="polite"></div>
+  </div>
+
+  <!-- 外置底部编辑工具栏（7 组标注工具 + 撤销/重做） -->
+  <div id="edit-toolbar" class="edit-floating-bar hidden" role="toolbar">
+    <div id="edit-tool-group" class="sub-group">
+      <button type="button" class="icon-btn has-submenu" data-tool-group="shape" aria-label="Shape">
+        <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"></rect></svg>
+      </button>
+      <button type="button" class="icon-btn has-submenu" data-tool-group="line" aria-label="Line &amp; Arrow">
+        <svg viewBox="0 0 24 24"><line x1="5" y1="19" x2="18" y2="6"></line><polyline points="10 6 18 6 18 14"></polyline></svg>
+      </button>
+      <button type="button" class="icon-btn has-submenu" data-tool-group="pen" aria-label="Pen">
+        <svg viewBox="0 0 24 24"><path d="M16.8 3.6a2.1 2.1 0 0 1 3 3L8.5 17.9 4 19.5l1.6-4.5L16.8 3.6z"></path></svg>
+      </button>
+      <button type="button" class="icon-btn has-submenu" data-tool-group="mosaic" aria-label="Mosaic">
+        <svg viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6"></rect><rect x="14" y="4" width="6" height="6"></rect><rect x="9" y="9" width="6" height="6"></rect><rect x="4" y="14" width="6" height="6"></rect><rect x="14" y="14" width="6" height="6"></rect></svg>
+      </button>
+      <button type="button" class="icon-btn" data-tool-group="text" aria-label="Text">
+        <svg viewBox="0 0 24 24"><polyline points="5 7 5 5 19 5 19 7"></polyline><line x1="12" y1="5" x2="12" y2="19"></line><line x1="9" y1="19" x2="15" y2="19"></line></svg>
+      </button>
+      <button type="button" class="icon-btn" data-tool-group="step" aria-label="Step">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"></circle><path d="M10.5 9.5L12 8v8"></path><line x1="10.2" y1="16" x2="13.8" y2="16"></line></svg>
+      </button>
+      <button type="button" class="icon-btn" data-tool-group="eraser" aria-label="Eraser">
+        <svg viewBox="0 0 24 24"><path d="M20 20H7L3 16a2 2 0 0 1 0-2.8l9.6-9.6a2 2 0 0 1 2.8 0l5.2 5.2a2 2 0 0 1 0 2.8L13 19.2"></path><line x1="9.5" y1="8.5" x2="16.5" y2="15.5"></line></svg>
+      </button>
+    </div>
+
+    <div class="bar-divider"></div>
+
+    <div id="edit-history-group" class="sub-group">
+      <button type="button" id="btn-undo" class="icon-btn" disabled aria-label="Undo">
+        <svg viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"></polyline><path d="M20 20v-7a4 4 0 0 0-4-4H4"></path></svg>
+      </button>
+      <button type="button" id="btn-redo" class="icon-btn" disabled aria-label="Redo">
+        <svg viewBox="0 0 24 24"><polyline points="15 14 20 9 15 4"></polyline><path d="M4 20v-7a4 4 0 0 1 4-4h12"></path></svg>
+      </button>
+    </div>
+  </div>
+
+  <!-- 外置二级属性条 -->
+  <div id="edit-sub-toolbar" class="edit-floating-bar hidden" role="group">
+    <div id="sub-variant-group" class="sub-group hidden">
+      <button type="button" class="sub-tool-btn active" data-group="shape" data-variant="rect" aria-label="Rectangle">
+        <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"></rect></svg>
+      </button>
+      <button type="button" class="sub-tool-btn" data-group="shape" data-variant="ellipse" aria-label="Ellipse">
+        <svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="8.5" ry="6.5"></ellipse></svg>
+      </button>
+
+      <button type="button" class="sub-tool-btn active" data-group="line" data-variant="arrow" aria-label="Arrow">
+        <svg viewBox="0 0 24 24"><line x1="5" y1="19" x2="18" y2="6"></line><polyline points="10 6 18 6 18 14"></polyline></svg>
+      </button>
+      <button type="button" class="sub-tool-btn" data-group="line" data-variant="tapered-arrow" aria-label="Tapered Arrow">
+        <svg viewBox="0 0 24 24"><path class="svg-fill" d="M4.2 19.8L12.6 9.3L9.4 6.6L19.8 4.2L17.4 14.6L14.7 11.4Z"></path></svg>
+      </button>
+      <button type="button" class="sub-tool-btn" data-group="line" data-variant="line" aria-label="Line">
+        <svg viewBox="0 0 24 24"><line x1="5" y1="19" x2="19" y2="5"></line></svg>
+      </button>
+      <button type="button" class="sub-tool-btn" data-group="line" data-variant="dashed-line" aria-label="Dashed Line">
+        <svg viewBox="0 0 24 24"><line x1="5" y1="19" x2="19" y2="5" stroke-dasharray="3.8 3.2"></line></svg>
+      </button>
+
+      <button type="button" class="sub-tool-btn active" data-group="pen" data-variant="brush" aria-label="Brush">
+        <svg viewBox="0 0 24 24"><path d="M16.8 3.6a2.1 2.1 0 0 1 3 3L8.5 17.9 4 19.5l1.6-4.5L16.8 3.6z"></path></svg>
+      </button>
+      <button type="button" class="sub-tool-btn" data-group="pen" data-variant="highlighter" aria-label="Highlighter">
+        <svg viewBox="0 0 24 24"><path d="M9 11l-6 6v3h9l3-3"></path><path d="M22 12l-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"></path></svg>
+      </button>
+    </div>
+
+    <div id="sub-div-variant" class="bar-divider hidden"></div>
+
+    <div id="sub-mosaic-group" class="sub-group hidden">
+      <button type="button" class="mode-pill active" data-mosaic="mosaic">马赛克</button>
+      <button type="button" class="mode-pill" data-mosaic="blur">模糊</button>
+    </div>
+
+    <div id="sub-div-mosaic-shape" class="bar-divider hidden"></div>
+
+    <div id="sub-mosaic-shape-group" class="sub-group hidden">
+      <button type="button" class="mode-pill active" data-mosaic-shape="rect">
+        <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1.5" stroke-dasharray="3 2"></rect></svg>
+        <span data-label="rect">框选</span>
+      </button>
+      <button type="button" class="mode-pill" data-mosaic-shape="brush">
+        <svg viewBox="0 0 24 24"><path d="M16.8 3.6a2.1 2.1 0 0 1 3 3L8.5 17.9 4 19.5l1.6-4.5L16.8 3.6z"></path></svg>
+        <span data-label="brush">涂抹</span>
+      </button>
+    </div>
+
+    <div id="sub-div-size" class="bar-divider hidden"></div>
+
+    <div id="sub-size-group" class="sub-group">
+      <button type="button" class="size-btn" data-size="s" aria-label="Small"><span class="size-dot s"></span></button>
+      <button type="button" class="size-btn active" data-size="m" aria-label="Medium"><span class="size-dot m"></span></button>
+      <button type="button" class="size-btn" data-size="l" aria-label="Large"><span class="size-dot l"></span></button>
+    </div>
+
+    <div id="sub-div-color" class="bar-divider"></div>
+
+    <div id="sub-color-group" class="sub-group"></div>
+
+    <div id="sub-div-mode" class="bar-divider hidden"></div>
+
+    <div id="sub-fill-group" class="sub-group hidden">
+      <button type="button" class="mode-pill active" data-fill="stroke">描边</button>
+      <button type="button" class="mode-pill" data-fill="fill">填充</button>
+    </div>
   </div>
 
   <!-- 右键上下文菜单 -->
@@ -428,6 +894,17 @@
         <span data-i18n="menuSave">另存为</span>
       </span>
       <span class="menu-shortcut" data-shortcut="save">Ctrl+S</span>
+    </button>
+
+    <div class="menu-divider"></div>
+
+    <button type="button" id="menu-edit-toggle" class="menu-item" data-action="toggle-edit-toolbar" role="menuitemcheckbox" aria-checked="false">
+      <span class="menu-item-main">
+        <svg viewBox="0 0 24 24"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path></svg>
+        <span data-i18n="menuEditToolbar">显示编辑工具栏</span>
+        <svg class="menu-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+      </span>
+      <span class="menu-shortcut" data-shortcut="edit">Ctrl+E</span>
     </button>
 
     <div class="menu-divider"></div>
@@ -464,7 +941,5 @@
       </span>
     </button>
   </div>
-
-  <div id="toast" role="status" aria-live="polite"></div>
 </body>
 </html>

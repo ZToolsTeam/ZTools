@@ -105,6 +105,16 @@ export function buildSidecar(name, sourceDir, options = {}) {
   }
 
   assertPeMachine(exePath, PE_MACHINE_X64)
+  if (name === 'ztools-indexer' && process.platform === 'win32') {
+    console.log('[build-sidecars] Running ztools-indexer.exe --service-self-test...')
+    const selfTestRes = run(exePath, ['--service-self-test'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      shell: false,
+      timeout: 30000
+    })
+    assertCommandSucceeded(selfTestRes, 'ztools-indexer --service-self-test failed')
+  }
   const sha256 = createHash('sha256').update(fs.readFileSync(exePath)).digest('hex')
   console.log(`[build-sidecars] Successfully built ${name}.exe (${sha256.slice(0, 12)}...)`)
   return { name, exePath, sha256 }
@@ -177,6 +187,13 @@ function getWindowsSidecarSpecs() {
     'file_scanner.hpp',
     'flat_trie.hpp',
     'index_cache.hpp',
+    'indexer_engine.hpp',
+    'usn_watcher.hpp',
+    'win_service.hpp',
+    'win_service.cpp',
+    'win_service_bridge.hpp',
+    'win_service_bridge.cpp',
+    'indexer.rc',
     'pinyin.hpp',
     'pinyin_table.hpp',
     'query_engine.hpp'
@@ -193,7 +210,8 @@ function getWindowsSidecarSpecs() {
     'ddc_handler.hpp',
     'selection_gesture_handler.hpp',
     'icon_handler.hpp',
-    'window_target_handler.hpp'
+    'window_target_handler.hpp',
+    'screen_capture_handler.hpp'
   ]
     .map(file => path.join(winHelperDir, file))
     .concat(sharedRpc)

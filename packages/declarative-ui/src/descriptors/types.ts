@@ -122,6 +122,8 @@ export interface ListItemProps extends BaseProps {
   icon?: IconResolvable;
   accessories?: ListItemAccessory[];
   keywords?: string[];
+  /** 标记该导航/筛选项当前处于已选中激活态（在行前置显示选中标志，支持多选同时高亮） */
+  active?: boolean;
   checkable?: boolean;
   checked?: boolean | "indeterminate";
   onCheckChange?: (checked: boolean) => void;
@@ -131,12 +133,35 @@ export interface ListItemProps extends BaseProps {
   detail?: ViewDescriptor | any;
 }
 
+export interface ListSectionAction {
+  id: string;
+  title: string;
+  /** 可选紧凑可见文字（与 icon 同时提供时以微徽章形态并排展示，如「清除 2」） */
+  label?: string;
+  icon?: IconResolvable;
+  /** 语义强调态（如分组存在生效筛选时的常驻取消选中按钮） */
+  active?: boolean;
+  disabled?: boolean;
+  onAction: () => void | Promise<void>;
+}
+
 export interface ListSectionProps extends BaseProps {
+  id?: string;
   title?: string;
   subtitle?: string;
   checkable?: boolean;
   checked?: boolean | "indeterminate";
   onCheckChange?: (checked?: any) => void;
+  collapsible?: boolean;
+  collapsed?: boolean;
+  onCollapseChange?: (collapsed: boolean) => void;
+  reorderable?: boolean;
+  canMoveUp?: boolean;
+  canMoveDown?: boolean;
+  onMoveUp?: () => void;
+  onMoveDown?: () => void;
+  headerActions?: ListSectionAction[];
+  keepWhenEmpty?: boolean;
   children?: any;
 }
 
@@ -335,6 +360,7 @@ export interface ListProps extends BaseProps {
   isShowingDetail?: boolean;
   selectedItemId?: string;
   onSelectionChange?: (id: string | null) => void;
+  onSectionReorder?: (fromSectionId: string, toSectionId: string, position: "before" | "after") => void;
   searchBarAccessory?: ViewDescriptor | any;
   header?: ViewDescriptor[] | any;
   metricGrid?: ViewDescriptor | MetricGridProps | any;
@@ -403,6 +429,8 @@ export interface FormTextFieldProps extends BaseProps {
   info?: string;
   autoFocus?: boolean;
   monospace?: boolean;
+  /** 可选右侧并排辅助动作按钮（如「选择文件夹」「浏览文件」） */
+  action?: WorkbenchFieldAction;
 }
 
 export interface FormTextAreaProps extends BaseProps {

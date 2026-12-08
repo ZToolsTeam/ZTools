@@ -304,107 +304,240 @@
         >
           <div
             v-for="(sec, sIdx) in sections"
-            :key="sIdx"
-            class="space-y-0.5"
+            :key="sec.id ?? sIdx"
+            :data-decl-section-id="sec.id || undefined"
+            class="decl-section space-y-0.5 relative"
+            :class="{
+              'is-section-dragging': Boolean(sec.id && draggingSectionId === sec.id),
+              'is-drop-before': Boolean(sec.id && dropTargetSection?.id === sec.id && dropTargetSection?.position === 'before'),
+              'is-drop-after': Boolean(sec.id && dropTargetSection?.id === sec.id && dropTargetSection?.position === 'after')
+            }"
             :role="sec.title ? 'group' : undefined"
             :aria-label="sec.title ? cleanUiText(sec.title) : undefined"
+            @dragover="handleSectionDragOver(sec, $event)"
+            @dragleave="handleSectionDragLeave(sec, $event)"
+            @drop="handleSectionDrop(sec, $event)"
           >
-            <!-- 分组标题：11px 弱化纯文字，不加背景与边框 -->
+            <!-- 分组标题：11px 弱化纯文字，不加背景与边框；支持折叠、手柄拖拽与右侧轻量操作 -->
             <div
-              v-if="sec.title"
+              v-if="sec.title || sec.collapsible || sec.checkable || sec.headerActions.length > 0 || sec.onMoveUp || sec.onMoveDown"
               class="decl-section-title px-2.5 pt-1 pb-0.5 text-[length:var(--rc-fs-caption)] font-medium text-[var(--rc-text-muted)] flex items-center justify-between gap-2"
+              :class="{
+                'is-collapsible cursor-pointer': sec.collapsible
+              }"
+              @click="sec.collapsible && toggleSectionCollapse(sec)"
             >
-              <div class="flex items-center gap-2 min-w-0">
-                <DeclCheckbox
-                  v-if="sec.checkable"
-                  :checked="sec.checked"
-                  :aria-label="t('declarative.list.selectAllSection', { title: cleanUiText(sec.title) })"
-                  @change="value => sec.onCheckChange && sec.onCheckChange(value)"
-                />
-                <span class="truncate">{{ cleanUiText(sec.title) }}</span>
+              <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                <span
+                  v-if="sec.reorderable && sec.id"
+                  data-decl-section-drag-handle
+                  draggable="true"
+                  class="decl-section-drag-handle inline-flex items-center justify-center flex-shrink-0"
+                  :title="t('declarative.list.dragToReorderSection')"
+                  :aria-label="t('declarative.list.dragToReorderSection')"
+                  @click.stop
+                  @dragstart="handleSectionDragStart(sec, $event)"
+                  @dragend="clearSectionDragState"
+                >
+                  <svg class="w-3 h-3" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+                    <circle cx="4" cy="2.5" r="0.9" />
+                    <circle cx="8" cy="2.5" r="0.9" />
+                    <circle cx="4" cy="6" r="0.9" />
+                    <circle cx="8" cy="6" r="0.9" />
+                    <circle cx="4" cy="9.5" r="0.9" />
+                    <circle cx="8" cy="9.5" r="0.9" />
+                  </svg>
+                </span>
+                <span v-if="sec.checkable" class="inline-flex items-center flex-shrink-0" @click.stop>
+                  <DeclCheckbox
+                    :checked="sec.checked"
+                    :aria-label="t('declarative.list.selectAllSection', { title: cleanUiText(sec.title) })"
+                    @change="value => sec.onCheckChange && sec.onCheckChange(value)"
+                  />
+                </span>
+                <button
+                  v-if="sec.collapsible"
+                  type="button"
+                  data-decl-section-toggle
+                  :aria-expanded="sec.collapsed ? 'false' : 'true'"
+                  :title="sec.collapsed ? t('declarative.list.expandSection') : t('declarative.list.collapseSection')"
+                  class="decl-section-toggle-btn inline-flex items-center gap-1 min-w-0 text-left bg-transparent border-0 p-0 text-inherit font-inherit cursor-pointer"
+                  @click.stop="toggleSectionCollapse(sec)"
+                >
+                  <svg
+                    class="w-3 h-3 flex-shrink-0 transition-transform duration-150"
+                    :class="sec.collapsed ? '' : 'rotate-90'"
+                    viewBox="0 0 12 12"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M4.5 2.5L8 6L4.5 9.5" />
+                  </svg>
+                  <span v-if="sec.title" class="truncate">{{ cleanUiText(sec.title) }}</span>
+                </button>
+                <span v-else-if="sec.title" class="truncate">{{ cleanUiText(sec.title) }}</span>
               </div>
+
               <span
                 v-if="sec.subtitle"
                 class="text-[length:var(--rc-fs-caption)] tabular-nums text-[var(--rc-text-faint)] truncate max-w-[45%]"
                 :title="cleanUiText(sec.subtitle)"
               >{{ cleanUiText(sec.subtitle) }}</span>
-            </div>
 
-            <!-- Items 遍历 -->
-            <div
-              v-for="(item, iIdx) in sec.items"
-              :key="item.props?.id ?? item.key ?? `${sIdx}-${iIdx}`"
-              :ref="el => registerItemEl(item, el)"
-              role="option"
-              :aria-selected="selectedItem === item ? 'true' : 'false'"
-              class="decl-row flex items-center justify-between pl-2 pr-2.5 py-2 rounded-[var(--rc-radius-md)] text-sm cursor-pointer transition-colors duration-100"
-              :class="{
-                'is-selected': selectedItem === item,
-                'is-dim': selectedItem === item && hasNavPane && !isNavPaneActive
-              }"
-              @mousedown="keepSearchFocus"
-              @click="selectItem(item, true)"
-              @dblclick="emit('trigger-primary', item)"
-              @contextmenu.prevent="handleContextMenu(item, $event)"
-            >
-              <!-- 左侧选中标记（与悬浮条一致的小方块）、复选框、图标与文本 -->
-              <div class="flex items-center gap-2 min-w-0 flex-1 overflow-hidden pr-2">
-                <span class="decl-row-marker mr-1" aria-hidden="true"></span>
-                <DeclCheckbox
-                  v-if="item.props?.checkable"
-                  :checked="item.props?.checked ?? false"
-                  :aria-label="t('declarative.list.checkItem', { title: displayText(item.props?.title) })"
-                  @change="toggleItemCheck(item)"
-                />
-                <DeclarativeIcon
-                  v-if="item.props?.icon"
-                  :icon="item.props.icon"
-                  :size="15"
-                  :class="selectedItem === item ? 'text-[var(--rc-text-primary)]' : 'text-[var(--rc-text-muted)]'"
-                />
-                <div class="flex flex-col justify-center min-w-0 flex-1 overflow-hidden">
-                  <span
-                    class="truncate font-medium text-[var(--rc-text-primary)] leading-snug text-[length:var(--rc-fs-body)]"
-                    :title="displayText(item.props?.title)"
-                  >{{ displayText(item.props?.title) }}</span>
-                  <span
-                    v-if="item.props?.subtitle"
-                    class="text-[length:var(--rc-fs-caption)] text-[var(--rc-text-muted)] truncate leading-tight"
-                    :title="displayText(item.props.subtitle)"
+              <div
+                v-if="sec.headerActions.length > 0 || sec.onMoveUp || sec.onMoveDown"
+                class="flex items-center gap-1 flex-shrink-0"
+              >
+                <!-- 分组头自定义轻量操作按钮（最多 2 个；带 active 态的取消选中按钮在折叠后仍常驻醒目提醒） -->
+                <button
+                  v-for="act in sec.headerActions"
+                  :key="act.id || act.title"
+                  type="button"
+                  :data-decl-section-action="act.id"
+                  :data-decl-section-action-active="act.active ? 'true' : undefined"
+                  :disabled="Boolean(act.disabled)"
+                  :title="cleanUiText(act.title)"
+                  :aria-label="cleanUiText(act.title)"
+                  class="decl-section-action-btn flex-shrink-0"
+                  :class="{
+                    'is-icon-only': Boolean(act.icon) && !act.label,
+                    'is-active': Boolean(act.active)
+                  }"
+                  @click.stop="runSectionHeaderAction(act)"
+                >
+                  <DeclarativeIcon v-if="act.icon" :icon="act.icon" :size="12" />
+                  <span v-if="act.label" class="truncate max-w-[72px]">{{ cleanUiText(act.label) }}</span>
+                  <span v-else-if="!act.icon" class="truncate max-w-[64px]">{{ cleanUiText(act.title) }}</span>
+                </button>
+
+                <!-- 分组上移 / 下移小图标按钮（Hover / focus-visible 显现） -->
+                <div
+                  v-if="sec.onMoveUp || sec.onMoveDown"
+                  class="flex items-center gap-0.5 flex-shrink-0"
+                >
+                  <button
+                    type="button"
+                    data-decl-section-move="up"
+                    :disabled="sec.canMoveUp === false || !sec.onMoveUp"
+                    :title="t('declarative.list.moveSectionUp')"
+                    :aria-label="t('declarative.list.moveSectionUp')"
+                    class="decl-section-move-btn"
+                    @click.stop="moveSection(sec, 'up')"
                   >
-                    {{ displayText(item.props.subtitle) }}
-                  </span>
+                    <svg class="w-3 h-3" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M2.5 7.5L6 4L9.5 7.5" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    data-decl-section-move="down"
+                    :disabled="sec.canMoveDown === false || !sec.onMoveDown"
+                    :title="t('declarative.list.moveSectionDown')"
+                    :aria-label="t('declarative.list.moveSectionDown')"
+                    class="decl-section-move-btn"
+                    @click.stop="moveSection(sec, 'down')"
+                  >
+                    <svg class="w-3 h-3" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M2.5 4.5L6 8L9.5 4.5" />
+                    </svg>
+                  </button>
                 </div>
               </div>
-
-              <!-- 右侧 Accessories：与右栏明细共用同一组件 -->
-              <div v-if="item.props?.accessories?.length" class="flex items-center gap-1.5 flex-shrink-0 max-w-[45%] overflow-hidden">
-                <ListAccessory v-for="(acc, aIdx) in item.props.accessories" :key="aIdx" :accessory="acc" />
-              </div>
-
-              <!-- 行尾更多操作按钮（Hover / 选中态显现，小白零门槛触发就地动作面板） -->
-              <button
-                v-if="hasRowActions(item)"
-                type="button"
-                data-decl-row-more
-                class="decl-row-more-btn flex-shrink-0 ml-1"
-                :title="rowMoreTitle"
-                :aria-label="rowMoreTitle"
-                @mousedown.stop.prevent
-                @click.stop="handleRowMoreClick(item, $event)"
-              >
-                <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <circle cx="3" cy="8" r="1.25" />
-                  <circle cx="8" cy="8" r="1.25" />
-                  <circle cx="13" cy="8" r="1.25" />
-                </svg>
-              </button>
             </div>
+
+            <!-- Items 遍历（折叠时隐藏，不进入键盘序列） -->
+            <template v-if="!sec.collapsed">
+              <div
+                v-for="(item, iIdx) in sec.items"
+                :key="item.props?.id ?? item.key ?? `${sIdx}-${iIdx}`"
+                :ref="el => registerItemEl(item, el)"
+                role="option"
+                :aria-selected="selectedItem === item ? 'true' : 'false'"
+                :data-decl-row-active="item.props?.active ? 'true' : undefined"
+                class="decl-row flex items-center justify-between pl-2 pr-2.5 py-2 rounded-[var(--rc-radius-md)] text-sm cursor-pointer transition-colors duration-100"
+                :class="{
+                  'is-selected': selectedItem === item,
+                  'is-active': Boolean(item.props?.active),
+                  'is-dim': selectedItem === item && hasNavPane && !isNavPaneActive
+                }"
+                @mousedown="keepSearchFocus"
+                @click="selectItem(item, true)"
+                @dblclick="emit('trigger-primary', item)"
+                @contextmenu.prevent="handleContextMenu(item, $event)"
+              >
+                <!-- 左侧选中标记（与悬浮条一致的小方块）、激活态前置勾选徽标、复选框、图标与文本 -->
+                <div class="flex items-center gap-2 min-w-0 flex-1 overflow-hidden pr-2">
+                  <span class="decl-row-marker mr-1" aria-hidden="true"></span>
+                  <span
+                    v-if="item.props?.active"
+                    data-decl-active-badge
+                    class="decl-row-active-badge flex-shrink-0"
+                    aria-hidden="true"
+                  >
+                    <svg class="w-2.5 h-2.5" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M2.5 6.2L5 8.7L9.5 3.5" />
+                    </svg>
+                  </span>
+                  <DeclCheckbox
+                    v-if="item.props?.checkable"
+                    :checked="item.props?.checked ?? false"
+                    :aria-label="t('declarative.list.checkItem', { title: displayText(item.props?.title) })"
+                    @change="toggleItemCheck(item)"
+                  />
+                  <DeclarativeIcon
+                    v-if="item.props?.icon"
+                    :icon="item.props.icon"
+                    :size="15"
+                    :class="selectedItem === item ? 'text-[var(--rc-text-primary)]' : 'text-[var(--rc-text-muted)]'"
+                  />
+                  <div class="flex flex-col justify-center min-w-0 flex-1 overflow-hidden">
+                    <span
+                      class="truncate font-medium text-[var(--rc-text-primary)] leading-snug text-[length:var(--rc-fs-body)]"
+                      :title="displayText(item.props?.title)"
+                    >{{ displayText(item.props?.title) }}</span>
+                    <span
+                      v-if="item.props?.subtitle"
+                      class="text-[length:var(--rc-fs-caption)] text-[var(--rc-text-muted)] truncate leading-tight"
+                      :title="displayText(item.props.subtitle)"
+                    >
+                      {{ displayText(item.props.subtitle) }}
+                    </span>
+                  </div>
+                </div>
+
+                <!-- 右侧 Accessories：与右栏明细共用同一组件 -->
+                <div v-if="item.props?.accessories?.length" class="flex items-center gap-1.5 flex-shrink-0 max-w-[45%] overflow-hidden">
+                  <ListAccessory v-for="(acc, aIdx) in item.props.accessories" :key="aIdx" :accessory="acc" />
+                </div>
+
+                <!-- 行尾更多操作按钮（Hover / 选中态显现，小白零门槛触发就地动作面板） -->
+                <button
+                  v-if="hasRowActions(item)"
+                  type="button"
+                  data-decl-row-more
+                  class="decl-row-more-btn flex-shrink-0 ml-1"
+                  :title="rowMoreTitle"
+                  :aria-label="rowMoreTitle"
+                  @mousedown.stop.prevent
+                  @click.stop="handleRowMoreClick(item, $event)"
+                >
+                  <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                    <circle cx="3" cy="8" r="1.25" />
+                    <circle cx="8" cy="8" r="1.25" />
+                    <circle cx="13" cy="8" r="1.25" />
+                  </svg>
+                </button>
+              </div>
+            </template>
           </div>
 
           <!-- 插件用 List.EmptyView 声明了空状态时用它的图标、标题和说明；加载中仍先显示转圈，不下结论 -->
           <DeclEmptyState
-            v-if="flatItems.length === 0"
+            v-if="flatItems.length === 0 && sections.length === 0"
             class="decl-list-empty"
             compact
             :loading="Boolean(descriptor.props?.isLoading)"
@@ -661,6 +794,125 @@ let pendingResetToFirst = false;
 // 最近一次已应用的受控 selectedItemId（只在插件改变它时生效，不和用户的方向键选择抢）
 let lastAppliedSelectedItemId = null;
 
+// 分组拖拽排序状态
+const draggingSectionId = ref(null);
+const dropTargetSection = ref(null);
+
+function clearSectionDragState() {
+  draggingSectionId.value = null;
+  dropTargetSection.value = null;
+}
+
+function readDragSectionId(e) {
+  try {
+    const raw = e?.dataTransfer?.getData?.("text/plain");
+    return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveDropPosition(e) {
+  const current = e?.currentTarget;
+  let rect = current && typeof current.getBoundingClientRect === "function" ? current.getBoundingClientRect() : null;
+  if ((!rect || rect.height === 0) && e?.target && typeof e.target.getBoundingClientRect === "function") {
+    const targetRect = e.target.getBoundingClientRect();
+    if (targetRect && targetRect.height > 0) rect = targetRect;
+  }
+  if (!rect) return "after";
+  const midY = rect.top + rect.height / 2;
+  return typeof e?.clientY === "number" && e.clientY < midY ? "before" : "after";
+}
+
+function handleSectionDragStart(sec, e) {
+  if (!sec?.reorderable || !sec.id) return;
+  draggingSectionId.value = sec.id;
+  if (e?.dataTransfer) {
+    e.dataTransfer.effectAllowed = "move";
+    try {
+      e.dataTransfer.setData("text/plain", sec.id);
+    } catch {
+      // 测试环境或只读 dataTransfer 场景下已由 draggingSectionId 持有来源 ID
+    }
+    const headerEl = e.currentTarget?.closest?.(".decl-section-title");
+    if (headerEl && typeof e.dataTransfer.setDragImage === "function") {
+      try {
+        e.dataTransfer.setDragImage(headerEl, 12, 12);
+      } catch {
+        // 忽略测试环境 setDragImage 异常
+      }
+    }
+  }
+}
+
+function handleSectionDragOver(sec, e) {
+  if (!sec?.reorderable || !sec.id) return;
+  const fromId = draggingSectionId.value || readDragSectionId(e);
+  if (!fromId || fromId === sec.id) return;
+  e.preventDefault();
+  if (e?.dataTransfer) {
+    e.dataTransfer.dropEffect = "move";
+  }
+  dropTargetSection.value = {
+    id: sec.id,
+    position: resolveDropPosition(e)
+  };
+}
+
+function handleSectionDragLeave(sec, e) {
+  if (!sec?.id || dropTargetSection.value?.id !== sec.id) return;
+  const current = e?.currentTarget;
+  const related = e?.relatedTarget;
+  if (current && related && typeof current.contains === "function" && current.contains(related)) {
+    return;
+  }
+  dropTargetSection.value = null;
+}
+
+function handleSectionDrop(sec, e) {
+  if (!sec?.reorderable || !sec.id) return;
+  e.preventDefault();
+  const fromId = draggingSectionId.value || readDragSectionId(e);
+  const position =
+    dropTargetSection.value?.id === sec.id
+      ? dropTargetSection.value.position
+      : resolveDropPosition(e);
+  clearSectionDragState();
+  if (!fromId || fromId === sec.id) return;
+  if (typeof props.descriptor.props?.onSectionReorder === "function") {
+    props.descriptor.props.onSectionReorder(fromId, sec.id, position);
+  }
+}
+
+function toggleSectionCollapse(sec) {
+  if (!sec?.collapsible) return;
+  if (typeof sec.onCollapseChange === "function") {
+    sec.onCollapseChange(!sec.collapsed);
+  }
+}
+
+function moveSection(sec, direction) {
+  if (!sec) return;
+  if (direction === "up") {
+    if (sec.canMoveUp === false || typeof sec.onMoveUp !== "function") return;
+    sec.onMoveUp();
+  } else if (direction === "down") {
+    if (sec.canMoveDown === false || typeof sec.onMoveDown !== "function") return;
+    sec.onMoveDown();
+  }
+}
+
+/** 分组头轻量操作按钮：等待插件回调，失败交给视图如实提示 */
+async function runSectionHeaderAction(act) {
+  if (!act || act.disabled || typeof act.onAction !== "function") return;
+  try {
+    await act.onAction();
+  } catch (err) {
+    console.error("[ListRenderer] 分组头动作执行失败:", err);
+    emit("action-error", err);
+  }
+}
+
 // 解析 children 中的 Section 或 Item
 const sections = computed(() => {
   const children = props.descriptor.children || [];
@@ -669,22 +921,45 @@ const sections = computed(() => {
   for (const child of children) {
     if (child.type === "List.Section") {
       const items = (child.children || []).filter(c => c.type === "List.Item");
-      // 过滤空分组，避免列表顶部裸露「分组 (0)」标题
-      if (items.length === 0) continue;
+      const keepWhenEmpty = Boolean(child.props?.keepWhenEmpty);
+      const collapsible = Boolean(child.props?.collapsible);
+      const collapsed = Boolean(child.props?.collapsed);
+      // 过滤空分组，避免列表顶部裸露「分组 (0)」标题；显式声明保留空分组或处于折叠态时保留
+      if (items.length === 0 && !keepWhenEmpty && !(collapsible && collapsed)) continue;
+      const rawId = child.props?.id;
+      const id = rawId !== undefined && rawId !== null && String(rawId) !== "" ? String(rawId) : undefined;
+      const rawHeaderActions = Array.isArray(child.props?.headerActions) ? child.props.headerActions : [];
       list.push({
+        id,
         title: child.props?.title,
         subtitle: child.props?.subtitle,
         checkable: Boolean(child.props?.checkable),
         checked: child.props?.checked ?? false,
         onCheckChange: child.props?.onCheckChange,
+        collapsible,
+        collapsed,
+        onCollapseChange: typeof child.props?.onCollapseChange === "function" ? child.props.onCollapseChange : undefined,
+        reorderable: Boolean(child.props?.reorderable),
+        canMoveUp: child.props?.canMoveUp,
+        canMoveDown: child.props?.canMoveDown,
+        onMoveUp: typeof child.props?.onMoveUp === "function" ? child.props.onMoveUp : undefined,
+        onMoveDown: typeof child.props?.onMoveDown === "function" ? child.props.onMoveDown : undefined,
+        headerActions: rawHeaderActions.filter(a => a && typeof a === "object").slice(0, 2),
+        keepWhenEmpty,
         items
       });
     } else if (child.type === "List.Item") {
       list.push({
+        id: undefined,
         title: null,
         subtitle: null,
         checkable: false,
         checked: false,
+        collapsible: false,
+        collapsed: false,
+        reorderable: false,
+        headerActions: [],
+        keepWhenEmpty: false,
         items: [child]
       });
     }
@@ -705,6 +980,7 @@ function toggleItemCheck(item) {
 const flatItems = computed(() => {
   const result = [];
   for (const sec of sections.value) {
+    if (sec.collapsed) continue;
     for (const item of sec.items) {
       result.push(item);
     }
@@ -1708,6 +1984,22 @@ defineExpose({
   color: var(--rc-text-primary);
 }
 
+.decl-row.is-active:not(.is-selected) {
+  background: color-mix(in srgb, var(--rc-accent) 7%, transparent);
+  color: var(--rc-text-primary);
+}
+
+.decl-row-active-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--rc-accent) 16%, transparent);
+  color: var(--rc-accent);
+}
+
 /* 选中标记：与悬浮条 .launcher-marker 相同的小方块与间距（距行左边 8px、到右侧内容 12px），未选中时透明占位 */
 .decl-row-marker {
   width: 6px;
@@ -1726,6 +2018,134 @@ defineExpose({
 .decl-row.is-selected.is-dim .decl-row-marker {
   background: var(--rc-border-highlight);
   box-shadow: none;
+}
+
+/* 分组头交互：折叠箭头、拖拽指示线、自定义轻量按钮与上下移按钮 */
+.decl-section.is-section-dragging {
+  opacity: 0.55;
+}
+
+.decl-section.is-drop-before::before,
+.decl-section.is-drop-after::after {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--rc-accent);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.decl-section.is-drop-before::before {
+  top: -2px;
+}
+
+.decl-section.is-drop-after::after {
+  bottom: -2px;
+}
+
+.decl-section-title.is-collapsible:hover {
+  color: var(--rc-text-secondary);
+}
+
+.decl-section-drag-handle {
+  width: 16px;
+  height: 20px;
+  border-radius: var(--rc-radius-sm);
+  color: var(--rc-text-faint);
+  opacity: 0.6;
+  cursor: grab;
+  transition: opacity 120ms ease, color 120ms ease, background-color 120ms ease;
+}
+
+.decl-section-drag-handle:hover {
+  opacity: 1;
+  color: var(--rc-text-primary);
+  background: var(--rc-surface-hover);
+}
+
+.decl-section-drag-handle:active {
+  cursor: grabbing;
+}
+
+.decl-section-toggle-btn:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: 2px;
+  border-radius: var(--rc-radius-sm);
+}
+
+.decl-section-action-btn,
+.decl-section-move-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: var(--rc-radius-sm);
+  border: 0;
+  background: transparent;
+  color: var(--rc-text-muted);
+  font-size: var(--rc-fs-caption);
+  line-height: 1;
+  cursor: pointer;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.decl-section-action-btn.is-active {
+  background: color-mix(in srgb, var(--rc-accent) 12%, transparent);
+  color: var(--rc-accent);
+  border: 1px solid color-mix(in srgb, var(--rc-accent) 30%, transparent);
+  font-weight: 500;
+}
+
+.decl-section-action-btn.is-active:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--rc-accent) 20%, transparent);
+  color: var(--rc-accent);
+}
+
+.decl-section-action-btn.is-icon-only,
+.decl-section-move-btn {
+  width: 20px;
+  padding: 0;
+}
+
+.decl-section-move-btn {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.decl-section-title:hover .decl-section-move-btn:not(:disabled),
+.decl-section-title:focus-within .decl-section-move-btn:not(:disabled),
+.decl-section-move-btn:focus-visible:not(:disabled) {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.decl-section-title:hover .decl-section-move-btn:disabled,
+.decl-section-title:focus-within .decl-section-move-btn:disabled {
+  opacity: 0.32;
+  pointer-events: auto;
+  cursor: not-allowed;
+}
+
+.decl-section-action-btn:hover:not(:disabled),
+.decl-section-move-btn:hover:not(:disabled) {
+  background: var(--rc-surface-active);
+  color: var(--rc-text-primary);
+}
+
+.decl-section-action-btn:focus-visible,
+.decl-section-move-btn:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: 1px;
+}
+
+.decl-section-action-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 .no-scrollbar {

@@ -90,6 +90,7 @@
         :actions="activeActions"
         @submit="handleFormSubmit"
         @trigger-action="executeAction"
+        @action-error="onActionError"
       />
 
       <!-- 空状态 -->

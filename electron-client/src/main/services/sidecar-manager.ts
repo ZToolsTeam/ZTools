@@ -1,5 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import readline from 'node:readline'
+import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
 import crypto from 'node:crypto'
@@ -26,8 +27,22 @@ import {
 } from '../platform/macos/window-controller.js'
 import { expandSnippetMacros } from './snippets-service.js'
 import { getResolvedLocale, ZTOOLS_LOCALE_ENV_KEY } from '../i18n/index.js'
+import {
+  INDEXER_BRIDGE_EXIT_SECURITY_FAILED,
+  INDEXER_BRIDGE_EXIT_SERVICE_UNAVAILABLE,
+  IndexerServiceClient,
+  StderrRingBuffer,
+  type IndexerServiceState
+} from './indexer-service-client.js'
+
+export {
+  INDEXER_BRIDGE_EXIT_SECURITY_FAILED,
+  INDEXER_BRIDGE_EXIT_SERVICE_UNAVAILABLE,
+  type IndexerServiceState
+}
 
 export type SidecarState = 'stopped' | 'starting' | 'running' | 'restarting' | 'degraded'
+export type IndexerMode = 'service' | 'sidecar' | 'degraded'
 
 export interface JsonRpcRequest {
   jsonrpc: '2.0'
@@ -201,7 +216,12 @@ export interface SidecarProcessOptions {
   fallbackBinaryName?: string | undefined
   args?: string[] | undefined
   cwd?: string | undefined
+  handshakeTimeoutMs?: number | undefined
+  startupRetryDelaysMs?: readonly number[] | undefined
   heartbeatIntervalMs?: number | undefined
+  heartbeatTimeoutMs?: number | undefined
+  heartbeatFailureThreshold?: number | undefined
+  degradedCooldownMs?: number | undefined
   maxRestartsWithinWindow?: number | undefined
   restartWindowMs?: number | undefined
   resolveContext?: SidecarBinaryResolveContext | undefined
@@ -212,7 +232,7 @@ export interface SidecarStopOutcome {
   name: string
   previousState: SidecarState
   pid: number | null
-  exitMethod: 'none' | 'already-exited' | 'rpc-shutdown' | 'sigterm' | 'taskkill'
+  exitMethod: 'none' | 'already-exited' | 'rpc-shutdown' | 'stdin-eof' | 'sigterm' | 'taskkill'
   forced: boolean
   error?: string
 }
@@ -222,16 +242,74 @@ export interface SidecarManagerStopReport {
   indexer: SidecarStopOutcome
 }
 
-function isControlledRegularFile(filePath: string): boolean {
+export interface SidecarProcessStatus {
+  state: SidecarState
+  pid: number | null
+  activeBinary: string | null
+  usingFallback: boolean
+  fallbackReason: string | null
+  restarts: number
+  lastError: string | null
+  lastStderr: string
+  degradedAt: number | null
+}
+
+export interface IndexerSidecarStatus extends SidecarProcessStatus {
+  mode: IndexerMode
+  serviceState: IndexerServiceState
+  servicePid: number | null
+  binaryPath: string | null
+}
+
+export interface IndexerRebuildOptions {
+  targetPath?: string | undefined
+  scanner?: 'auto' | 'usn' | 'directory' | undefined
+  cachePath?: string | undefined
+}
+
+export interface IndexerRebuildResult {
+  success: boolean
+  recovered: boolean
+  mode: IndexerMode
+  state: SidecarState
+  serviceState: IndexerServiceState
+  totalIndexed: number
+  indexedDrives: string[]
+  scannerUsed: string
+  elapsedMs: number
+  lastError: string | null
+}
+
+/**
+ * 校验目标文件是否为受控目录内的普通非符号链接文件：
+ * - 先经 lstatSync 确认目标本身为普通文件且非符号链接；
+ * - 再对比文件自身 realpathSync 与受控根目录 realpathSync 的包含关系，
+ *   兼容 Windows 大小写、8.3 短路径及盘符挂载点/祖先目录链接，同时阻断子路径符号链接逃逸。
+ */
+export function isControlledRegularFile(filePath: string, allowedRoot?: string): boolean {
   try {
     const stats = fs.lstatSync(filePath)
     if (!stats.isFile() || stats.isSymbolicLink()) return false
-    const canonical = path.resolve(fs.realpathSync(filePath))
-    const requested = path.resolve(filePath)
-    return process.platform === 'win32'
-      ? canonical.toLowerCase() === requested.toLowerCase()
-      : canonical === requested
-  } catch {
+
+    const canonicalFile = path.resolve(fs.realpathSync(filePath))
+    const rootToCheck = allowedRoot ?? path.dirname(filePath)
+    const canonicalRoot = path.resolve(fs.realpathSync(rootToCheck))
+
+    const isWin = process.platform === 'win32'
+    const normalizedFile = isWin ? canonicalFile.toLowerCase() : canonicalFile
+    const normalizedRoot = isWin ? canonicalRoot.toLowerCase() : canonicalRoot
+    const rootPrefix = normalizedRoot.endsWith(path.sep) ? normalizedRoot : `${normalizedRoot}${path.sep}`
+
+    if (!normalizedFile.startsWith(rootPrefix)) {
+      return false
+    }
+    const relative = path.relative(normalizedRoot, normalizedFile)
+    return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative)
+  } catch (err) {
+    // 路径不存在、无权限或断链统一按不可信拒绝
+    if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false
+    }
     return false
   }
 }
@@ -270,12 +348,13 @@ export function resolveSidecarBinaryPath(
     if (typeof resourcesPath !== 'string' || resourcesPath.length === 0) {
       return null
     }
+    const allowedRoot = path.join(resourcesPath, 'native')
     const packagedCandidates = [
-      path.join(resourcesPath, 'native', binName),
-      ...platformDirs.map((dir) => path.join(resourcesPath, 'native', dir, 'bin', binName))
+      path.join(allowedRoot, binName),
+      ...platformDirs.map((dir) => path.join(allowedRoot, dir, 'bin', binName))
     ]
     for (const candidate of packagedCandidates) {
-      if (isControlledRegularFile(candidate)) {
+      if (isControlledRegularFile(candidate, allowedRoot)) {
         return candidate
       }
     }
@@ -399,11 +478,21 @@ function forceKillProcessTree(pid: number): boolean {
   }
 }
 
+function isBinaryMissingError(err: unknown): boolean {
+  if (err && typeof err === 'object' && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+    return true
+  }
+  const message = formatSidecarError(err)
+  return message.includes('Binary not found') || message.includes('ENOENT')
+}
+
 export class ManagedSidecarProcess {
   public state: SidecarState = 'stopped'
   public child: ChildProcess | null = null
   public pid: number | null = null
   public lastError: string | null = null
+  public lastStderr = ''
+  public degradedAt: number | null = null
   public activeBinary: string | null = null
   public usingFallback = false
   public fallbackReason: string | null = null
@@ -416,21 +505,79 @@ export class ManagedSidecarProcess {
     timer: NodeJS.Timeout
   }>()
 
+  private stderrRing = new StderrRingBuffer(4096)
   private heartbeatTimer: NodeJS.Timeout | null = null
+  private heartbeatInFlight = false
+  private consecutiveHeartbeatFailures = 0
   private restartTimer: NodeJS.Timeout | null = null
   private handshakeTimer: NodeJS.Timeout | null = null
+  private retryTimer: NodeJS.Timeout | null = null
   private restartTimestamps: number[] = []
   private intentionallyStopped = false
   private rl: readline.Interface | null = null
   private abortPendingSpawn: ((err: Error) => void) | null = null
   private startPromise: Promise<void> | null = null
   private stopPromise: Promise<SidecarStopOutcome> | null = null
+  private recoveryPromise: Promise<boolean> | null = null
 
   constructor(public readonly options: SidecarProcessOptions) {}
 
+  public canRecoverFromDegraded(now = Date.now()): boolean {
+    if (this.intentionallyStopped) return false
+    if (this.state !== 'degraded' || this.degradedAt === null) return false
+    const cooldownMs = this.options.degradedCooldownMs ?? 60_000
+    return now - this.degradedAt >= cooldownMs
+  }
+
+  public async tryRecoverFromDegraded(force = false): Promise<boolean> {
+    if (this.intentionallyStopped) return false
+    if (this.state === 'running') return true
+    if (this.recoveryPromise) return this.recoveryPromise
+    if (!force && !this.canRecoverFromDegraded()) return false
+
+    this.recoveryPromise = (async () => {
+      // 打破永久 degraded 死锁：重置重启窗口与连续心跳失败计数后重新拉起
+      this.restartTimestamps = []
+      this.consecutiveHeartbeatFailures = 0
+      this.degradedAt = null
+      await this.start()
+      if (this.state === 'running' && !this.intentionallyStopped) {
+        this.options.onRestarted?.()
+        return true
+      }
+      return false
+    })().finally(() => {
+      this.recoveryPromise = null
+    })
+    return this.recoveryPromise
+  }
+
+  public async probeHealth(): Promise<boolean> {
+    if (this.state !== 'running') return false
+    const timeoutMs = this.options.heartbeatTimeoutMs ?? 5000
+    try {
+      await this.sendRequest('ping', {}, timeoutMs)
+      this.consecutiveHeartbeatFailures = 0
+      return true
+    } catch (err) {
+      console.warn(`[Sidecar:${this.options.name}] 唤醒健康探测失败:`, formatSidecarError(err))
+      this.consecutiveHeartbeatFailures += 1
+      const threshold = Math.max(1, this.options.heartbeatFailureThreshold ?? 3)
+      if (this.consecutiveHeartbeatFailures >= threshold) {
+        this.lastError = this.appendStderrHint(
+          `Heartbeat probe failed ${this.consecutiveHeartbeatFailures} consecutive times: ${formatSidecarError(err)}`
+        )
+        this.handleUnexpectedExit()
+      }
+      return false
+    }
+  }
+
   public async start(): Promise<void> {
     if (this.stopPromise) {
-      await this.stopPromise.catch(() => undefined)
+      await this.stopPromise.catch((err) => {
+        console.warn(`[Sidecar:${this.options.name}] 等待前一次停机完成时出现异常:`, formatSidecarError(err))
+      })
     }
     if (this.startPromise) {
       return this.startPromise
@@ -443,13 +590,71 @@ export class ManagedSidecarProcess {
     return this.startPromise
   }
 
+  private appendStderrHint(message: string): string {
+    const snippet = this.stderrRing.snippet()
+    return snippet && !message.includes('stderr:') ? `${message} | stderr: ${snippet}` : message
+  }
+
+  private markDegraded(errorMessage: string | null): void {
+    this.state = 'degraded'
+    this.degradedAt = Date.now()
+    this.activeBinary = null
+    this.lastError = errorMessage ? this.appendStderrHint(errorMessage) : null
+  }
+
+  private sleepCancellable(delayMs: number): Promise<void> {
+    if (delayMs <= 0 || this.intentionallyStopped) return Promise.resolve()
+    return new Promise((resolve, reject) => {
+      const abort = (err: Error): void => {
+        if (this.retryTimer) {
+          clearTimeout(this.retryTimer)
+          this.retryTimer = null
+        }
+        this.abortPendingSpawn = null
+        reject(err)
+      }
+      this.abortPendingSpawn = abort
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null
+        if (this.abortPendingSpawn === abort) {
+          this.abortPendingSpawn = null
+        }
+        resolve()
+      }, delayMs)
+    })
+  }
+
+  private async spawnProcessWithRetry(executablePath: string, binaryLabel: string): Promise<void> {
+    const retryDelays = this.options.startupRetryDelaysMs ?? [500, 1500]
+    let attempt = 0
+    while (true) {
+      try {
+        await this.spawnProcess(executablePath, binaryLabel)
+        return
+      } catch (err) {
+        if (this.intentionallyStopped || isBinaryMissingError(err) || attempt >= retryDelays.length) {
+          throw err
+        }
+        const delayMs = retryDelays[attempt]!
+        attempt += 1
+        console.warn(
+          `[Sidecar:${this.options.name}] 启动/握手失败，将在 ${delayMs}ms 后执行第 ${attempt}/${retryDelays.length} 次指数退避重试:`,
+          this.appendStderrHint(formatSidecarError(err))
+        )
+        await this.sleepCancellable(delayMs)
+      }
+    }
+  }
+
   private async performStart(): Promise<void> {
     this.intentionallyStopped = false
     this.state = 'starting'
     this.lastError = null
+    this.degradedAt = null
     this.activeBinary = null
     this.usingFallback = false
     this.fallbackReason = null
+    this.consecutiveHeartbeatFailures = 0
 
     const resolveContext = this.options.resolveContext
     const platform = resolveContext?.platform ?? process.platform
@@ -476,10 +681,10 @@ export class ManagedSidecarProcess {
       primaryFailureReason = `untrusted-install-location: ${binaryPath}`
     } else if (binaryPath) {
       try {
-        await this.spawnProcess(binaryPath, this.options.binaryName)
+        await this.spawnProcessWithRetry(binaryPath, this.options.binaryName)
         return
       } catch (err) {
-        primaryFailureReason = formatSidecarError(err)
+        primaryFailureReason = this.appendStderrHint(formatSidecarError(err))
       }
     } else {
       primaryFailureReason = `Binary not found: ${this.options.binaryName}`
@@ -487,30 +692,32 @@ export class ManagedSidecarProcess {
 
     if (this.intentionallyStopped) {
       this.state = 'stopped'
+      this.degradedAt = null
       return
     }
 
     // 主二进制缺失、不可信任或启动失败时尝试回退二进制，回退成功后清除陈旧 lastError 并保留降级原因
     if (this.options.fallbackBinaryName && fallbackPath && fallbackPath !== binaryPath) {
       try {
-        await this.spawnProcess(fallbackPath, this.options.fallbackBinaryName)
+        await this.spawnProcessWithRetry(fallbackPath, this.options.fallbackBinaryName)
         this.usingFallback = true
         this.fallbackReason = primaryFailureReason
         this.lastError = null
         return
       } catch (fallbackErr) {
-        this.state = 'degraded'
-        this.activeBinary = null
+        if (this.intentionallyStopped) {
+          this.state = 'stopped'
+          this.degradedAt = null
+          return
+        }
         this.usingFallback = false
         this.fallbackReason = primaryFailureReason
-        this.lastError = formatSidecarError(fallbackErr)
+        this.markDegraded(formatSidecarError(fallbackErr))
         return
       }
     }
 
-    this.state = 'degraded'
-    this.activeBinary = null
-    this.lastError = primaryFailureReason
+    this.markDegraded(primaryFailureReason)
   }
 
   private resolveBinaryPath(name: string): string | null {
@@ -528,7 +735,19 @@ export class ManagedSidecarProcess {
       this.rl = null
     }
     if (!child.killed && !hasProcessExited(child)) {
-      child.kill('SIGTERM')
+      const oldPid = child.pid ?? this.pid
+      try {
+        child.kill('SIGTERM')
+      } catch (err) {
+        console.warn(`[Sidecar:${this.options.name}] 清理失败子进程 SIGTERM 异常:`, formatSidecarError(err))
+      }
+      if (oldPid) {
+        void waitForChildExit(child, 300).then((exited) => {
+          if (!exited && !hasProcessExited(child)) {
+            forceKillProcessTree(oldPid)
+          }
+        })
+      }
     }
     this.child = null
     this.pid = null
@@ -539,6 +758,10 @@ export class ManagedSidecarProcess {
     if (this.intentionallyStopped) {
       return Promise.reject(new Error('Sidecar stopped during startup'))
     }
+    const handshakeTimeoutMs = this.options.handshakeTimeoutMs ?? 8000
+    this.stderrRing.clear()
+    this.lastStderr = ''
+
     return new Promise((resolve, reject) => {
       let settled = false
       const settleError = (err: unknown): void => {
@@ -577,9 +800,23 @@ export class ManagedSidecarProcess {
         this.child = child
         this.pid = child.pid ?? null
 
+        // 持续消费 stderr 并保留最近 4KB 环形缓冲，消除 Windows 匿名管道写满死锁与排障盲区
+        if (child.stderr) {
+          child.stderr.on('data', (chunk: Buffer | string) => {
+            if (this.child !== child) return
+            this.lastStderr = this.stderrRing.append(chunk)
+          })
+          child.stderr.on('error', (err) => {
+            if (this.child === child && !this.intentionallyStopped) {
+              this.lastError = this.appendStderrHint(err.message)
+            }
+          })
+        }
+
         child.on('error', (err) => {
           if (this.child !== child) return
-          this.lastError = err.message
+          const detail = this.appendStderrHint(err.message)
+          this.lastError = detail
           if (!settled) {
             this.cleanupSpawnResources(child)
             settleError(err)
@@ -591,9 +828,12 @@ export class ManagedSidecarProcess {
         child.on('exit', (code, signal) => {
           if (this.child !== child) return
           if (!settled) {
-            // 启动与握手尚未完成前的退出交回 performStart() 做回退或 degraded 收敛，不调度后台重连定时器
+            // 启动与握手尚未完成前的退出交回 performStart() 做重试/回退或 degraded 收敛，不调度后台重连定时器
+            const detail = this.appendStderrHint(
+              `Sidecar exited prematurely with code ${code}, signal ${signal}`
+            )
             this.cleanupSpawnResources(child)
-            settleError(new Error(`Sidecar exited prematurely with code ${code}, signal ${signal}`))
+            settleError(new Error(detail))
             return
           }
           this.handleExit(code, signal)
@@ -606,7 +846,7 @@ export class ManagedSidecarProcess {
         // 避免侧车瞬时退出后 stdin 写入触发未捕获 EPIPE / 流销毁异常
         child.stdin.on('error', (err) => {
           if (this.child === child && !this.intentionallyStopped) {
-            this.lastError = err.message
+            this.lastError = this.appendStderrHint(err.message)
           }
         })
 
@@ -615,7 +855,7 @@ export class ManagedSidecarProcess {
           this.handleRpcLine(line)
         })
 
-        // Verify with initial handshake & ping
+        // 初始握手与 ping 探测（放宽冷启动超时至 8000ms，防止冷盘或高负载时误判超时）
         if (this.handshakeTimer) {
           clearTimeout(this.handshakeTimer)
           this.handshakeTimer = null
@@ -627,19 +867,23 @@ export class ManagedSidecarProcess {
             return
           }
           try {
-            await this.sendRequest('handshake', { token: sessionToken }, 3000)
-            await this.sendRequest('ping', {}, 3000)
+            await this.sendRequest('handshake', { token: sessionToken }, handshakeTimeoutMs)
+            await this.sendRequest('ping', {}, handshakeTimeoutMs)
             if (this.child !== child || this.intentionallyStopped) {
               throw new Error('Sidecar stopped during handshake')
             }
             this.state = 'running'
+            this.degradedAt = null
             this.activeBinary = binaryLabel
             this.lastError = null
+            this.consecutiveHeartbeatFailures = 0
             this.startHeartbeat()
             settleSuccess()
           } catch (handshakeErr) {
+            const detail = this.appendStderrHint(formatSidecarError(handshakeErr))
+            this.lastError = detail
             this.cleanupSpawnResources(child)
-            settleError(handshakeErr)
+            settleError(new Error(detail))
           }
         }, 100)
       } catch (err) {
@@ -675,6 +919,10 @@ export class ManagedSidecarProcess {
       clearTimeout(this.handshakeTimer)
       this.handshakeTimer = null
     }
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = null
+    }
     if (this.restartTimer) {
       clearTimeout(this.restartTimer)
       this.restartTimer = null
@@ -693,9 +941,12 @@ export class ManagedSidecarProcess {
         let exitedGracefully = false
         if (!hadPendingHandshake) {
           try {
-            await this.sendRequest('shutdown', {}, 1000).catch(() => undefined)
-          } catch {
+            await this.sendRequest('shutdown', {}, 1000).catch((err) => {
+              console.warn(`[Sidecar:${this.options.name}] 停机 shutdown RPC 未返回:`, formatSidecarError(err))
+            })
+          } catch (err) {
             // 忽略停机 RPC 错误，继续走宽限等待与强杀兜底
+            console.warn(`[Sidecar:${this.options.name}] 停机 shutdown RPC 抛出异常:`, formatSidecarError(err))
           }
           exitedGracefully = await waitForChildExit(child, 400)
         }
@@ -733,6 +984,8 @@ export class ManagedSidecarProcess {
     }
 
     this.state = 'stopped'
+    this.degradedAt = null
+    this.consecutiveHeartbeatFailures = 0
     this.pid = null
     this.activeBinary = null
     pendingSpawnAbort?.(new Error('Sidecar stopped during startup'))
@@ -807,7 +1060,7 @@ export class ManagedSidecarProcess {
     }
   }
 
-  private handleExit(_code: number | null, _signal: NodeJS.Signals | null) {
+  private handleExit(code: number | null, signal: NodeJS.Signals | null) {
     this.stopHeartbeat()
     if (this.handshakeTimer) {
       clearTimeout(this.handshakeTimer)
@@ -823,9 +1076,14 @@ export class ManagedSidecarProcess {
 
     if (this.intentionallyStopped) {
       this.state = 'stopped'
+      this.degradedAt = null
       return
     }
 
+    this.lastError = this.appendStderrHint(
+      `Sidecar exited unexpectedly with code ${code}, signal ${signal}`
+    )
+    console.warn(`[Sidecar:${this.options.name}] 进程异常退出:`, this.lastError)
     this.handleUnexpectedExit()
   }
 
@@ -845,8 +1103,9 @@ export class ManagedSidecarProcess {
       if (!oldChild.killed && !hasProcessExited(oldChild)) {
         try {
           oldChild.kill('SIGTERM')
-        } catch {
-          // 忽略 SIGTERM 发送异常，交由进程树强杀兜底
+        } catch (err) {
+          // 记录 SIGTERM 发送异常，交由进程树强杀兜底
+          console.warn(`[Sidecar:${this.options.name}] 发送 SIGTERM 异常:`, formatSidecarError(err))
         }
         // SIGTERM 若未能在短窗内结束子进程，则强杀整棵进程树防止孤儿残留
         if (oldPid) {
@@ -872,8 +1131,11 @@ export class ManagedSidecarProcess {
     this.restartCount++
 
     if (this.restartTimestamps.length > maxRestarts) {
-      console.warn(`[Sidecar:${this.options.name}] Max restarts exceeded (${maxRestarts} within ${windowMs}ms). Degrading.`)
-      this.state = 'degraded'
+      console.warn(
+        `[Sidecar:${this.options.name}] Max restarts exceeded (${maxRestarts} within ${windowMs}ms). Degrading.`,
+        this.lastStderr ? { lastStderr: this.stderrRing.snippet() } : undefined
+      )
+      this.markDegraded(this.lastError ?? `Max restarts exceeded (${maxRestarts} within ${windowMs}ms)`)
       return
     }
 
@@ -901,15 +1163,35 @@ export class ManagedSidecarProcess {
   private startHeartbeat() {
     this.stopHeartbeat()
     const interval = this.options.heartbeatIntervalMs || 15000
-    this.heartbeatTimer = setInterval(async () => {
-      if (this.state === 'running') {
-        try {
-          await this.sendRequest('ping', {}, 3000)
-        } catch (err) {
-          console.warn(`[Sidecar:${this.options.name}] Heartbeat failed:`, err)
-          this.handleUnexpectedExit()
-        }
+    const pingTimeoutMs = this.options.heartbeatTimeoutMs ?? 5000
+    const failureThreshold = Math.max(1, this.options.heartbeatFailureThreshold ?? 3)
+
+    this.heartbeatTimer = setInterval(() => {
+      if (this.state !== 'running' || this.heartbeatInFlight || this.intentionallyStopped) {
+        return
       }
+      this.heartbeatInFlight = true
+      void this.sendRequest('ping', {}, pingTimeoutMs)
+        .then(() => {
+          this.consecutiveHeartbeatFailures = 0
+        })
+        .catch((err) => {
+          if (this.state !== 'running' || this.intentionallyStopped) return
+          this.consecutiveHeartbeatFailures += 1
+          console.warn(
+            `[Sidecar:${this.options.name}] Heartbeat failed (${this.consecutiveHeartbeatFailures}/${failureThreshold}):`,
+            formatSidecarError(err)
+          )
+          if (this.consecutiveHeartbeatFailures >= failureThreshold) {
+            this.lastError = this.appendStderrHint(
+              `Heartbeat failed ${this.consecutiveHeartbeatFailures} consecutive times: ${formatSidecarError(err)}`
+            )
+            this.handleUnexpectedExit()
+          }
+        })
+        .finally(() => {
+          this.heartbeatInFlight = false
+        })
     }, interval)
   }
 
@@ -918,6 +1200,7 @@ export class ManagedSidecarProcess {
       clearInterval(this.heartbeatTimer)
       this.heartbeatTimer = null
     }
+    this.heartbeatInFlight = false
   }
 
   private clearPendingRequests(err: Error) {
@@ -931,11 +1214,62 @@ export class ManagedSidecarProcess {
 
 export interface SidecarManagerOptions {
   resolveContext?: SidecarBinaryResolveContext | undefined
+  /** Windows 下是否优先探测并连接独立索引服务桥（默认 win32 启用） */
+  enableIndexerServiceBridge?: boolean | undefined
+  /** 覆盖服务桥参数（默认 ['--service-bridge', '--timeout-ms=5000']，便于测试注入脚本） */
+  indexerServiceBridgeArgs?: readonly string[] | undefined
+  /** 覆盖本地索引侧车启动参数（便于测试注入脚本） */
+  indexerSidecarArgs?: string[] | undefined
+  /** 冷启动握手与服务桥就绪超时（默认 8000ms） */
+  handshakeTimeoutMs?: number | undefined
+  /** 首次启动/握手失败指数退避重试间隔（默认 [500, 1500]） */
+  startupRetryDelaysMs?: readonly number[] | undefined
+  /** 心跳间隔（默认 15000ms） */
+  heartbeatIntervalMs?: number | undefined
+  /** 单次心跳 ping 超时（默认 5000ms） */
+  heartbeatTimeoutMs?: number | undefined
+  /** 连续心跳失败触发强杀重启的阈值（默认 3） */
+  heartbeatFailureThreshold?: number | undefined
+  /** degraded 状态懒恢复冷却时长（默认 60000ms） */
+  degradedCooldownMs?: number | undefined
+  /** 窗口内最大重启/重连次数（默认 5） */
+  maxRestartsWithinWindow?: number | undefined
+  /** 重启/重连统计窗口时长（默认 60000ms） */
+  restartWindowMs?: number | undefined
+  /** 服务桥断连重连基础退避延迟（默认 500ms） */
+  reconnectBaseDelayMs?: number | undefined
+}
+
+function mapServiceStateToSidecarState(serviceState: IndexerServiceState): SidecarState {
+  switch (serviceState) {
+    case 'connected':
+      return 'running'
+    case 'connecting':
+      return 'starting'
+    case 'reconnecting':
+      return 'restarting'
+    case 'degraded':
+    case 'security-blocked':
+      return 'degraded'
+    default:
+      return 'stopped'
+  }
 }
 
 export class SidecarManager {
+  private readonly options: SidecarManagerOptions
   private uiaccessProcess: ManagedSidecarProcess
   private indexerProcess: ManagedSidecarProcess
+  private indexerServiceClient: IndexerServiceClient
+
+  private indexerMode: IndexerMode = 'degraded'
+  private indexerSecurityBlocked = false
+  private indexerFallbackReason: string | null = null
+  private indexerLastError: string | null = null
+  private indexerDegradedAt: number | null = null
+  private indexerBinaryPath: string | null = null
+  private indexerRecoveryPromise: Promise<boolean> | null = null
+  private intentionallyStopped = false
 
   // In-memory fallback dataset for degraded indexer mode
   private fallbackFiles: FileRecord[] = []
@@ -943,26 +1277,89 @@ export class SidecarManager {
   private lastIndexRequest: { targetPath: string; scanner: 'auto' | 'usn' | 'directory'; cachePath?: string | undefined } | null = null
 
   constructor(options: SidecarManagerOptions = {}) {
+    this.options = options
+    const platform = options.resolveContext?.platform ?? process.platform
+
     this.uiaccessProcess = new ManagedSidecarProcess({
       name: 'ztools-uiaccess',
       binaryName: 'ztools-uiaccess',
       fallbackBinaryName: 'ztools-uiaccess-standard',
-      heartbeatIntervalMs: 15000,
+      handshakeTimeoutMs: options.handshakeTimeoutMs,
+      startupRetryDelaysMs: options.startupRetryDelaysMs,
+      heartbeatIntervalMs: options.heartbeatIntervalMs ?? 15000,
+      heartbeatTimeoutMs: options.heartbeatTimeoutMs ?? 5000,
+      heartbeatFailureThreshold: options.heartbeatFailureThreshold ?? 3,
+      degradedCooldownMs: options.degradedCooldownMs ?? 60000,
+      maxRestartsWithinWindow: options.maxRestartsWithinWindow,
+      restartWindowMs: options.restartWindowMs,
       resolveContext: options.resolveContext
     })
 
     this.indexerProcess = new ManagedSidecarProcess({
       name: 'ztools-indexer',
       binaryName: 'ztools-indexer',
-      heartbeatIntervalMs: 15000,
+      args: options.indexerSidecarArgs,
+      handshakeTimeoutMs: options.handshakeTimeoutMs,
+      startupRetryDelaysMs: options.startupRetryDelaysMs,
+      heartbeatIntervalMs: options.heartbeatIntervalMs ?? 15000,
+      heartbeatTimeoutMs: options.heartbeatTimeoutMs ?? 5000,
+      heartbeatFailureThreshold: options.heartbeatFailureThreshold ?? 3,
+      degradedCooldownMs: options.degradedCooldownMs ?? 60000,
+      maxRestartsWithinWindow: options.maxRestartsWithinWindow,
+      restartWindowMs: options.restartWindowMs,
       resolveContext: options.resolveContext,
       onRestarted: () => {
+        if (this.indexerMode !== 'service') {
+          this.indexerMode = 'sidecar'
+          this.indexerDegradedAt = null
+          this.indexerLastError = null
+        }
         // 索引侧车异常重启后内存索引已清空，自动按上次范围重建索引避免陷入永久空索引降级
         const req = this.lastIndexRequest
         if (req) {
           void this.indexPath(req.targetPath, req.scanner, req.cachePath).catch((err) => {
             console.warn('[SidecarManager] Auto re-index after crash recovery failed:', err)
           })
+        }
+      }
+    })
+
+    this.indexerServiceClient = new IndexerServiceClient({
+      resolveBinaryPath: () => resolveSidecarBinaryPath('ztools-indexer', options.resolveContext),
+      platform,
+      bridgeArgs: options.indexerServiceBridgeArgs,
+      readyTimeoutMs: options.handshakeTimeoutMs ?? 8000,
+      heartbeatIntervalMs: options.heartbeatIntervalMs ?? 15000,
+      heartbeatTimeoutMs: options.heartbeatTimeoutMs ?? 5000,
+      heartbeatFailureThreshold: options.heartbeatFailureThreshold ?? 3,
+      maxReconnectsWithinWindow: options.maxRestartsWithinWindow ?? 5,
+      reconnectWindowMs: options.restartWindowMs ?? 60000,
+      reconnectBaseDelayMs: options.reconnectBaseDelayMs ?? 500,
+      degradedCooldownMs: options.degradedCooldownMs ?? 60000,
+      onSecurityFailure: (reason) => {
+        this.indexerSecurityBlocked = true
+        this.indexerMode = 'degraded'
+        this.indexerDegradedAt = Date.now()
+        this.indexerLastError = reason
+      },
+      onFallbackRequired: (reason) => {
+        if (this.intentionallyStopped || this.indexerSecurityBlocked) return
+        console.info('[SidecarManager] 索引服务运行期不可用，自动切换至本地侧车模式:', reason)
+        this.indexerFallbackReason = reason
+        void this.startLocalIndexerSidecar().catch((err) => {
+          console.warn('[SidecarManager] 切换至本地索引侧车失败:', formatSidecarError(err))
+        })
+      },
+      onStateChanged: (nextState) => {
+        if (nextState === 'connected') {
+          this.indexerMode = 'service'
+          this.indexerSecurityBlocked = false
+          this.indexerDegradedAt = null
+          this.indexerLastError = null
+        } else if (nextState === 'degraded' && this.indexerMode === 'service') {
+          this.indexerMode = 'degraded'
+          this.indexerDegradedAt = this.indexerServiceClient.degradedAt ?? Date.now()
+          this.indexerLastError = this.indexerServiceClient.lastError
         }
       }
     })
@@ -976,11 +1373,75 @@ export class SidecarManager {
     this.fallbackFiles = [...files]
   }
 
+  private shouldUseServiceBridge(): boolean {
+    const platform = this.options.resolveContext?.platform ?? process.platform
+    if (platform !== 'win32') return false
+    return this.options.enableIndexerServiceBridge !== false
+  }
+
+  private async startLocalIndexerSidecar(): Promise<void> {
+    await this.indexerProcess.start()
+    if (this.intentionallyStopped) return
+    if (this.indexerProcess.state === 'running') {
+      this.indexerMode = 'sidecar'
+      this.indexerDegradedAt = null
+      this.indexerLastError = null
+    } else {
+      this.indexerMode = 'degraded'
+      this.indexerDegradedAt = this.indexerProcess.degradedAt ?? Date.now()
+      this.indexerLastError = this.indexerProcess.lastError
+    }
+  }
+
+  private async startIndexer(): Promise<void> {
+    this.intentionallyStopped = false
+    this.indexerBinaryPath = resolveSidecarBinaryPath('ztools-indexer', this.options.resolveContext)
+
+    if (this.shouldUseServiceBridge() && this.indexerBinaryPath) {
+      const bridgeResult = await this.indexerServiceClient.connect()
+      if (this.intentionallyStopped) return
+
+      if (bridgeResult.connected) {
+        this.indexerMode = 'service'
+        this.indexerSecurityBlocked = false
+        this.indexerFallbackReason = null
+        this.indexerDegradedAt = null
+        this.indexerLastError = null
+        return
+      }
+
+      if (bridgeResult.outcome === 'security-failed') {
+        // 退出码 20：SCM 服务端身份核验失败，严格 Fail-Fast，严禁静默当作普通未安装降级
+        this.indexerMode = 'degraded'
+        this.indexerSecurityBlocked = true
+        this.indexerDegradedAt = this.indexerServiceClient.degradedAt ?? Date.now()
+        this.indexerLastError = bridgeResult.reason
+        console.error(
+          '[SidecarManager] [SECURITY] 索引服务 SCM 身份核验失败（退出码 20），已阻断连接并保留高优先级安全告警:',
+          bridgeResult.reason
+        )
+        return
+      }
+
+      if (bridgeResult.outcome === 'service-unavailable') {
+        // 退出码 10：服务未安装或普通用户无 SERVICE_START 权限，无感降级到本地侧车模式
+        this.indexerFallbackReason = bridgeResult.reason
+        console.info('[SidecarManager] Windows 索引服务不可用（退出码 10），自动降级至本地侧车模式')
+      } else if (bridgeResult.reason) {
+        this.indexerFallbackReason = bridgeResult.reason
+        console.warn('[SidecarManager] Windows 索引服务桥连接失败，回退至本地侧车模式:', bridgeResult.reason)
+      }
+    }
+
+    await this.startLocalIndexerSidecar()
+  }
+
   public async startAll(signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return
+    this.intentionallyStopped = false
     await Promise.allSettled([
       this.uiaccessProcess.start(),
-      this.indexerProcess.start()
+      this.startIndexer()
     ])
     if (signal?.aborted) {
       await this.stop()
@@ -988,32 +1449,301 @@ export class SidecarManager {
   }
 
   public async stop(): Promise<SidecarManagerStopReport> {
-    const [uiaccess, indexer] = await Promise.all([
+    this.intentionallyStopped = true
+    const usingServiceBridge =
+      this.indexerMode === 'service' ||
+      this.indexerServiceClient.serviceState === 'connected' ||
+      this.indexerServiceClient.serviceState === 'connecting' ||
+      this.indexerServiceClient.serviceState === 'reconnecting'
+
+    const [uiaccess, serviceOutcome, sidecarOutcome] = await Promise.all([
       this.uiaccessProcess.stop(),
+      this.indexerServiceClient.stop(),
       this.indexerProcess.stop()
     ])
+
+    const indexer: SidecarStopOutcome = usingServiceBridge
+      ? {
+          name: 'ztools-indexer',
+          previousState: mapServiceStateToSidecarState(serviceOutcome.previousState),
+          pid: serviceOutcome.pid,
+          exitMethod: serviceOutcome.exitMethod,
+          forced: serviceOutcome.forced,
+          ...(serviceOutcome.error ? { error: serviceOutcome.error } : {})
+        }
+      : sidecarOutcome
+
+    this.indexerMode = 'degraded'
+    this.indexerDegradedAt = null
     return { uiaccess, indexer }
   }
 
-  public getStatus() {
+  private isIndexerRunning(): boolean {
+    if (this.indexerMode === 'service') {
+      return this.indexerServiceClient.isConnected
+    }
+    if (this.indexerMode === 'sidecar') {
+      return this.indexerProcess.state === 'running'
+    }
+    return false
+  }
+
+  private sendIndexerRequest<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 5000
+  ): Promise<T> {
+    if (this.indexerMode === 'service' && this.indexerServiceClient.isConnected) {
+      return this.indexerServiceClient.sendRequest<T>(method, params, timeoutMs)
+    }
+    if (this.indexerMode === 'sidecar' && this.indexerProcess.state === 'running') {
+      return this.indexerProcess.sendRequest<T>(method, params, timeoutMs)
+    }
+    return Promise.reject(new Error(`Indexer is not running (mode=${this.indexerMode})`))
+  }
+
+  private getEffectiveIndexerDegradedAt(): number | null {
+    if (this.indexerDegradedAt !== null) return this.indexerDegradedAt
+    if (this.indexerProcess.state === 'degraded' && this.indexerProcess.degradedAt !== null) {
+      return this.indexerProcess.degradedAt
+    }
+    if (this.indexerServiceClient.serviceState === 'degraded' && this.indexerServiceClient.degradedAt !== null) {
+      return this.indexerServiceClient.degradedAt
+    }
+    return null
+  }
+
+  public canRecoverIndexerFromDegraded(now = Date.now()): boolean {
+    if (this.intentionallyStopped || this.isIndexerRunning()) return false
+    if (this.indexerSecurityBlocked) return false
+    const status = this.getStatus().indexer
+    if (status.state !== 'degraded') return false
+    const degradedAt = this.getEffectiveIndexerDegradedAt()
+    if (degradedAt === null) return false
+    const cooldownMs = this.options.degradedCooldownMs ?? 60_000
+    return now - degradedAt >= cooldownMs
+  }
+
+  public async tryRecoverIndexerFromDegraded(force = false): Promise<boolean> {
+    if (this.intentionallyStopped) return false
+    if (this.isIndexerRunning()) return true
+    if (this.indexerSecurityBlocked && !force) return false
+    if (this.indexerRecoveryPromise) return this.indexerRecoveryPromise
+    if (!force && !this.canRecoverIndexerFromDegraded()) return false
+
+    const wasSecurityBlocked = this.indexerSecurityBlocked
+    this.indexerRecoveryPromise = (async () => {
+      console.info(`[SidecarManager] 开始尝试恢复降级态索引引擎 (force=${force})`)
+      this.indexerDegradedAt = null
+      this.indexerLastError = null
+
+      if (this.shouldUseServiceBridge() && resolveSidecarBinaryPath('ztools-indexer', this.options.resolveContext)) {
+        const res = await this.indexerServiceClient.tryRecoverFromDegraded(true)
+        if (this.intentionallyStopped) return false
+        if (res.connected) {
+          this.indexerMode = 'service'
+          this.indexerSecurityBlocked = false
+          this.indexerFallbackReason = null
+          this.indexerLastError = null
+          return true
+        }
+        if (res.outcome === 'security-failed' || wasSecurityBlocked) {
+          // 曾命中退出码 20 安全阻断且未重新通过 SCM 身份核验，严禁降级到本地侧车掩盖安全告警
+          this.indexerMode = 'degraded'
+          this.indexerSecurityBlocked = true
+          this.indexerDegradedAt = this.indexerServiceClient.degradedAt ?? Date.now()
+          this.indexerLastError = res.reason ?? this.indexerServiceClient.lastError
+          return false
+        }
+        if (res.reason) {
+          this.indexerFallbackReason = res.reason
+        }
+      } else if (wasSecurityBlocked) {
+        this.indexerMode = 'degraded'
+        this.indexerSecurityBlocked = true
+        this.indexerDegradedAt = Date.now()
+        this.indexerLastError = 'Indexer service bridge unavailable while security-blocked'
+        return false
+      }
+
+      const recovered = await this.indexerProcess.tryRecoverFromDegraded(true)
+      if (this.intentionallyStopped) return false
+      if (recovered && this.indexerProcess.state === 'running') {
+        this.indexerMode = 'sidecar'
+        this.indexerDegradedAt = null
+        this.indexerLastError = null
+        return true
+      }
+
+      this.indexerMode = 'degraded'
+      this.indexerDegradedAt = this.indexerProcess.degradedAt ?? Date.now()
+      this.indexerLastError = this.indexerProcess.lastError
+      return false
+    })().finally(() => {
+      this.indexerRecoveryPromise = null
+    })
+
+    return this.indexerRecoveryPromise
+  }
+
+  /**
+   * 系统从休眠/睡眠唤醒时的侧车自愈钩子：
+   * - 若侧车处于 degraded 且冷却期已满，自动尝试恢复；
+   * - 若处于运行态，发送轻量 ping 探测管道活性，及时发现休眠导致的半开断连。
+   */
+  public async onSystemResume(): Promise<void> {
+    if (this.intentionallyStopped) return
+
+    const tasks: Promise<unknown>[] = []
+    if (this.uiaccessProcess.canRecoverFromDegraded()) {
+      tasks.push(this.uiaccessProcess.tryRecoverFromDegraded())
+    } else if (this.uiaccessProcess.state === 'running') {
+      tasks.push(this.uiaccessProcess.probeHealth())
+    }
+
+    if (this.canRecoverIndexerFromDegraded()) {
+      tasks.push(this.tryRecoverIndexerFromDegraded())
+    } else if (this.indexerMode === 'service' && this.indexerServiceClient.isConnected) {
+      tasks.push(this.indexerServiceClient.probeHealth())
+    } else if (this.indexerMode === 'sidecar' && this.indexerProcess.state === 'running') {
+      tasks.push(this.indexerProcess.probeHealth())
+    }
+
+    await Promise.allSettled(tasks)
+  }
+
+  /**
+   * 手动触发索引器恢复或全盘重建（供诊断 IPC `system_indexer_rebuild` 调用）：
+   * - 若当前未运行（含 degraded），先强制尝试恢复服务连接或重启本地侧车；
+   * - 若恢复后仍未运行，如实返回 success: false 与真实错误原因，绝不伪造成功；
+   * - 若处于运行态（含 service 与 sidecar 模式），调用 indexPath 触发重建并返回真实统计。
+   */
+  public async rebuildIndex(options: IndexerRebuildOptions = {}): Promise<IndexerRebuildResult> {
+    const platform = this.options.resolveContext?.platform ?? process.platform
+    const targetPath = options.targetPath?.trim() || (platform === 'win32' ? '*' : os.homedir())
+    const scanner = options.scanner ?? 'auto'
+
+    let recovered = false
+    if (!this.isIndexerRunning()) {
+      recovered = await this.tryRecoverIndexerFromDegraded(true)
+    }
+
+    const currentStatus = this.getStatus().indexer
+    if (!this.isIndexerRunning()) {
+      return {
+        success: false,
+        recovered,
+        mode: currentStatus.mode,
+        state: currentStatus.state,
+        serviceState: currentStatus.serviceState,
+        totalIndexed: 0,
+        indexedDrives: [],
+        scannerUsed: 'degraded_unindexed',
+        elapsedMs: 0,
+        lastError: currentStatus.lastError ?? 'Indexer is unavailable'
+      }
+    }
+
+    // service 模式由服务内部自行持久化至 %ProgramData%\ZTools\Indexer\file-index.zidx，无需传客户端 cachePath
+    const effectiveCachePath = currentStatus.mode === 'service' ? undefined : options.cachePath
+    const res = await this.indexPath(targetPath, scanner, effectiveCachePath)
+    const afterStatus = this.getStatus().indexer
+    const succeeded = res.scanner_used !== 'degraded_unindexed'
     return {
-      uiaccess: {
-        state: this.uiaccessProcess.state,
-        pid: this.uiaccessProcess.pid,
-        activeBinary: this.uiaccessProcess.activeBinary,
-        usingFallback: this.uiaccessProcess.usingFallback,
-        fallbackReason: this.uiaccessProcess.fallbackReason,
-        restarts: this.uiaccessProcess.restartCount,
-        lastError: this.uiaccessProcess.lastError
-      },
+      success: succeeded,
+      recovered,
+      mode: afterStatus.mode,
+      state: afterStatus.state,
+      serviceState: afterStatus.serviceState,
+      totalIndexed: res.total_indexed,
+      indexedDrives: Array.isArray(res.indexed_drives) ? [...res.indexed_drives] : [],
+      scannerUsed: res.scanner_used,
+      elapsedMs: res.elapsed_ms,
+      lastError: succeeded ? null : (afterStatus.lastError ?? 'Index rebuild did not execute on native indexer')
+    }
+  }
+
+  public getStatus(): { uiaccess: SidecarProcessStatus; indexer: IndexerSidecarStatus } {
+    const uiaccess: SidecarProcessStatus = {
+      state: this.uiaccessProcess.state,
+      pid: this.uiaccessProcess.pid,
+      activeBinary: this.uiaccessProcess.activeBinary,
+      usingFallback: this.uiaccessProcess.usingFallback,
+      fallbackReason: this.uiaccessProcess.fallbackReason,
+      restarts: this.uiaccessProcess.restartCount,
+      lastError: this.uiaccessProcess.lastError,
+      lastStderr: this.uiaccessProcess.lastStderr,
+      degradedAt: this.uiaccessProcess.degradedAt
+    }
+
+    const serviceState = this.indexerServiceClient.serviceState
+
+    if (this.indexerSecurityBlocked || serviceState === 'security-blocked') {
+      return {
+        uiaccess,
+        indexer: {
+          mode: 'degraded',
+          state: 'degraded',
+          serviceState: 'security-blocked',
+          pid: null,
+          servicePid: null,
+          activeBinary: null,
+          usingFallback: false,
+          fallbackReason: null,
+          restarts: this.indexerServiceClient.reconnectCount,
+          lastError: this.indexerLastError ?? this.indexerServiceClient.lastError,
+          lastStderr: this.indexerServiceClient.lastStderr,
+          degradedAt: this.indexerDegradedAt ?? this.indexerServiceClient.degradedAt,
+          binaryPath: this.indexerBinaryPath
+        }
+      }
+    }
+
+    if (this.indexerMode === 'service' || (this.indexerProcess.state === 'stopped' && serviceState === 'degraded')) {
+      const mappedState = mapServiceStateToSidecarState(serviceState)
+      const effectiveMode: IndexerMode = mappedState === 'degraded' ? 'degraded' : 'service'
+      return {
+        uiaccess,
+        indexer: {
+          mode: effectiveMode,
+          state: mappedState,
+          serviceState,
+          pid: this.indexerServiceClient.bridgePid,
+          servicePid: this.indexerServiceClient.servicePid,
+          activeBinary: this.indexerServiceClient.isConnected ? 'ztools-indexer' : null,
+          usingFallback: false,
+          fallbackReason: null,
+          restarts: this.indexerServiceClient.reconnectCount,
+          lastError: this.indexerServiceClient.lastError ?? this.indexerLastError,
+          lastStderr: this.indexerServiceClient.lastStderr,
+          degradedAt: this.indexerServiceClient.degradedAt ?? this.indexerDegradedAt,
+          binaryPath: this.indexerBinaryPath
+        }
+      }
+    }
+
+    const procState = this.indexerProcess.state
+    const effectiveMode: IndexerMode =
+      procState === 'running' || procState === 'starting' || procState === 'restarting'
+        ? 'sidecar'
+        : 'degraded'
+
+    return {
+      uiaccess,
       indexer: {
-        state: this.indexerProcess.state,
+        mode: effectiveMode,
+        state: procState,
+        serviceState,
         pid: this.indexerProcess.pid,
+        servicePid: null,
         activeBinary: this.indexerProcess.activeBinary,
-        usingFallback: this.indexerProcess.usingFallback,
-        fallbackReason: this.indexerProcess.fallbackReason,
+        usingFallback: Boolean(this.indexerFallbackReason) || this.indexerProcess.usingFallback,
+        fallbackReason: this.indexerFallbackReason ?? this.indexerProcess.fallbackReason,
         restarts: this.indexerProcess.restartCount,
-        lastError: this.indexerProcess.lastError
+        lastError: this.indexerProcess.lastError ?? this.indexerLastError,
+        lastStderr: this.indexerProcess.lastStderr || this.indexerServiceClient.lastStderr,
+        degradedAt: this.indexerProcess.degradedAt ?? this.indexerDegradedAt,
+        binaryPath: this.indexerBinaryPath
       }
     }
   }
@@ -1358,13 +2088,20 @@ export class SidecarManager {
       }
     }
 
-    // 2. Windows 与 macOS 统一优先走同源 C++20 原生索引侧车 ztools-indexer（多词/模糊/通配符/拼音/位掩码过滤/排序/分页全下推）
+    // 2. 若索引引擎处于 degraded 且冷却期已满，非阻塞异步尝试自愈恢复
+    if (!this.isIndexerRunning() && this.canRecoverIndexerFromDegraded()) {
+      void this.tryRecoverIndexerFromDegraded().catch((err) => {
+        console.warn('[SidecarManager] Lazy recovery during searchFiles failed:', formatSidecarError(err))
+      })
+    }
+
+    // 3. Windows 与 macOS 统一优先走同源 C++20 原生索引引擎（服务桥或本地侧车，多词/模糊/通配符/拼音/位掩码过滤/排序/分页全下推）
     let indexerWarming = false
     let indexedDrives: string[] | undefined
-    const shouldQueryIndexer = (Boolean(trimmed) || hasEngineFilters) && this.indexerProcess.state === 'running'
+    const shouldQueryIndexer = (Boolean(trimmed) || hasEngineFilters) && this.isIndexerRunning()
     if (shouldQueryIndexer) {
       try {
-        const rpcRes = await this.indexerProcess.sendRequest<SearchFilesResult>('search_files', {
+        const rpcRes = await this.sendIndexerRequest<SearchFilesResult>('search_files', {
           query: trimmed,
           limit: safeLimit,
           offset: safeOffset,
@@ -1457,7 +2194,7 @@ export class SidecarManager {
       elapsed_ms: elapsedMs,
       total_indexed: local.files.length,
       // 非空关键词回退到 local-fs 时如实标记 degraded，避免全盘索引为 0 时伪装成正常全盘检索
-      degraded: this.indexerProcess.state !== 'running' || Boolean(trimmed),
+      degraded: !this.isIndexerRunning() || Boolean(trimmed),
       source: 'local-fs',
       ...(indexerWarming ? { indexing: true } : {}),
       ...(indexedDrives ? { indexed_drives: indexedDrives } : {}),
@@ -1466,11 +2203,11 @@ export class SidecarManager {
   }
 
   public async loadIndexCache(cachePath: string): Promise<{ loaded: boolean; total_indexed: number; elapsed_ms: number; indexed_drives?: string[] }> {
-    if (!cachePath || this.indexerProcess.state !== 'running') {
+    if (!cachePath || !this.isIndexerRunning()) {
       return { loaded: false, total_indexed: 0, elapsed_ms: 0 }
     }
     try {
-      return await this.indexerProcess.sendRequest<{ loaded: boolean; total_indexed: number; elapsed_ms: number; indexed_drives?: string[] }>(
+      return await this.sendIndexerRequest<{ loaded: boolean; total_indexed: number; elapsed_ms: number; indexed_drives?: string[] }>(
         'load_cache',
         { cache_path: cachePath },
         15000
@@ -1487,11 +2224,16 @@ export class SidecarManager {
     cachePath?: string
   ): Promise<IndexPathResult> {
     this.lastIndexRequest = { targetPath, scanner, cachePath }
-    if (this.indexerProcess.state === 'running') {
+    if (!this.isIndexerRunning() && this.canRecoverIndexerFromDegraded()) {
+      await this.tryRecoverIndexerFromDegraded().catch((err) => {
+        console.warn('[SidecarManager] Lazy recovery during indexPath failed:', formatSidecarError(err))
+      })
+    }
+    if (this.isIndexerRunning()) {
       const isAllDrives = targetPath === '*' || targetPath === 'all'
       const timeoutMs = isAllDrives ? 600000 : 60000
       try {
-        return await this.indexerProcess.sendRequest<IndexPathResult>(
+        return await this.sendIndexerRequest<IndexPathResult>(
           'index_path',
           {
             path: targetPath,
@@ -1513,10 +2255,10 @@ export class SidecarManager {
   }
 
   public async syncDrives(roots?: string[]): Promise<SyncDrivesResult> {
-    if (this.indexerProcess.state === 'running') {
+    if (this.isIndexerRunning()) {
       const params = Array.isArray(roots) ? { roots } : {}
       try {
-        return await this.indexerProcess.sendRequest<SyncDrivesResult>('sync_drives', params, 180000)
+        return await this.sendIndexerRequest<SyncDrivesResult>('sync_drives', params, 180000)
       } catch (err) {
         console.warn('[SidecarManager] syncDrives RPC failed:', err)
       }
@@ -1531,8 +2273,8 @@ export class SidecarManager {
   }
 
   public async generateMockDataset(count = 1000000): Promise<MockDatasetResult> {
-    if (this.indexerProcess.state === 'running') {
-      return await this.indexerProcess.sendRequest<MockDatasetResult>('generate_mock_dataset', { count }, 30000)
+    if (this.isIndexerRunning()) {
+      return await this.sendIndexerRequest<MockDatasetResult>('generate_mock_dataset', { count }, 30000)
     }
     return {
       total_indexed: 0,
@@ -1541,8 +2283,8 @@ export class SidecarManager {
   }
 
   public async getStats(): Promise<IndexerStatsResult> {
-    if (this.indexerProcess.state === 'running') {
-      return await this.indexerProcess.sendRequest<IndexerStatsResult>('get_stats', {})
+    if (this.isIndexerRunning()) {
+      return await this.sendIndexerRequest<IndexerStatsResult>('get_stats', {})
     }
     return {
       total_indexed: this.fallbackFiles.length,

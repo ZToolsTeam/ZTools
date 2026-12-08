@@ -366,6 +366,9 @@ const refreshResumedPermissions = (): void => {
   void router?.verifyTriggersOnResume().catch((error: unknown) => {
     console.error('唤醒后热键重验失败', error)
   })
+  void services?.sidecars.onSystemResume().catch((error: unknown) => {
+    console.warn('唤醒后原生侧车自愈检查失败', error)
+  })
 }
 let permissionRefreshListenersInstalled = false
 
@@ -1235,6 +1238,32 @@ if (!app.requestSingleInstanceLock()) {
           reason: status.uiaccess.fallbackReason
         })
       }
+      if (status.indexer.state !== 'running') {
+        const indexerDiag = {
+          mode: status.indexer.mode,
+          state: status.indexer.state,
+          serviceState: status.indexer.serviceState,
+          lastError: status.indexer.lastError,
+          binaryPath: status.indexer.binaryPath,
+          ...(status.indexer.lastStderr ? { lastStderr: status.indexer.lastStderr } : {})
+        }
+        if (status.indexer.serviceState === 'security-blocked') {
+          console.error('[SidecarManager] Indexer blocked by security verification; skipping startup warmup', indexerDiag)
+        } else {
+          console.warn('[SidecarManager] Indexer is not running; skipping startup cache preload and scan', indexerDiag)
+        }
+        return
+      }
+      // Windows 独立 64 位索引服务已自管 %ProgramData%\ZTools\Indexer\file-index.zidx 与 MFT + USN 增量同步，
+      // 客户端启动期无需重复调用 loadIndexCache 或全盘 indexPath('*')
+      if (status.indexer.mode === 'service') {
+        console.info('[SidecarManager] Indexer connected to Windows standalone service; skipping client warmup scan', {
+          servicePid: status.indexer.servicePid,
+          bridgePid: status.indexer.pid,
+          serviceState: status.indexer.serviceState
+        })
+        return
+      }
       if (process.platform === 'win32' || process.platform === 'darwin') {
         const targetScope = process.platform === 'win32' ? '*' : os.homedir()
         const cacheDir = path.join(createdServices.dataRoot, 'cache')
@@ -1417,7 +1446,8 @@ if (!app.requestSingleInstanceLock()) {
       ...getRuntimeDiagnostics(),
       nativeHostState: nativeRuntime.nativeHost?.state ?? 'unsupported',
       nativeHostPid: nativeRuntime.nativeHost?.diagnostics.pid ?? null,
-      serviceState: nativeRuntime.serviceClient?.diagnostics.state ?? 'unsupported'
+      serviceState: nativeRuntime.serviceClient?.diagnostics.state ?? 'unsupported',
+      sidecars: createdServices.sidecars.getStatus()
     }))
     await runLifecyclePhase('windows-and-tray.initialize', async () => {
       mainApplicationIcon = await loadApplicationIcon()

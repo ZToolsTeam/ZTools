@@ -9,9 +9,9 @@ export type ElectronScreenClipboardApi = {
     | 'getAllDisplays'
     | 'getDisplayNearestPoint'
     | 'getDisplayMatching'
-  >
+  > & Partial<Pick<typeof screen, 'screenToDipRect'>>
   desktopCapturer: Pick<typeof desktopCapturer, 'getSources'>
-  nativeImage: Pick<typeof nativeImage, 'createFromBitmap'>
+  nativeImage: Pick<typeof nativeImage, 'createFromBitmap'> & Partial<Pick<typeof nativeImage, 'createFromBuffer'>>
 }
 
 export function createElectronScreenAdapter(electron: ElectronScreenClipboardApi): ScreenAdapter {

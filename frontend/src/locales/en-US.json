@@ -894,7 +894,12 @@
       "detailsAriaLabel": "Details",
       "lockedDefault": "Protected, cannot be selected",
       "moreActionsTitle": "More actions ({shortcut})",
-      "moreActionsTitleNoShortcut": "More actions"
+      "moreActionsTitleNoShortcut": "More actions",
+      "collapseSection": "Collapse section",
+      "expandSection": "Expand section",
+      "moveSectionUp": "Move section up",
+      "moveSectionDown": "Move section down",
+      "dragToReorderSection": "Drag to reorder section"
     },
     "detail": {
       "loading": "Loading…"

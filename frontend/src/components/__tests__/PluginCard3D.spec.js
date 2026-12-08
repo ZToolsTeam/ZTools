@@ -3,6 +3,8 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 
 import PluginCard3D from '../PluginCard3D.vue'
+import cardSource from '../PluginCard3D.vue?raw'
+import tileSource from '../PluginTile.vue?raw'
 import { isOnline } from '@edition'
 
 const apiMocks = vi.hoisted(() => ({
@@ -181,5 +183,21 @@ describe('PluginCard3D', () => {
     expect(warnMark.exists()).toBe(true)
     expect(warnMark.attributes('title')).toContain('1.5.0.0')
     expect(apiMocks.downloadPluginUpdate).not.toHaveBeenCalled()
+  })
+
+  it('插件市场与已安装卡片标题固定单行显示并省略溢出，禁止多行折行', () => {
+    // 校验插件市场卡片（PluginCard3D）.card-title 样式规则
+    const cardTitleBlock = cardSource.match(/\.card-title\s*\{([^}]*)\}/)?.[1] || ''
+    expect(cardTitleBlock).toContain('white-space: nowrap;')
+    expect(cardTitleBlock).toContain('overflow: hidden;')
+    expect(cardTitleBlock).toContain('text-overflow: ellipsis;')
+    expect(cardTitleBlock).not.toContain('-webkit-line-clamp')
+    expect(cardTitleBlock).not.toContain('white-space: normal')
+
+    // 校验已安装卡片（PluginTile）.tile-name 样式规则
+    const tileNameBlock = tileSource.match(/\.tile-name\s*\{([^}]*)\}/)?.[1] || ''
+    expect(tileNameBlock).toContain('white-space: nowrap;')
+    expect(tileNameBlock).toContain('overflow: hidden;')
+    expect(tileNameBlock).toContain('text-overflow: ellipsis;')
   })
 })

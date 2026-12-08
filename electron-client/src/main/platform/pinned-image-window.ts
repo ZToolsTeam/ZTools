@@ -9,6 +9,7 @@ import type { ScreenRectangle } from '../services/screen-service.js'
 export const PINNED_IMAGE_WINDOW_URL = 'ztools://web/platform/pinned-image-window.html'
 export const PINNED_IMAGE_READY_CHANNEL = 'ztools:pinned-image-ready'
 export const PINNED_IMAGE_INIT_CHANNEL = 'ztools:pinned-image-init'
+export const PINNED_IMAGE_LAYOUT_CHANNEL = 'ztools:pinned-image-layout'
 export const PINNED_IMAGE_ACTION_CHANNEL = 'ztools:pinned-image-action'
 export const PINNED_IMAGE_INVOKE_CHANNEL = 'ztools:pinned-image-invoke'
 export const MAX_PINNED_WINDOWS = 20
@@ -22,8 +23,36 @@ const MAX_SCALE = 4.0
 const MIN_OPACITY = 0.25
 const MAX_OPACITY = 1.0
 const MAX_MOVE_DELTA = 10_000
+const MAX_CHROME_DIMENSION = 1600
+const CHROME_OUTER_GAP = 8
+const CHROME_SUB_GAP = 6
+const CHROME_OUTER_MARGIN = 8
 const DEFAULT_FIT_RATIO = 0.75
 const PNG_MAGIC = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] as const
+
+export type PinnedImageToolbarPlacement = 'bottom' | 'top' | 'inset'
+
+export interface PinnedImageChromeSpec {
+  barWidth: number
+  barHeight: number
+  subBarWidth: number
+  subBarHeight: number
+}
+
+export interface PinnedImageChromePadding {
+  top: number
+  right: number
+  bottom: number
+  left: number
+}
+
+export interface PinnedImageLayoutSnapshot {
+  nonce: string
+  imageOffset: { x: number; y: number }
+  imageSize: { width: number; height: number }
+  placement: PinnedImageToolbarPlacement
+  chromePadding: PinnedImageChromePadding
+}
 
 export interface PinnedImageInput {
   pngBuffer: Buffer
@@ -58,6 +87,7 @@ export interface PinnedImageInvokeReply {
   text?: string
   empty?: boolean
   closedCount?: number
+  showEditToolbar?: boolean
 }
 
 export interface PinnedImageLike {
@@ -87,6 +117,7 @@ export interface PinnedImageWindowLike {
   getBounds(): ScreenRectangle
   setBounds(bounds: ScreenRectangle, animate?: boolean): void
   setOpacity(opacity: number): void
+  setIgnoreMouseEvents?(ignore: boolean, options?: { forward?: boolean }): void
   once(event: string, listener: (...args: unknown[]) => void): unknown
   removeListener(event: string, listener: (...args: unknown[]) => void): unknown
 }
@@ -101,6 +132,8 @@ export interface PinnedImageWindowDependencies {
   maxWindows?: number
   recognizeImage?: (pngBuffer: Buffer) => Promise<PinnedImageOcrResult>
   onHud?: (message: string) => void
+  getShowEditToolbar?: () => Promise<boolean> | boolean
+  setShowEditToolbar?: (visible: boolean) => Promise<void> | void
   createWindow?: (
     bounds: ScreenRectangle,
     nonce: string,
@@ -131,10 +164,49 @@ interface PinnedWindowEntry {
   pngBuffer: Buffer
   baseWidth: number
   baseHeight: number
+  imageBounds: ScreenRectangle
+  scale: number
   pixelWidth: number
   pixelHeight: number
   scaleFactor: number
   opacity: number
+  showEditToolbar: boolean
+  chromeSpec: PinnedImageChromeSpec | null
+  chromePadding: PinnedImageChromePadding
+  placement: PinnedImageToolbarPlacement
+  passthrough: boolean
+}
+
+const ZERO_CHROME_PADDING: Readonly<PinnedImageChromePadding> = Object.freeze({
+  top: 0,
+  right: 0,
+  bottom: 0,
+  left: 0
+})
+
+function hasChromePadding(padding: PinnedImageChromePadding): boolean {
+  return padding.top > 0 || padding.right > 0 || padding.bottom > 0 || padding.left > 0
+}
+
+function parseChromeSpec(raw: unknown): PinnedImageChromeSpec | null | undefined {
+  if (raw === null) return null
+  if (!isPlainRecord(raw)) return undefined
+  const fields = ['barWidth', 'barHeight', 'subBarWidth', 'subBarHeight'] as const
+  const parsed: Record<string, number> = {}
+  for (const field of fields) {
+    const val = raw[field] ?? (field.startsWith('sub') ? 0 : undefined)
+    if (typeof val !== 'number' || !Number.isFinite(val) || val < 0 || val > MAX_CHROME_DIMENSION) {
+      return undefined
+    }
+    parsed[field] = Math.round(val)
+  }
+  if (parsed.barHeight === 0) return null
+  return {
+    barWidth: parsed.barWidth!,
+    barHeight: parsed.barHeight!,
+    subBarWidth: parsed.subBarWidth!,
+    subBarHeight: parsed.subBarHeight!
+  }
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -171,6 +243,7 @@ export class PinnedImageWindowManager {
   #detachInvoke: (() => void) | null = null
   #listenersAttached = false
   #stopped = false
+  #showEditToolbar = false
 
   constructor(
     private readonly preload: string,
@@ -265,6 +338,13 @@ export class PinnedImageWindowManager {
 
     this.#ensureListeners()
 
+    const showEditToolbar = await this.#readPersistedShowEditToolbar()
+    if (this.#stopped) {
+      throw new ZToolsError(errorCodes.appStopping, t('pinnedImage.error.stopped'), {
+        i18nKey: 'pinnedImage.error.stopped'
+      })
+    }
+
     const platform = this.dependencies.platform ?? process.platform
     const pinId = randomUUID()
     const nonce = randomUUID()
@@ -279,10 +359,17 @@ export class PinnedImageWindowManager {
       pngBuffer: ownedPng,
       baseWidth: initialBounds.width,
       baseHeight: initialBounds.height,
+      imageBounds: { ...initialBounds },
+      scale: 1.0,
       pixelWidth: imageSize.width,
       pixelHeight: imageSize.height,
       scaleFactor,
-      opacity
+      opacity,
+      showEditToolbar,
+      chromeSpec: null,
+      chromePadding: { ...ZERO_CHROME_PADDING },
+      placement: 'bottom',
+      passthrough: false
     }
 
     this.#entriesById.set(pinId, entry)
@@ -417,10 +504,9 @@ export class PinnedImageWindowManager {
       ...(platform === 'darwin' ? { type: 'panel' } : { thickFrame: false }),
       frame: false,
       transparent: true,
-      backgroundColor: '#00000000',
       resizable: false,
       movable: false,
-      hasShadow: true,
+      hasShadow: false,
       show: false,
       alwaysOnTop: true,
       skipTaskbar: true,
@@ -472,6 +558,8 @@ export class PinnedImageWindowManager {
         scaleFactor: entry.scaleFactor,
         opacity: entry.opacity,
         ocrAvailable: Boolean(this.dependencies.recognizeImage),
+        showEditToolbar: entry.showEditToolbar,
+        layout: this.#buildLayoutSnapshot(entry),
         pngBytes: new Uint8Array(entry.pngBuffer)
       })
     })
@@ -497,16 +585,13 @@ export class PinnedImageWindowManager {
         ) {
           return
         }
-        const bounds = entry.win.getBounds()
-        entry.win.setBounds(
-          {
-            x: Math.round(bounds.x + dx),
-            y: Math.round(bounds.y + dy),
-            width: bounds.width,
-            height: bounds.height
-          },
-          false
-        )
+        entry.imageBounds = {
+          x: Math.round(entry.imageBounds.x + dx),
+          y: Math.round(entry.imageBounds.y + dy),
+          width: entry.imageBounds.width,
+          height: entry.imageBounds.height
+        }
+        this.#applyWindowBounds(entry)
         return
       }
       if (actionType === 'set-scale') {
@@ -515,20 +600,18 @@ export class PinnedImageWindowManager {
           return
         }
         const clampedScale = clamp(scale, MIN_SCALE, MAX_SCALE)
-        const bounds = entry.win.getBounds()
-        const centerX = bounds.x + bounds.width / 2
-        const centerY = bounds.y + bounds.height / 2
+        const centerX = entry.imageBounds.x + entry.imageBounds.width / 2
+        const centerY = entry.imageBounds.y + entry.imageBounds.height / 2
         const width = Math.max(MIN_PINNED_WIDTH, Math.round(entry.baseWidth * clampedScale))
         const height = Math.max(MIN_PINNED_HEIGHT, Math.round(entry.baseHeight * clampedScale))
-        entry.win.setBounds(
-          {
-            x: Math.round(centerX - width / 2),
-            y: Math.round(centerY - height / 2),
-            width,
-            height
-          },
-          false
-        )
+        entry.scale = clampedScale
+        entry.imageBounds = {
+          x: Math.round(centerX - width / 2),
+          y: Math.round(centerY - height / 2),
+          width,
+          height
+        }
+        this.#recomputeAndApplyLayout(entry, true)
         return
       }
       if (actionType === 'set-opacity') {
@@ -539,6 +622,22 @@ export class PinnedImageWindowManager {
         const clampedOpacity = clamp(opacity, MIN_OPACITY, MAX_OPACITY)
         entry.opacity = clampedOpacity
         entry.win.setOpacity(clampedOpacity)
+        return
+      }
+      if (actionType === 'set-chrome-layout') {
+        const spec = parseChromeSpec(value.layout)
+        if (spec === undefined) return
+        entry.chromeSpec = spec
+        this.#recomputeAndApplyLayout(entry, true)
+        return
+      }
+      if (actionType === 'sync-layout') {
+        this.#recomputeAndApplyLayout(entry, true)
+        return
+      }
+      if (actionType === 'set-passthrough') {
+        if (typeof value.ignore !== 'boolean') return
+        this.#applyPassthrough(entry, value.ignore)
       }
     })
 
@@ -553,13 +652,16 @@ export class PinnedImageWindowManager {
       }
       const actionType = value.type
       if (actionType === 'copy') {
-        return this.#handleCopy(entry)
+        return this.#handleCopy(entry, value.pngBytes)
       }
       if (actionType === 'save-as') {
-        return await this.#handleSaveAs(entry)
+        return await this.#handleSaveAs(entry, value.pngBytes)
       }
       if (actionType === 'ocr') {
-        return await this.#handleOcr(entry)
+        return await this.#handleOcr(entry, value.pngBytes)
+      }
+      if (actionType === 'set-edit-toolbar-visible') {
+        return await this.#handleSetEditToolbarVisible(entry, value.visible)
       }
       if (actionType === 'close') {
         this.#destroyEntry(entry)
@@ -604,10 +706,186 @@ export class PinnedImageWindowManager {
     return entry
   }
 
-  #handleCopy(entry: PinnedWindowEntry): PinnedImageInvokeReply {
+  async #readPersistedShowEditToolbar(): Promise<boolean> {
+    if (!this.dependencies.getShowEditToolbar) {
+      return this.#showEditToolbar
+    }
+    try {
+      const persisted = await this.dependencies.getShowEditToolbar()
+      this.#showEditToolbar = Boolean(persisted)
+      return this.#showEditToolbar
+    } catch (err) {
+      console.warn('[PinnedImageWindow] 读取编辑工具栏显示设置失败，回退当前缓存:', err)
+      return this.#showEditToolbar
+    }
+  }
+
+  async #handleSetEditToolbarVisible(entry: PinnedWindowEntry, visible: unknown): Promise<PinnedImageInvokeReply> {
+    if (typeof visible !== 'boolean') {
+      return { ok: false, error: t('pinnedImage.error.invalidAction') }
+    }
+    if (this.dependencies.setShowEditToolbar) {
+      try {
+        await this.dependencies.setShowEditToolbar(visible)
+      } catch (err) {
+        console.warn('[PinnedImageWindow] 持久化贴图编辑工具栏设置失败:', err)
+        return { ok: false, error: t('pinnedImage.error.saveSettingFailed') }
+      }
+    }
+    this.#showEditToolbar = visible
+    entry.showEditToolbar = visible
+    return { ok: true, showEditToolbar: visible }
+  }
+
+  #buildLayoutSnapshot(entry: PinnedWindowEntry): PinnedImageLayoutSnapshot {
+    return {
+      nonce: entry.nonce,
+      imageOffset: {
+        x: entry.chromePadding.left,
+        y: entry.chromePadding.top
+      },
+      imageSize: {
+        width: entry.imageBounds.width,
+        height: entry.imageBounds.height
+      },
+      placement: entry.placement,
+      chromePadding: { ...entry.chromePadding }
+    }
+  }
+
+  #computeChromeLayout(
+    imageBounds: ScreenRectangle,
+    spec: PinnedImageChromeSpec | null
+  ): { placement: PinnedImageToolbarPlacement; chromePadding: PinnedImageChromePadding } {
+    if (!spec || spec.barHeight <= 0) {
+      return { placement: 'bottom', chromePadding: { ...ZERO_CHROME_PADDING } }
+    }
+
+    const getCursor = this.dependencies.getCursorPoint ?? (() => screen.getCursorScreenPoint())
+    const getNearest = this.dependencies.getDisplayNearestPoint ?? (point => screen.getDisplayNearestPoint(point))
+    const getMatching = this.dependencies.getDisplayMatching ?? (bounds => screen.getDisplayMatching(bounds))
+    const display = getMatching(imageBounds) ?? getNearest(getCursor())
+    const workArea = display.workArea
+
+    const hasSub = spec.subBarHeight > 0
+    const neededOuterHeight =
+      CHROME_OUTER_GAP +
+      spec.barHeight +
+      (hasSub ? CHROME_SUB_GAP + spec.subBarHeight : 0) +
+      CHROME_OUTER_MARGIN
+    const maxBarWidth = Math.max(spec.barWidth, hasSub ? spec.subBarWidth : 0)
+    const neededWidth = Math.max(imageBounds.width, maxBarWidth + CHROME_OUTER_MARGIN * 2)
+
+    const workTop = workArea.y
+    const workBottom = workArea.y + workArea.height
+
+    let placement: PinnedImageToolbarPlacement = 'bottom'
+    let top = 0
+    let bottom = 0
+    if (imageBounds.y + imageBounds.height + neededOuterHeight <= workBottom) {
+      placement = 'bottom'
+      bottom = neededOuterHeight
+    } else if (imageBounds.y - neededOuterHeight >= workTop) {
+      placement = 'top'
+      top = neededOuterHeight
+    } else {
+      placement = 'inset'
+      top = 0
+      bottom = 0
+    }
+
+    let left = 0
+    let right = 0
+    if (placement !== 'inset') {
+      const extraW = Math.max(0, neededWidth - imageBounds.width)
+      if (extraW > 0) {
+        const desiredLeft = Math.round(imageBounds.x - extraW / 2)
+        const minWindowLeft = Math.min(imageBounds.x, workArea.x)
+        const maxWindowRight = Math.max(imageBounds.x + imageBounds.width, workArea.x + workArea.width)
+        let winLeft = clamp(desiredLeft, minWindowLeft, Math.max(minWindowLeft, maxWindowRight - neededWidth))
+        // 严格保证贴图本体被完整包裹在窗口范围内，不发生图片裁剪或漂移
+        winLeft = Math.min(winLeft, imageBounds.x)
+        const winRight = Math.max(winLeft + neededWidth, imageBounds.x + imageBounds.width)
+        left = Math.max(0, Math.round(imageBounds.x - winLeft))
+        right = Math.max(0, Math.round(winRight - (imageBounds.x + imageBounds.width)))
+      }
+    }
+
+    return {
+      placement,
+      chromePadding: { top, right, bottom, left }
+    }
+  }
+
+  #applyWindowBounds(entry: PinnedWindowEntry): void {
+    const pad = entry.chromePadding
+    entry.win.setBounds(
+      {
+        x: Math.round(entry.imageBounds.x - pad.left),
+        y: Math.round(entry.imageBounds.y - pad.top),
+        width: Math.round(entry.imageBounds.width + pad.left + pad.right),
+        height: Math.round(entry.imageBounds.height + pad.top + pad.bottom)
+      },
+      false
+    )
+  }
+
+  #applyPassthrough(entry: PinnedWindowEntry, ignore: boolean): void {
+    const effective = Boolean(ignore) && hasChromePadding(entry.chromePadding)
+    if (entry.passthrough === effective) return
+    entry.passthrough = effective
+    if (typeof entry.win.setIgnoreMouseEvents !== 'function' || entry.win.isDestroyed()) return
+    try {
+      if (effective) {
+        entry.win.setIgnoreMouseEvents(true, { forward: true })
+      } else {
+        entry.win.setIgnoreMouseEvents(false)
+      }
+    } catch (err) {
+      console.warn('[PinnedImageWindow] 切换透明区域鼠标穿透失败:', err)
+    }
+  }
+
+  #recomputeAndApplyLayout(entry: PinnedWindowEntry, notifyRenderer: boolean): void {
+    const computed = this.#computeChromeLayout(entry.imageBounds, entry.chromeSpec)
+    entry.placement = computed.placement
+    entry.chromePadding = computed.chromePadding
+    if (!hasChromePadding(entry.chromePadding) && entry.passthrough) {
+      this.#applyPassthrough(entry, false)
+    }
+    this.#applyWindowBounds(entry)
+    if (notifyRenderer && !entry.win.isDestroyed()) {
+      entry.win.webContents.send(PINNED_IMAGE_LAYOUT_CHANNEL, this.#buildLayoutSnapshot(entry))
+    }
+  }
+
+  #resolveEffectivePngBuffer(
+    entry: PinnedWindowEntry,
+    rawBytes: unknown
+  ): { ok: true; buffer: Buffer } | { ok: false; error: string } {
+    if (rawBytes === undefined || rawBytes === null) {
+      return { ok: true, buffer: entry.pngBuffer }
+    }
+    if (!(rawBytes instanceof Uint8Array) || rawBytes.byteLength === 0) {
+      return { ok: false, error: t('pinnedImage.error.invalidImage') }
+    }
+    if (rawBytes.byteLength > MAX_PINNED_PNG_BYTES) {
+      return { ok: false, error: t('pinnedImage.error.imageTooLarge') }
+    }
+    if (!hasPngMagic(rawBytes)) {
+      return { ok: false, error: t('pinnedImage.error.invalidImage') }
+    }
+    return { ok: true, buffer: Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength) }
+  }
+
+  #handleCopy(entry: PinnedWindowEntry, overridePngBytes?: unknown): PinnedImageInvokeReply {
+    const resolved = this.#resolveEffectivePngBuffer(entry, overridePngBytes)
+    if (!resolved.ok) {
+      return { ok: false, error: resolved.error }
+    }
     try {
       const decodeImage = this.dependencies.createNativeImage ?? (buf => nativeImage.createFromBuffer(buf))
-      const img = decodeImage(entry.pngBuffer)
+      const img = decodeImage(resolved.buffer)
       if (!img || img.isEmpty()) {
         return { ok: false, error: t('pinnedImage.error.copyFailed') }
       }
@@ -623,7 +901,11 @@ export class PinnedImageWindowManager {
     }
   }
 
-  async #handleSaveAs(entry: PinnedWindowEntry): Promise<PinnedImageInvokeReply> {
+  async #handleSaveAs(entry: PinnedWindowEntry, overridePngBytes?: unknown): Promise<PinnedImageInvokeReply> {
+    const resolved = this.#resolveEffectivePngBuffer(entry, overridePngBytes)
+    if (!resolved.ok) {
+      return { ok: false, error: resolved.error }
+    }
     try {
       const saveOptions: Electron.SaveDialogOptions = {
         title: t('pinnedImage.dialog.saveAsTitle'),
@@ -641,7 +923,7 @@ export class PinnedImageWindowManager {
         return { ok: true, canceled: true }
       }
       const writeFile = this.dependencies.writeFile ?? ((filePath, data) => fsWriteFile(filePath, data))
-      await writeFile(result.filePath, entry.pngBuffer)
+      await writeFile(result.filePath, resolved.buffer)
       this.dependencies.onHud?.(t('pinnedImage.hud.saved'))
       return { ok: true, savedAsPath: result.filePath }
     } catch (err) {
@@ -650,12 +932,16 @@ export class PinnedImageWindowManager {
     }
   }
 
-  async #handleOcr(entry: PinnedWindowEntry): Promise<PinnedImageInvokeReply> {
+  async #handleOcr(entry: PinnedWindowEntry, overridePngBytes?: unknown): Promise<PinnedImageInvokeReply> {
     if (!this.dependencies.recognizeImage) {
       return { ok: false, error: t('pinnedImage.error.ocrUnavailable') }
     }
+    const resolved = this.#resolveEffectivePngBuffer(entry, overridePngBytes)
+    if (!resolved.ok) {
+      return { ok: false, error: resolved.error }
+    }
     try {
-      const result = await this.dependencies.recognizeImage(entry.pngBuffer)
+      const result = await this.dependencies.recognizeImage(resolved.buffer)
       if (!result || typeof result !== 'object') {
         this.dependencies.onHud?.(t('pinnedImage.hud.ocrFailed'))
         return { ok: false, error: t('pinnedImage.error.ocrFailed') }

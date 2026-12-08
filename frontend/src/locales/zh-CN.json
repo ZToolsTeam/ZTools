@@ -894,7 +894,12 @@
       "detailsAriaLabel": "明细",
       "lockedDefault": "受保护，不可选择",
       "moreActionsTitle": "更多操作 ({shortcut})",
-      "moreActionsTitleNoShortcut": "更多操作"
+      "moreActionsTitleNoShortcut": "更多操作",
+      "collapseSection": "收起分组",
+      "expandSection": "展开分组",
+      "moveSectionUp": "上移分组",
+      "moveSectionDown": "下移分组",
+      "dragToReorderSection": "拖拽调整分组顺序"
     },
     "detail": {
       "loading": "加载中…"

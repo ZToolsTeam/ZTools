@@ -17,19 +17,40 @@
           {{ fieldTitle(field) }}
         </label>
 
-        <!-- 1. Form.TextField 单行输入 -->
-        <DeclInput
-          v-if="field.type === 'Form.TextField'"
-          :id="field.props?.id"
-          data-form-text-field
-          :data-autofocus="field.props?.autoFocus ? '' : null"
-          :model-value="fieldText(field)"
-          :placeholder="field.props?.placeholder"
-          :monospace="field.props?.monospace === true"
-          :invalid="Boolean(field.props?.error)"
-          :describedby="describedBy(field)"
-          @update:model-value="value => updateFieldValue(field, value)"
-        />
+        <!-- 1. Form.TextField 单行输入（支持右侧并排行内辅助按钮，如「选择文件夹」） -->
+        <div v-if="field.type === 'Form.TextField'" class="flex items-center gap-2">
+          <DeclInput
+            :id="field.props?.id"
+            class="flex-1 min-w-0"
+            data-form-text-field
+            :data-autofocus="field.props?.autoFocus ? '' : null"
+            :model-value="fieldText(field)"
+            :placeholder="field.props?.placeholder"
+            :monospace="field.props?.monospace === true"
+            :invalid="Boolean(field.props?.error)"
+            :describedby="describedBy(field)"
+            @update:model-value="value => updateFieldValue(field, value)"
+          />
+          <button
+            v-if="field.props?.action && typeof field.props.action.onAction === 'function'"
+            type="button"
+            data-form-field-action
+            :data-form-field-action-for="field.props?.id || undefined"
+            class="decl-form-field-action-btn flex-shrink-0"
+            :disabled="Boolean(field.props.action.disabled || field.props.action.loading)"
+            :title="cleanUiText(field.props.action.label)"
+            :aria-label="cleanUiText(field.props.action.label)"
+            @click.stop="runFieldAction(field)"
+          >
+            <DeclarativeIcon
+              v-if="field.props.action.icon"
+              :icon="field.props.action.icon"
+              :size="14"
+              :class="{ 'animate-spin': Boolean(field.props.action.loading) }"
+            />
+            <span v-if="cleanUiText(field.props.action.label)">{{ cleanUiText(field.props.action.label) }}</span>
+          </button>
+        </div>
 
         <!-- 1b. Form.PasswordField 密码输入 -->
         <DeclInput
@@ -149,7 +170,9 @@ import { RcSelect } from '@/components/base'
 import { ref, computed, watch, onMounted, nextTick } from "vue";
 import DeclInput from "./DeclInput.vue";
 import DeclCheckbox from "./DeclCheckbox.vue";
+import DeclarativeIcon from "./DeclarativeIcon.vue";
 import MarkdownContent from "./MarkdownContent.vue";
+import { cleanUiText } from "../uiText.js";
 import { useAppI18n } from "@/i18n";
 
 const { t } = useAppI18n();
@@ -165,8 +188,22 @@ const props = defineProps({
   }
 });
 
-// 提交、取消与其它动作统一由宿主底栏（主动作 ⌘↵ / 后退 Esc / 动作面板 ⌘K）承担，表单内不再重复渲染按钮
-const emit = defineEmits(["submit", "trigger-action"]);
+// 提交、取消与其它动作统一由宿主底栏（主动作 ⌘↵ / 后退 Esc / 动作面板 ⌘K）承担，表单内仅渲染字段级辅助按钮
+const emit = defineEmits(["submit", "trigger-action", "action-error"]);
+
+function runFieldAction(field) {
+  const action = field?.props?.action;
+  if (!action || typeof action.onAction !== "function") return;
+  if (action.disabled || action.loading) return;
+  try {
+    const ret = action.onAction();
+    if (ret && typeof ret.catch === "function") {
+      ret.catch((err) => emit("action-error", err));
+    }
+  } catch (err) {
+    emit("action-error", err);
+  }
+}
 
 const formRootRef = ref(null);
 const formValues = ref({});
@@ -355,5 +392,40 @@ defineExpose({
 
 .decl-reveal-btn:hover {
   color: var(--rc-text-primary);
+}
+
+.decl-form-field-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--rc-radius-md);
+  border: 1px solid var(--rc-border);
+  background: var(--rc-surface-subtle);
+  color: var(--rc-text-secondary);
+  font-size: var(--rc-fs-body);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--rc-dur-fast) ease, color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease;
+}
+
+.decl-form-field-action-btn:hover:not(:disabled) {
+  background: var(--rc-surface-hover);
+  color: var(--rc-text-primary);
+  border-color: var(--rc-border-highlight);
+}
+
+.decl-form-field-action-btn:focus-visible {
+  outline: 1px solid var(--rc-accent);
+  outline-offset: 1px;
+}
+
+.decl-form-field-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 </style>

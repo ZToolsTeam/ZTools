@@ -791,7 +791,10 @@ async function runTests() {
         const allDrivesRes = await allDrivesClient.call('index_path', { path: '*', scanner: 'auto' }, 300000)
         const indexedDrives = Array.isArray(allDrivesRes.indexed_drives) ? allDrivesRes.indexed_drives : []
         console.log(`    Indexed ${allDrivesRes.total_indexed} files from drives [${indexedDrives.join(', ')}] in ${allDrivesRes.elapsed_ms}ms (${allDrivesRes.scanner_used})`)
-        assert.equal(allDrivesRes.scanner_used, 'all_drives_concurrent')
+        assert.ok(
+          ['usn_journal', 'usn_hybrid', 'all_drives_concurrent'].includes(allDrivesRes.scanner_used),
+          `Unexpected all-drives scanner_used: ${allDrivesRes.scanner_used}`
+        )
         assert.ok(indexedDrives.length >= 1, 'Must report at least one indexed drive')
         assert.ok(allDrivesRes.total_indexed > 1000, `Full drive index should exceed legacy 701 count (actual: ${allDrivesRes.total_indexed})`)
 
@@ -866,6 +869,38 @@ async function runTests() {
     } finally {
       await client.close()
     }
+  })()
+
+  // 5b. Test ztools-win-helper screen-capture color math self-test & fail-fast validation
+  await recordTest('ztools-win-helper: screen-capture HDR/ACM color math self-test & invalid payload rejection', async () => {
+    const winHelperExe = path.join(outBinDir, 'ztools-win-helper.exe')
+    assert.ok(fs.existsSync(winHelperExe), `ztools-win-helper.exe missing: ${winHelperExe}`)
+
+    const selfTest = spawnSync(winHelperExe, ['screen-capture'], {
+      input: JSON.stringify({ selfTest: true }),
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000
+    })
+    assert.equal(selfTest.status, 0, `screen-capture selfTest failed: ${selfTest.stdout} ${selfTest.stderr}`)
+    const result = JSON.parse(selfTest.stdout.trim())
+    assert.equal(result.success, true)
+    assert.equal(result.fp16Ok, true)
+    assert.equal(result.whiteOk, true)
+    assert.equal(result.yellowOk, true)
+    assert.equal(result.hdrHighlightOk, true)
+    assert.equal(result.negSafeOk, true)
+
+    const invalidReq = spawnSync(winHelperExe, ['screen-capture'], {
+      input: '{broken_json',
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 5000
+    })
+    assert.notEqual(invalidReq.status, 0)
+    const errPayload = JSON.parse(invalidReq.stdout.trim())
+    assert.equal(errPayload.success, false)
+    assert.equal(errPayload.errorCode, 'INVALID_REQUEST')
   })()
 
   // 6. Test SidecarManager in Main Process (Lifecycle, Heartbeat, Auto-restart, Degradation)

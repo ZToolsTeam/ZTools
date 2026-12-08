@@ -8,11 +8,13 @@ import ts from 'typescript'
 import {
   MAX_PINNED_WINDOWS,
   PINNED_IMAGE_INIT_CHANNEL,
+  PINNED_IMAGE_LAYOUT_CHANNEL,
   PINNED_IMAGE_WINDOW_URL,
   PinnedImageWindowManager,
   type PinnedImageDisplayLike,
   type PinnedImageInvokeReply,
   type PinnedImageIpcEvent,
+  type PinnedImageLayoutSnapshot,
   type PinnedImageLike,
   type PinnedImageOcrResult
 } from '../../src/main/platform/pinned-image-window.js'
@@ -37,6 +39,7 @@ interface FakePinnedWindow {
   focused: boolean
   url: string
   sent: Array<{ channel: string; payload: unknown }>
+  ignoreMouseCalls: Array<{ ignore: boolean; options?: { forward?: boolean } }>
   webContents: {
     id: number
     mainFrame: object
@@ -52,6 +55,7 @@ interface FakePinnedWindow {
   getBounds: () => ScreenRectangle
   setBounds: (rect: ScreenRectangle) => void
   setOpacity: (opacity: number) => void
+  setIgnoreMouseEvents: (ignore: boolean, options?: { forward?: boolean }) => void
   once: (event: string, listener: (...args: unknown[]) => void) => void
   removeListener: (event: string, listener: (...args: unknown[]) => void) => void
   emitClosed: () => void
@@ -69,6 +73,8 @@ function createHarness(config: {
   saveDialogResult?: { canceled: boolean; filePath?: string }
   writeFileThrows?: boolean
   writeClipboardThrows?: boolean
+  getShowEditToolbar?: () => Promise<boolean> | boolean
+  setShowEditToolbar?: (visible: boolean) => Promise<void> | void
 } = {}) {
   let readyHandler: ((event: PinnedImageIpcEvent, value: unknown) => void) | null = null
   let actionHandler: ((event: PinnedImageIpcEvent, value: unknown) => void) | null = null
@@ -78,6 +84,7 @@ function createHarness(config: {
   const createdWindows: FakePinnedWindow[] = []
   const hudMessages: string[] = []
   const copiedImages: PinnedImageLike[] = []
+  const copiedBuffers: Buffer[] = []
   const copiedTexts: string[] = []
   const savedFiles: Array<{ filePath: string; data: Buffer }> = []
 
@@ -91,14 +98,19 @@ function createHarness(config: {
     platform: config.platform ?? 'win32',
     ...(config.maxWindows !== undefined ? { maxWindows: config.maxWindows } : {}),
     ...(config.recognizeImage ? { recognizeImage: config.recognizeImage } : {}),
+    ...(config.getShowEditToolbar ? { getShowEditToolbar: config.getShowEditToolbar } : {}),
+    ...(config.setShowEditToolbar ? { setShowEditToolbar: config.setShowEditToolbar } : {}),
     onHud: msg => hudMessages.push(msg),
     getCursorPoint: () => config.cursorPoint ?? { x: 400, y: 300 },
     getDisplayNearestPoint: () => defaultDisplay,
     getDisplayMatching: () => defaultDisplay,
-    createNativeImage: () => ({
-      isEmpty: () => config.imageEmpty === true,
-      getSize: () => config.imageSize ?? { width: 800, height: 600 }
-    }),
+    createNativeImage: buf => {
+      copiedBuffers.push(Buffer.from(buf))
+      return {
+        isEmpty: () => config.imageEmpty === true,
+        getSize: () => config.imageSize ?? { width: 800, height: 600 }
+      }
+    },
     writeClipboardImage: img => {
       if (config.writeClipboardThrows) throw new Error('clipboard locked')
       copiedImages.push(img)
@@ -136,6 +148,7 @@ function createHarness(config: {
       const emitter = new EventEmitter()
       const mainFrame = {}
       const sent: Array<{ channel: string; payload: unknown }> = []
+      const ignoreMouseCalls: Array<{ ignore: boolean; options?: { forward?: boolean } }> = []
       const win: FakePinnedWindow = {
         nonce,
         platform: opts.platform,
@@ -146,6 +159,7 @@ function createHarness(config: {
         focused: false,
         url: PINNED_IMAGE_WINDOW_URL,
         sent,
+        ignoreMouseCalls,
         webContents: {
           id: createdWindows.length + 1,
           mainFrame,
@@ -168,6 +182,9 @@ function createHarness(config: {
         getBounds: () => ({ ...win.bounds }),
         setBounds: rect => { win.bounds = { ...rect } },
         setOpacity: opacity => { win.opacity = opacity },
+        setIgnoreMouseEvents: (ignore, options) => {
+          ignoreMouseCalls.push({ ignore, ...(options ? { options } : {}) })
+        },
         once: (event, listener) => { emitter.once(event, listener) },
         removeListener: (event, listener) => { emitter.removeListener(event, listener) },
         emitClosed: () => {
@@ -185,6 +202,7 @@ function createHarness(config: {
     createdWindows,
     hudMessages,
     copiedImages,
+    copiedBuffers,
     copiedTexts,
     savedFiles,
     getListenersDetachedCount: () => listenersDetachedCount,
@@ -537,6 +555,164 @@ describe('PinnedImageWindowManager 贴图置顶窗管理器', () => {
     assert.equal(h.getListenersDetachedCount(), 3)
     await assert.rejects(() => h.manager.pin({ pngBuffer: makePngBuffer() }), { code: 'APP_STOPPING' })
   })
+
+  it('编辑工具栏开关持久化：初始化读取、切换落盘、跨贴图延续与落盘失败 Fail-Fast', async () => {
+    let persisted = false
+    let failOnWrite = false
+    const writes: boolean[] = []
+    const h = createHarness({
+      getShowEditToolbar: async () => persisted,
+      setShowEditToolbar: async visible => {
+        if (failOnWrite) throw new Error('disk readonly')
+        persisted = visible
+        writes.push(visible)
+      }
+    })
+
+    // 首次贴图默认关闭
+    await h.manager.pin({ pngBuffer: makePngBuffer(), rect: { x: 200, y: 120, width: 320, height: 220 } })
+    const win0 = h.createdWindows[0]!
+    h.emitReady(0)
+    const init0 = win0.sent[0]!.payload as Record<string, unknown>
+    assert.equal(init0.showEditToolbar, false)
+
+    // 开启编辑工具栏 -> 落盘 true
+    const openRes = await h.invoke({ nonce: win0.nonce, type: 'set-edit-toolbar-visible', visible: true }, 0)
+    assert.deepEqual(openRes, { ok: true, showEditToolbar: true })
+    assert.deepEqual(writes, [true])
+
+    // 新贴图应自动继承持久化开启状态
+    await h.manager.pin({ pngBuffer: makePngBuffer(), rect: { x: 300, y: 160, width: 320, height: 220 } })
+    const win1 = h.createdWindows[1]!
+    h.emitReady(1)
+    const init1 = win1.sent[0]!.payload as Record<string, unknown>
+    assert.equal(init1.showEditToolbar, true)
+
+    // 落盘失败时返回 ok: false 且不篡改已持久化值
+    failOnWrite = true
+    const failRes = await h.invoke({ nonce: win1.nonce, type: 'set-edit-toolbar-visible', visible: false }, 1)
+    assert.equal(failRes.ok, false)
+    assert.equal(persisted, true)
+
+    // 非布尔参数拒绝
+    const badType = await h.invoke({ nonce: win1.nonce, type: 'set-edit-toolbar-visible', visible: 'yes' }, 1)
+    assert.equal(badType.ok, false)
+  })
+
+  it('外置编辑工具栏几何解耦、窄图对称扩展、触底避让翻转与空白区鼠标穿透', async () => {
+    const h = createHarness({
+      display: {
+        bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+        workArea: { x: 0, y: 0, width: 1920, height: 1000 },
+        scaleFactor: 2
+      }
+    })
+
+    // 1. 窄图贴图（200×160 @ (500, 300)），打开 340×40 编辑栏（无二级栏）
+    await h.manager.pin({ pngBuffer: makePngBuffer(), rect: { x: 500, y: 300, width: 200, height: 160 } })
+    const win = h.createdWindows[0]!
+    h.emitReady(0)
+
+    h.emitAction({
+      nonce: win.nonce,
+      type: 'set-chrome-layout',
+      layout: { barWidth: 340, barHeight: 40, subBarWidth: 0, subBarHeight: 0 }
+    })
+    // 下方扩展 8+40+8=56px，横向总宽 340+16=356px（左右各扩 78px），图片本体仍在 (500, 300)
+    assert.deepEqual(win.bounds, { x: 422, y: 300, width: 356, height: 216 })
+    const layoutMsg1 = win.sent.at(-1)!
+    assert.equal(layoutMsg1.channel, PINNED_IMAGE_LAYOUT_CHANNEL)
+    const snap1 = layoutMsg1.payload as PinnedImageLayoutSnapshot
+    assert.equal(snap1.placement, 'bottom')
+    assert.deepEqual(snap1.imageOffset, { x: 78, y: 0 })
+    assert.deepEqual(snap1.imageSize, { width: 200, height: 160 })
+
+    // 2. 展开二级属性条（320×36）-> 下方增至 8+40+6+36+8=98px，图片本体依然固定在 (500, 300)
+    h.emitAction({
+      nonce: win.nonce,
+      type: 'set-chrome-layout',
+      layout: { barWidth: 340, barHeight: 40, subBarWidth: 320, subBarHeight: 36 }
+    })
+    assert.deepEqual(win.bounds, { x: 422, y: 300, width: 356, height: 258 })
+
+    // 3. 有透明扩展区时支持开启与关闭鼠标穿透（带 forward: true）
+    h.emitAction({ nonce: win.nonce, type: 'set-passthrough', ignore: true })
+    assert.deepEqual(win.ignoreMouseCalls.at(-1), { ignore: true, options: { forward: true } })
+    h.emitAction({ nonce: win.nonce, type: 'set-passthrough', ignore: false })
+    assert.deepEqual(win.ignoreMouseCalls.at(-1), { ignore: false })
+
+    // 4. 拖拽至屏幕底边并触发 sync-layout -> 自动翻至贴图上方（top）
+    h.emitAction({ nonce: win.nonce, type: 'move-by', dx: 0, dy: 500 })
+    // 图片现在位于 y = 800, bottom = 960，下方仅剩 40px 不足 98px -> 翻至上方
+    h.emitAction({ nonce: win.nonce, type: 'sync-layout' })
+    const snapTop = win.sent.at(-1)!.payload as PinnedImageLayoutSnapshot
+    assert.equal(snapTop.placement, 'top')
+    assert.equal(snapTop.imageOffset.y, 98)
+    assert.equal(win.bounds.y, 800 - 98)
+
+    // 5. 关闭编辑工具栏（layout: null）-> 自动恢复窗口紧贴图片本体尺寸并复位穿透
+    h.emitAction({ nonce: win.nonce, type: 'set-passthrough', ignore: true })
+    h.emitAction({ nonce: win.nonce, type: 'set-chrome-layout', layout: null })
+    assert.deepEqual(win.bounds, { x: 500, y: 800, width: 200, height: 160 })
+    assert.deepEqual(win.ignoreMouseCalls.at(-1), { ignore: false })
+
+    // 6. 无透明扩展区时拒绝开启鼠标穿透
+    const prevCallCount = win.ignoreMouseCalls.length
+    h.emitAction({ nonce: win.nonce, type: 'set-passthrough', ignore: true })
+    assert.equal(win.ignoreMouseCalls.length, prevCallCount)
+
+    // 7. 超高全屏贴图上下皆放不下 -> 退回 inset 内嵌模式（不扩窗）
+    await h.manager.pin({ pngBuffer: makePngBuffer(), rect: { x: 100, y: 10, width: 600, height: 980 } })
+    const tallWin = h.createdWindows[1]!
+    h.emitReady(1)
+    h.emitAction({
+      nonce: tallWin.nonce,
+      type: 'set-chrome-layout',
+      layout: { barWidth: 340, barHeight: 40, subBarWidth: 0, subBarHeight: 0 }
+    }, 1)
+    const snapInset = tallWin.sent.at(-1)!.payload as PinnedImageLayoutSnapshot
+    assert.equal(snapInset.placement, 'inset')
+    assert.deepEqual(tallWin.bounds, { x: 100, y: 10, width: 600, height: 980 })
+  })
+
+  it('带标注合成 PNG 覆盖 copy / save-as / ocr，且严格拦截非法字节流并不污染原图', async () => {
+    const ocrInputs: Buffer[] = []
+    const h = createHarness({
+      recognizeImage: async buf => {
+        ocrInputs.push(Buffer.from(buf))
+        return { ok: true, text: 'annotated-ocr' }
+      }
+    })
+    const originalPng = makePngBuffer([1, 1, 1, 1])
+    const annotatedPng = new Uint8Array(makePngBuffer([9, 9, 9, 9]))
+    await h.manager.pin({ pngBuffer: originalPng })
+    const win = h.createdWindows[0]!
+
+    // 合法合成 PNG 覆盖 copy / save-as / ocr
+    const copyRes = await h.invoke({ nonce: win.nonce, type: 'copy', pngBytes: annotatedPng })
+    assert.deepEqual(copyRes, { ok: true })
+    assert.equal(h.copiedBuffers.at(-1)!.equals(Buffer.from(annotatedPng)), true)
+
+    const saveRes = await h.invoke({ nonce: win.nonce, type: 'save-as', pngBytes: annotatedPng })
+    assert.deepEqual(saveRes, { ok: true, savedAsPath: 'D:\\shots\\pin.png' })
+    assert.equal(h.savedFiles.at(-1)!.data.equals(Buffer.from(annotatedPng)), true)
+
+    const ocrRes = await h.invoke({ nonce: win.nonce, type: 'ocr', pngBytes: annotatedPng })
+    assert.deepEqual(ocrRes, { ok: true, text: 'annotated-ocr' })
+    assert.equal(ocrInputs.at(-1)!.equals(Buffer.from(annotatedPng)), true)
+
+    // 再次不带 pngBytes 应仍使用未污染的原图
+    await h.invoke({ nonce: win.nonce, type: 'save-as' })
+    assert.equal(h.savedFiles.at(-1)!.data.equals(originalPng), true)
+
+    // 非法非 PNG 魔数 / 空字节流 -> Fail-Fast 拒绝
+    const badMagic = await h.invoke({ nonce: win.nonce, type: 'copy', pngBytes: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]) })
+    assert.equal(badMagic.ok, false)
+    const emptyBytes = await h.invoke({ nonce: win.nonce, type: 'save-as', pngBytes: new Uint8Array(0) })
+    assert.equal(emptyBytes.ok, false)
+    const badType = await h.invoke({ nonce: win.nonce, type: 'ocr', pngBytes: 'not-bytes' })
+    assert.equal(badType.ok, false)
+  })
 })
 
 describe('贴图 IPC 契约、权限表与预加载安全桥校验', () => {
@@ -618,6 +794,8 @@ describe('贴图 IPC 契约、权限表与预加载安全桥校验', () => {
         Number,
         Object,
         Promise,
+        Array,
+        Uint8Array,
         contextBridge: {
           exposeInMainWorld: (name: string, value: Record<string, (...args: unknown[]) => unknown>) => {
             exposed[name] = value
@@ -655,9 +833,14 @@ describe('贴图 IPC 契约、权限表与预加载安全桥校验', () => {
     assert.deepEqual(Object.keys(api), [
       'ready',
       'onInit',
+      'onLayout',
       'moveBy',
       'setScale',
       'setOpacity',
+      'setChromeLayout',
+      'syncLayout',
+      'setPassthrough',
+      'setEditToolbarVisible',
       'copy',
       'saveAs',
       'ocr',
@@ -665,14 +848,21 @@ describe('贴图 IPC 契约、权限表与预加载安全桥校验', () => {
       'closeAll'
     ])
 
-    // 校验 onInit 按 nonce 过滤
+    // 校验 onInit / onLayout 按 nonce 过滤
     const receivedInit: unknown[] = []
+    const receivedLayout: unknown[] = []
     api.onInit!((p: unknown) => receivedInit.push(p))
+    api.onLayout!((p: unknown) => receivedLayout.push(p))
     for (const fn of env.listeners.get('ztools:pinned-image-init') ?? []) {
       fn({}, { nonce: 'foreign', pinId: 'x' })
       fn({}, { nonce, pinId: 'pin-1' })
     }
+    for (const fn of env.listeners.get('ztools:pinned-image-layout') ?? []) {
+      fn({}, { nonce: 'foreign', placement: 'bottom' })
+      fn({}, { nonce, placement: 'top' })
+    }
     assert.deepEqual(JSON.parse(JSON.stringify(receivedInit)), [{ nonce, pinId: 'pin-1' }])
+    assert.deepEqual(JSON.parse(JSON.stringify(receivedLayout)), [{ nonce, placement: 'top' }])
 
     // 非法数值调用必须被静默过滤
     api.moveBy!(Number.NaN, 10)
@@ -680,6 +870,9 @@ describe('贴图 IPC 契约、权限表与预加载安全桥校验', () => {
     api.setScale!(0)
     api.setScale!(-2)
     api.setOpacity!(Number.POSITIVE_INFINITY)
+    api.setChromeLayout!({ barWidth: -1, barHeight: 40 })
+    api.setChromeLayout!({ barWidth: 5000, barHeight: 40 })
+    api.setPassthrough!('yes')
     assert.equal(env.sent.length, 0)
 
     // 合法 send 调用自动附加 nonce
@@ -687,21 +880,47 @@ describe('贴图 IPC 契约、权限表与预加载安全桥校验', () => {
     api.moveBy!(12, -8)
     api.setScale!(1.5)
     api.setOpacity!(0.8)
+    api.setChromeLayout!({ barWidth: 340, barHeight: 40, subBarWidth: 280, subBarHeight: 36 })
+    api.setChromeLayout!(null)
+    api.syncLayout!()
+    api.setPassthrough!(true)
     assert.deepEqual(JSON.parse(JSON.stringify(env.sent)), [
       ['ztools:pinned-image-ready', { nonce }],
       ['ztools:pinned-image-action', { nonce, type: 'move-by', dx: 12, dy: -8 }],
       ['ztools:pinned-image-action', { nonce, type: 'set-scale', scale: 1.5 }],
-      ['ztools:pinned-image-action', { nonce, type: 'set-opacity', opacity: 0.8 }]
+      ['ztools:pinned-image-action', { nonce, type: 'set-opacity', opacity: 0.8 }],
+      ['ztools:pinned-image-action', { nonce, type: 'set-chrome-layout', layout: { barWidth: 340, barHeight: 40, subBarWidth: 280, subBarHeight: 36 } }],
+      ['ztools:pinned-image-action', { nonce, type: 'set-chrome-layout', layout: null }],
+      ['ztools:pinned-image-action', { nonce, type: 'sync-layout' }],
+      ['ztools:pinned-image-action', { nonce, type: 'set-passthrough', ignore: true }]
     ])
 
-    // 合法 invoke 调用自动附加 nonce
+    // 合法与非法 invoke 调用校验
+    const badVisible = await api.setEditToolbarVisible!('true') as Record<string, unknown>
+    assert.equal(badVisible.ok, false)
+    const badCopyBytes = await api.copy!('invalid') as Record<string, unknown>
+    assert.equal(badCopyBytes.ok, false)
+    assert.equal(env.invoked.length, 0)
+
+    const samplePng = new Uint8Array([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    await api.setEditToolbarVisible!(true)
     await api.copy!()
+    await api.copy!(samplePng)
     await api.saveAs!()
     await api.ocr!()
     await api.close!()
     await api.closeAll!()
-    assert.deepEqual(JSON.parse(JSON.stringify(env.invoked)), [
-      ['ztools:pinned-image-invoke', { nonce, type: 'copy' }],
+    assert.equal(env.invoked.length, 7)
+    assert.deepEqual(JSON.parse(JSON.stringify(env.invoked[0])), [
+      'ztools:pinned-image-invoke',
+      { nonce, type: 'set-edit-toolbar-visible', visible: true }
+    ])
+    assert.deepEqual(JSON.parse(JSON.stringify(env.invoked[1])), [
+      'ztools:pinned-image-invoke',
+      { nonce, type: 'copy' }
+    ])
+    assert.equal((env.invoked[2]![1] as Record<string, unknown>).pngBytes instanceof Uint8Array, true)
+    assert.deepEqual(JSON.parse(JSON.stringify(env.invoked.slice(3))), [
       ['ztools:pinned-image-invoke', { nonce, type: 'save-as' }],
       ['ztools:pinned-image-invoke', { nonce, type: 'ocr' }],
       ['ztools:pinned-image-invoke', { nonce, type: 'close' }],

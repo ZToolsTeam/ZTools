@@ -36,7 +36,10 @@
 #include <unordered_map>
 #include <memory>
 #include <cwchar>
+#include <cctype>
+#include <cstddef>
 #include <algorithm>
+#include <exception>
 
 #include "pinyin.hpp"
 #include "query_engine.hpp"
@@ -152,6 +155,75 @@ inline void FinalizeFileEntryMetadata(FileEntry& e) {
   }
 }
 
+inline std::wstring ToWindowsLongPath(const std::wstring& path) {
+#ifdef _WIN32
+  if (path.size() < 240) return path;
+  if (path.rfind(L"\\\\?\\", 0) == 0) return path;
+  if (path.rfind(L"\\\\", 0) == 0) {
+    return L"\\\\?\\UNC\\" + path.substr(2);
+  }
+  if (path.size() >= 2 && path[1] == L':') {
+    return L"\\\\?\\" + path;
+  }
+#endif
+  return path;
+}
+
+inline bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+// Windows 下由 USN 扫描器、实时监听器与并发目录扫描器共用的高噪声目录黑名单
+inline bool IsBlacklistedWindowsDirNameUtf8(std::string_view name) noexcept {
+  return AsciiEqualsIgnoreCase(name, "Windows") ||
+         AsciiEqualsIgnoreCase(name, "Windows.old") ||
+         AsciiEqualsIgnoreCase(name, "WinSxS") ||
+         AsciiEqualsIgnoreCase(name, "WindowsApps") ||
+         AsciiEqualsIgnoreCase(name, "ModifiableWindowsApps") ||
+         AsciiEqualsIgnoreCase(name, "Windows Kits") ||
+         AsciiEqualsIgnoreCase(name, "Windows Defender") ||
+         AsciiEqualsIgnoreCase(name, "Windows Mail") ||
+         AsciiEqualsIgnoreCase(name, "Windows Media Player") ||
+         AsciiEqualsIgnoreCase(name, "Windows NT") ||
+         AsciiEqualsIgnoreCase(name, "Windows Photo Viewer") ||
+         AsciiEqualsIgnoreCase(name, "Windows Portable Devices") ||
+         AsciiEqualsIgnoreCase(name, "Windows Security") ||
+         AsciiEqualsIgnoreCase(name, "WindowsPowerShell") ||
+         AsciiEqualsIgnoreCase(name, "Microsoft Shared") ||
+         AsciiEqualsIgnoreCase(name, "Reference Assemblies") ||
+         AsciiEqualsIgnoreCase(name, "SymCache") ||
+         AsciiEqualsIgnoreCase(name, "symbols") ||
+         AsciiEqualsIgnoreCase(name, "PerfLogs") ||
+         AsciiEqualsIgnoreCase(name, "Recovery") ||
+         AsciiEqualsIgnoreCase(name, "Config.Msi") ||
+         AsciiEqualsIgnoreCase(name, "MSOCache") ||
+         AsciiEqualsIgnoreCase(name, "$RECYCLE.BIN") ||
+         AsciiEqualsIgnoreCase(name, "System Volume Information") ||
+         AsciiEqualsIgnoreCase(name, "node_modules") ||
+         AsciiEqualsIgnoreCase(name, "__pycache__") ||
+         AsciiEqualsIgnoreCase(name, "target") ||
+         AsciiEqualsIgnoreCase(name, "CMakeFiles") ||
+         AsciiEqualsIgnoreCase(name, "dist") ||
+         AsciiEqualsIgnoreCase(name, "build") ||
+         AsciiEqualsIgnoreCase(name, "coverage") ||
+         AsciiEqualsIgnoreCase(name, "obj") ||
+         AsciiEqualsIgnoreCase(name, "venv") ||
+         AsciiEqualsIgnoreCase(name, "bower_components") ||
+         AsciiEqualsIgnoreCase(name, "GPUCache") ||
+         AsciiEqualsIgnoreCase(name, "Code Cache") ||
+         AsciiEqualsIgnoreCase(name, "CachedData") ||
+         AsciiEqualsIgnoreCase(name, "DawnCache") ||
+         AsciiEqualsIgnoreCase(name, "Crashpad");
+}
+
 class IFileScanner {
 public:
   virtual ~IFileScanner() = default;
@@ -162,14 +234,292 @@ public:
 // Abstracted NTFS MFT / USN Journal Scanner
 class UsnJournalScanner : public IFileScanner {
 public:
+  struct DirNode {
+    uint64_t parent_frn = 0;
+    std::string name;
+    bool excluded = false;
+  };
+
+  struct RawItem {
+    uint64_t frn = 0;
+    uint64_t parent_frn = 0;
+    std::string name;
+    uint64_t mtime = 0;
+    bool is_dir = false;
+    bool is_hidden = false;
+  };
+
+  struct VolumeSnapshotMeta {
+    uint64_t journal_id = 0;
+    int64_t next_usn = 0;
+    std::unordered_map<uint64_t, DirNode> dir_map;
+  };
+
+  explicit UsnJournalScanner(
+    const std::atomic<bool>* cancel_flag = nullptr,
+    size_t max_entries = 0
+  ) : cancel_flag_(cancel_flag), max_entries_(max_entries) {}
+
   const char* GetName() const override { return "usn_journal"; }
 
-  bool Scan(const std::wstring& target, std::vector<FileEntry>& out_entries) override {
+  static bool ShouldExcludeDirectoryName(std::string_view name, uint32_t file_attributes) noexcept {
+    if (name.empty() || name[0] == '$' || name[0] == '.') {
+      return true;
+    }
+#ifdef _WIN32
+    const bool is_hidden = (file_attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+    const bool is_system = (file_attributes & FILE_ATTRIBUTE_SYSTEM) != 0;
+    if (is_hidden && is_system) {
+      return true;
+    }
+#else
+    (void)file_attributes;
+#endif
+    return IsBlacklistedWindowsDirNameUtf8(name);
+  }
+
+  static std::string NormalizePrefixLower(std::string_view raw) {
+    std::string out(raw);
+    for (char& c : out) {
+      if (c == '/') c = '\\';
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    while (out.size() > 1 && out.back() == '\\') {
+      if (out.size() == 3 && out[1] == ':') break;
+      out.pop_back();
+    }
+    if (out.size() == 2 && out[1] == ':') {
+      out.push_back('\\');
+    }
+    return out;
+  }
+
+  static bool MatchesSubdirPrefix(std::string_view path, std::string_view norm_prefix) noexcept {
+    if (norm_prefix.empty()) return true;
+    if (path.size() < norm_prefix.size()) return false;
+    for (size_t i = 0; i < norm_prefix.size(); ++i) {
+      char c = path[i];
+      if (c == '/') c = '\\';
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      if (c != norm_prefix[i]) return false;
+    }
+    if (path.size() == norm_prefix.size()) return false;
+    if (norm_prefix.back() == '\\') return true;
+    const char next = path[norm_prefix.size()];
+    return next == '\\' || next == '/';
+  }
+
+  // 解析 USN 原始条目并还原路径（含哨兵排除子树与子目录前缀过滤，便于跨平台单元测试）
+  static void ResolveEntries(
+    const std::string& drive_root_utf8,
+    const std::string& target_filter_prefix,
+    const std::unordered_map<uint64_t, DirNode>& dir_map,
+    const std::vector<RawItem>& raw_items,
+    std::vector<FileEntry>& out_entries,
+    const std::atomic<bool>* cancel_flag = nullptr,
+    size_t max_entries = 0
+  ) {
+    struct ResolvedDir {
+      std::string path;
+      bool excluded = false;
+    };
+
+    const std::string norm_prefix = target_filter_prefix.empty()
+      ? std::string()
+      : NormalizePrefixLower(target_filter_prefix);
+
+    std::unordered_map<uint64_t, ResolvedDir> resolved_dir_paths;
+    resolved_dir_paths.reserve(dir_map.size());
+
+    auto resolve_dir_path = [&](uint64_t frn) -> const ResolvedDir& {
+      auto cached = resolved_dir_paths.find(frn);
+      if (cached != resolved_dir_paths.end()) return cached->second;
+
+      std::vector<std::string> segments;
+      std::vector<uint64_t> chain;
+      uint64_t curr = frn;
+      bool excluded = false;
+      std::string base = drive_root_utf8;
+
+      for (int depth = 0; depth < 128; ++depth) {
+        auto it_cached = resolved_dir_paths.find(curr);
+        if (it_cached != resolved_dir_paths.end()) {
+          if (it_cached->second.excluded) {
+            excluded = true;
+          } else {
+            base = it_cached->second.path;
+          }
+          break;
+        }
+        auto it = dir_map.find(curr);
+        if (it == dir_map.end()) {
+          break;
+        }
+        if (it->second.excluded) {
+          excluded = true;
+          break;
+        }
+        if (it->second.parent_frn == curr) {
+          break;
+        }
+        segments.push_back(it->second.name);
+        chain.push_back(curr);
+        curr = it->second.parent_frn;
+      }
+
+      if (excluded) {
+        for (uint64_t node_frn : chain) {
+          resolved_dir_paths.emplace(node_frn, ResolvedDir{"", true});
+        }
+        return resolved_dir_paths.emplace(frn, ResolvedDir{"", true}).first->second;
+      }
+
+      std::string full = std::move(base);
+      for (auto rit = segments.rbegin(); rit != segments.rend(); ++rit) {
+        full += "\\";
+        full += *rit;
+      }
+      return resolved_dir_paths.emplace(frn, ResolvedDir{std::move(full), false}).first->second;
+    };
+
+    const size_t initial_size = out_entries.size();
+    const size_t target_cap = (max_entries > 0) ? (std::min)(raw_items.size(), max_entries) : raw_items.size();
+    out_entries.reserve(initial_size + target_cap);
+
+    for (const auto& item : raw_items) {
+      if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+        break;
+      }
+      if (max_entries > 0 && (out_entries.size() - initial_size) >= max_entries) {
+        break;
+      }
+
+      const ResolvedDir& parent_dir = resolve_dir_path(item.parent_frn);
+      if (parent_dir.excluded) {
+        continue;
+      }
+
+      std::string full_path = parent_dir.path + "\\" + item.name;
+      if (!norm_prefix.empty() && !MatchesSubdirPrefix(full_path, norm_prefix)) {
+        continue;
+      }
+
+      FileEntry entry;
+      entry.name = item.name;
+      entry.path = std::move(full_path);
+      entry.is_dir = item.is_dir;
+      entry.is_hidden = item.is_hidden;
+      entry.mtime = item.mtime;
+
+      FinalizeFileEntryMetadata(entry);
+      out_entries.push_back(std::move(entry));
+    }
+  }
+
+#ifdef _WIN32
+  // 严格校验 USN_RECORD_V2 缓冲区边界与版本号后提取记录（可供单元测试直接喂入畸形缓冲区验证）
+  static size_t ParseUsnBuffer(
+    const BYTE* buffer,
+    DWORD bytes_returned,
+    std::unordered_map<uint64_t, DirNode>& dir_map,
+    std::vector<RawItem>& raw_items,
+    const std::atomic<bool>* cancel_flag = nullptr
+  ) {
+    if (buffer == nullptr || bytes_returned <= sizeof(USN)) {
+      return 0;
+    }
+    size_t parsed = 0;
+    DWORD offset = sizeof(USN);
+    while (offset < bytes_returned) {
+      if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+        break;
+      }
+      if (bytes_returned - offset < sizeof(USN_RECORD_COMMON_HEADER)) {
+        break;
+      }
+      const auto* header = reinterpret_cast<const USN_RECORD_COMMON_HEADER*>(buffer + offset);
+      if (header->RecordLength < sizeof(USN_RECORD_COMMON_HEADER)) {
+        break;
+      }
+      if (header->RecordLength > bytes_returned - offset) {
+        break;
+      }
+
+      if (header->MajorVersion == 2 && header->RecordLength >= offsetof(USN_RECORD_V2, FileName)) {
+        const auto* record = reinterpret_cast<const USN_RECORD_V2*>(buffer + offset);
+        const DWORD fn_offset = record->FileNameOffset;
+        const DWORD fn_length = record->FileNameLength;
+        if (fn_offset >= offsetof(USN_RECORD_V2, FileName) &&
+            fn_offset <= record->RecordLength &&
+            fn_length <= record->RecordLength - fn_offset &&
+            (fn_length % sizeof(wchar_t)) == 0) {
+          std::wstring wname(
+            reinterpret_cast<const wchar_t*>(reinterpret_cast<const BYTE*>(record) + fn_offset),
+            fn_length / sizeof(wchar_t)
+          );
+          std::string name = WideToUtf8(wname);
+          const DWORD attrs = record->FileAttributes;
+          const bool is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+          const bool is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+          const bool is_system = (attrs & FILE_ATTRIBUTE_SYSTEM) != 0;
+
+          if (is_dir) {
+            const bool excluded = ShouldExcludeDirectoryName(name, attrs);
+            dir_map[static_cast<uint64_t>(record->FileReferenceNumber)] = DirNode{
+              static_cast<uint64_t>(record->ParentFileReferenceNumber),
+              excluded ? std::string() : name,
+              excluded
+            };
+            if (!excluded) {
+              raw_items.push_back(RawItem{
+                static_cast<uint64_t>(record->FileReferenceNumber),
+                static_cast<uint64_t>(record->ParentFileReferenceNumber),
+                std::move(name),
+                static_cast<uint64_t>(record->TimeStamp.QuadPart),
+                true,
+                is_hidden
+              });
+              ++parsed;
+            }
+          } else {
+            // 过滤元文件、临时/系统文件和空名称；普通隐藏文件保留并记录 is_hidden
+            if (!name.empty() && name[0] != '$' && !is_system &&
+                (attrs & (FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_VIRTUAL)) == 0) {
+              raw_items.push_back(RawItem{
+                static_cast<uint64_t>(record->FileReferenceNumber),
+                static_cast<uint64_t>(record->ParentFileReferenceNumber),
+                std::move(name),
+                static_cast<uint64_t>(record->TimeStamp.QuadPart),
+                false,
+                is_hidden
+              });
+              ++parsed;
+            }
+          }
+        }
+      }
+
+      offset += header->RecordLength;
+    }
+    return parsed;
+  }
+#endif
+
+  bool ScanWithMeta(
+    const std::wstring& target,
+    std::vector<FileEntry>& out_entries,
+    VolumeSnapshotMeta* out_meta = nullptr
+  ) {
 #ifndef _WIN32
     (void)target;
     (void)out_entries;
+    (void)out_meta;
     return false;
 #else
+    if (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed)) {
+      return false;
+    }
+
     // Determine volume from path, e.g. "C:\\..." -> "\\\\.\\C:" and drive root "C:"
     std::wstring drive_prefix = L"C:";
     if (target.size() >= 2 && target[1] == L':') {
@@ -189,19 +539,17 @@ public:
     );
 
     if (hVol == INVALID_HANDLE_VALUE) {
-      // Typically ERROR_ACCESS_DENIED without admin elevation or not an NTFS drive
       return false;
     }
 
-    USN_JOURNAL_DATA journalData;
+    USN_JOURNAL_DATA journalData{};
     DWORD bytesReturned = 0;
     if (!DeviceIoControl(hVol, FSCTL_QUERY_USN_JOURNAL, NULL, 0, &journalData, sizeof(journalData), &bytesReturned, NULL)) {
       CloseHandle(hVol);
       return false;
     }
 
-    // USN Journal is available and accessible!
-    MFT_ENUM_DATA_V0 enumData;
+    MFT_ENUM_DATA_V0 enumData{};
     enumData.StartFileReferenceNumber = 0;
     enumData.LowUsn = 0;
     enumData.HighUsn = journalData.NextUsn;
@@ -209,106 +557,52 @@ public:
     constexpr DWORD kBufferSize = 64 * 1024;
     std::vector<BYTE> buffer(kBufferSize);
 
-    struct RawUsnItem {
-      DWORDLONG frn = 0;
-      DWORDLONG parent_frn = 0;
-      std::string name;
-      uint64_t mtime = 0;
-      bool is_dir = false;
-    };
-    struct DirNode {
-      DWORDLONG parent_frn = 0;
-      std::string name;
-    };
-
-    std::vector<RawUsnItem> raw_items;
-    std::unordered_map<DWORDLONG, DirNode> dir_map;
+    std::vector<RawItem> raw_items;
+    std::unordered_map<uint64_t, DirNode> dir_map;
+    bool cancelled = false;
 
     while (DeviceIoControl(hVol, FSCTL_ENUM_USN_DATA, &enumData, sizeof(enumData), buffer.data(), kBufferSize, &bytesReturned, NULL)) {
+      if (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed)) {
+        cancelled = true;
+        break;
+      }
       if (bytesReturned <= sizeof(USN)) break;
 
-      DWORD offset = sizeof(USN);
-      while (offset < bytesReturned) {
-        auto* record = reinterpret_cast<USN_RECORD_V2*>(buffer.data() + offset);
-        if (record->RecordLength == 0) break;
-
-        std::wstring wname(
-          reinterpret_cast<wchar_t*>(reinterpret_cast<BYTE*>(record) + record->FileNameOffset),
-          record->FileNameLength / sizeof(wchar_t)
-        );
-        std::string name = WideToUtf8(wname);
-        const bool is_dir = (record->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-
-        if (!name.empty() && name[0] != '$') {
-          if (is_dir) {
-            dir_map[record->FileReferenceNumber] = {record->ParentFileReferenceNumber, name};
-          }
-          raw_items.push_back({
-            record->FileReferenceNumber,
-            record->ParentFileReferenceNumber,
-            std::move(name),
-            static_cast<uint64_t>(record->TimeStamp.QuadPart),
-            is_dir
-          });
-        }
-
-        offset += record->RecordLength;
-      }
-
+      ParseUsnBuffer(buffer.data(), bytesReturned, dir_map, raw_items, cancel_flag_);
       enumData.StartFileReferenceNumber = *reinterpret_cast<DWORDLONG*>(buffer.data());
     }
 
     CloseHandle(hVol);
-
-    // Reconstruct real drive paths ("C:\dir\file") from ParentFileReferenceNumber chain
-    std::unordered_map<DWORDLONG, std::string> resolved_dir_paths;
-    resolved_dir_paths.reserve(dir_map.size());
-    auto resolve_dir_path = [&](DWORDLONG frn) -> const std::string& {
-      auto cached = resolved_dir_paths.find(frn);
-      if (cached != resolved_dir_paths.end()) return cached->second;
-
-      std::vector<std::string> segments;
-      DWORDLONG curr = frn;
-      for (int depth = 0; depth < 128; ++depth) {
-        auto it_cached = resolved_dir_paths.find(curr);
-        if (it_cached != resolved_dir_paths.end()) {
-          std::string base = it_cached->second;
-          for (auto rit = segments.rbegin(); rit != segments.rend(); ++rit) {
-            base += "\\";
-            base += *rit;
-          }
-          return resolved_dir_paths.emplace(frn, std::move(base)).first->second;
-        }
-        auto it = dir_map.find(curr);
-        if (it == dir_map.end() || it->second.parent_frn == curr) break;
-        segments.push_back(it->second.name);
-        curr = it->second.parent_frn;
-      }
-
-      std::string full = drive_root_utf8;
-      for (auto rit = segments.rbegin(); rit != segments.rend(); ++rit) {
-        full += "\\";
-        full += *rit;
-      }
-      return resolved_dir_paths.emplace(frn, std::move(full)).first->second;
-    };
-
-    out_entries.reserve(out_entries.size() + raw_items.size());
-    for (auto& item : raw_items) {
-      const std::string& parent_path = resolve_dir_path(item.parent_frn);
-      FileEntry entry;
-      entry.name = std::move(item.name);
-      entry.path = parent_path + "\\" + entry.name;
-      entry.is_dir = item.is_dir;
-      entry.mtime = item.mtime;
-
-      FinalizeFileEntryMetadata(entry);
-      out_entries.push_back(std::move(entry));
+    if (cancelled) {
+      return false;
     }
 
-    return !raw_items.empty();
+    // 判断是否为卷内子目录目标
+    std::string target_utf8 = WideToUtf8(target);
+    std::string norm_target = NormalizePrefixLower(target_utf8);
+    std::string norm_root = NormalizePrefixLower(drive_root_utf8);
+    const std::string filter_prefix = (norm_target == norm_root) ? std::string() : target_utf8;
+
+    const size_t before_count = out_entries.size();
+    ResolveEntries(drive_root_utf8, filter_prefix, dir_map, raw_items, out_entries, cancel_flag_, max_entries_);
+
+    if (out_meta != nullptr) {
+      out_meta->journal_id = static_cast<uint64_t>(journalData.UsnJournalID);
+      out_meta->next_usn = static_cast<int64_t>(journalData.NextUsn);
+      out_meta->dir_map = std::move(dir_map);
+    }
+
+    return out_entries.size() > before_count || !raw_items.empty();
 #endif
   }
+
+  bool Scan(const std::wstring& target, std::vector<FileEntry>& out_entries) override {
+    return ScanWithMeta(target, out_entries, nullptr);
+  }
+
+private:
+  const std::atomic<bool>* cancel_flag_ = nullptr;
+  size_t max_entries_ = 0;
 };
 
 // High-performance Concurrent Multi-threaded Directory Scanner
@@ -788,8 +1082,9 @@ private:
     std::wstring& out_final_path
   ) {
     out_final_path.clear();
+    const std::wstring open_path = ToWindowsLongPath(path);
     HANDLE hDir = CreateFileW(
-      path.c_str(),
+      open_path.c_str(),
       FILE_READ_ATTRIBUTES,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
       NULL,
@@ -942,93 +1237,118 @@ private:
 
     for (size_t t = 0; t < thread_count_; ++t) {
       workers.emplace_back([&, t]() {
-        std::vector<FileEntry>& local_entries = thread_entries[t];
-        local_entries.reserve(8192);
+        try {
+          std::vector<FileEntry>& local_entries = thread_entries[t];
+          local_entries.reserve(8192);
 
-        while (true) {
-          if (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed)) {
-            {
-              std::lock_guard<std::mutex> lock(queue_mutex);
-              done.store(true);
-            }
-            cv.notify_all();
-            break;
-          }
-
-          QueueItem current_item;
-          {
-            std::unique_lock<std::mutex> lock(queue_mutex);
-            cv.wait(lock, [&]() {
-              return !dir_queue.empty() || done.load();
-            });
-
-            if (done.load() && dir_queue.empty()) {
+          while (true) {
+            if (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed)) {
+              {
+                std::lock_guard<std::mutex> lock(queue_mutex);
+                std::queue<QueueItem> empty;
+                std::swap(dir_queue, empty);
+                done.store(true);
+              }
+              cv.notify_all();
               break;
             }
 
-            if (!dir_queue.empty()) {
-              current_item = std::move(dir_queue.front());
-              dir_queue.pop();
-              active_workers++;
-            } else {
-              continue;
+            QueueItem current_item;
+            {
+              std::unique_lock<std::mutex> lock(queue_mutex);
+              cv.wait(lock, [&]() {
+                return !dir_queue.empty() || done.load();
+              });
+
+              if (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed)) {
+                std::queue<QueueItem> empty;
+                std::swap(dir_queue, empty);
+                done.store(true);
+                cv.notify_all();
+                break;
+              }
+
+              if (done.load() && dir_queue.empty()) {
+                break;
+              }
+
+              if (!dir_queue.empty()) {
+                current_item = std::move(dir_queue.front());
+                dir_queue.pop();
+                active_workers++;
+              } else {
+                continue;
+              }
             }
-          }
 
-          std::atomic<size_t>& counter_ref =
-            (quota && current_item.quota_group < quota->group_count && quota->counts)
-              ? quota->counts[current_item.quota_group]
-              : total_collected;
-          const size_t effective_limit =
-            quota ? quota->max_per_group : max_entries_;
+            std::atomic<size_t>& counter_ref =
+              (quota && current_item.quota_group < quota->group_count && quota->counts)
+                ? quota->counts[current_item.quota_group]
+                : total_collected;
+            const size_t effective_limit =
+              quota ? quota->max_per_group : max_entries_;
 
-          const bool group_already_full =
-            (effective_limit > 0 && counter_ref.load(std::memory_order_relaxed) >= effective_limit);
-
-          std::vector<DiscoveredSubdir> subdirs;
-          if (!done.load(std::memory_order_relaxed) && !group_already_full) {
-            ScanSingleDirectory(
-              current_item.path,
-              current_item.restricted_depth,
-              local_entries,
-              subdirs,
-              counter_ref,
-              effective_limit,
-              cancel_flag_,
-              visited_tracker
-            );
-          }
-
-          {
-            std::lock_guard<std::mutex> lock(queue_mutex);
-            const bool cancelled = (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed));
-            const bool item_limit_reached =
+            const bool group_already_full =
               (effective_limit > 0 && counter_ref.load(std::memory_order_relaxed) >= effective_limit);
-            const bool global_limit_reached = (!quota && item_limit_reached);
-            const bool depth_allowed = (max_depth_ == 0 || current_item.depth + 1 < max_depth_);
 
-            if (!cancelled && !item_limit_reached) {
-              if (depth_allowed) {
-                for (auto& sd : subdirs) {
-                  dir_queue.push({std::move(sd.path), current_item.depth + 1, current_item.quota_group, sd.restricted_depth});
+            std::vector<DiscoveredSubdir> subdirs;
+            if (!done.load(std::memory_order_relaxed) && !group_already_full) {
+              try {
+                ScanSingleDirectory(
+                  current_item.path,
+                  current_item.restricted_depth,
+                  local_entries,
+                  subdirs,
+                  counter_ref,
+                  effective_limit,
+                  cancel_flag_,
+                  visited_tracker
+                );
+              } catch (...) {
+                // 单目录异常隔离，避免拖垮整个扫描线程池
+              }
+            }
+
+            {
+              std::lock_guard<std::mutex> lock(queue_mutex);
+              const bool cancelled = (cancel_flag_ && cancel_flag_->load(std::memory_order_relaxed));
+              const bool item_limit_reached =
+                (effective_limit > 0 && counter_ref.load(std::memory_order_relaxed) >= effective_limit);
+              const bool global_limit_reached = (!quota && item_limit_reached);
+              const bool depth_allowed = (max_depth_ == 0 || current_item.depth + 1 < max_depth_);
+
+              if (!cancelled && !item_limit_reached) {
+                if (depth_allowed) {
+                  for (auto& sd : subdirs) {
+                    dir_queue.push({std::move(sd.path), current_item.depth + 1, current_item.quota_group, sd.restricted_depth});
+                  }
+                } else if (out_boundary_dirs != nullptr) {
+                  for (auto& sd : subdirs) {
+                    out_boundary_dirs->push_back({std::move(sd.path), current_item.quota_group, sd.restricted_depth});
+                  }
                 }
-              } else if (out_boundary_dirs != nullptr) {
-                for (auto& sd : subdirs) {
-                  out_boundary_dirs->push_back({std::move(sd.path), current_item.quota_group, sd.restricted_depth});
+              } else if (cancelled || global_limit_reached) {
+                // 仅在全局取消或非分组模式达到全局配额时清空队列；多盘分组模式下单盘满配额不影响其他盘继续扫
+                std::queue<QueueItem> empty;
+                std::swap(dir_queue, empty);
+                if (cancelled) {
+                  done.store(true);
                 }
               }
-            } else if (cancelled || global_limit_reached) {
-              // 仅在全局取消或非分组模式达到全局配额时清空队列；多盘分组模式下单盘满配额不影响其他盘继续扫
-              std::queue<QueueItem> empty;
-              std::swap(dir_queue, empty);
-            }
 
-            active_workers--;
-            if (active_workers.load() == 0 && dir_queue.empty()) {
-              done.store(true);
+              active_workers--;
+              if (active_workers.load() == 0 && dir_queue.empty()) {
+                done.store(true);
+              }
+              cv.notify_all();
             }
-            cv.notify_all();
           }
+        } catch (...) {
+          std::lock_guard<std::mutex> lock(queue_mutex);
+          if (active_workers.load() == 0 && dir_queue.empty()) {
+            done.store(true);
+          }
+          cv.notify_all();
         }
       });
     }
@@ -1062,7 +1382,8 @@ private:
   ) {
 #ifdef _WIN32
     const bool has_trailing_slash = !dir.empty() && (dir.back() == L'\\' || dir.back() == L'/');
-    std::wstring search_pattern = has_trailing_slash ? (dir + L"*") : (dir + L"\\*");
+    std::wstring raw_pattern = has_trailing_slash ? (dir + L"*") : (dir + L"\\*");
+    std::wstring search_pattern = ToWindowsLongPath(raw_pattern);
     WIN32_FIND_DATAW find_data;
     HANDLE hFind = FindFirstFileExW(
       search_pattern.c_str(),

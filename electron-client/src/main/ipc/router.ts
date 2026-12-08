@@ -48,6 +48,7 @@ import { resolveHostSystemCommands } from '../services/host-plugins/shared-utils
 import { MacRegionSelection } from '../platform/macos/region-selection.js'
 import { CrossPlatformScreenColorPicker } from '../platform/screen-color-picker.js'
 import { InteractiveScreenCapture, type AnnotationToolId } from '../platform/screen-capture-overlay.js'
+import { captureWindowsDisplaySnapshots } from '../platform/windows/native-screen-capture.js'
 import { InteractiveScreenRecordOverlay } from '../platform/screen-record-overlay.js'
 import { prepareWin32WindowRecordTarget } from '../platform/windows/window-record-target.js'
 import { PinnedImageWindowManager, type PinnedImageOcrResult } from '../platform/pinned-image-window.js'
@@ -124,7 +125,12 @@ import {
 import {
   DEFAULT_TIMEOUT_MS,
   IPC_CALL_CHANNEL,
+  IPC_SYSTEM_INDEXER_REBUILD_CHANNEL,
+  IPC_SYSTEM_INDEXER_STATUS_CHANNEL,
   parseRequest,
+  type SystemIndexerRebuildParams,
+  type SystemIndexerRebuildResult,
+  type SystemIndexerStatusResult,
   type ZToolsRequest,
   type ZToolsResponse
 } from '../../contracts/ipc.js'
@@ -691,6 +697,107 @@ export async function searchFilesForCaller(
   const result = await sidecars.searchFiles(params.query, params.limit ?? 20, options)
   await grantSearchResultsForCaller(params.query, result, caller, files)
   return result
+}
+
+const INDEXER_REBUILD_ALLOWED_SCANNERS = new Set(['auto', 'usn', 'directory'])
+
+/** 校验 system_indexer_status 入参（仅允许空对象或省略） */
+export function assertSystemIndexerStatusParams(params: unknown): void {
+  if (params === undefined || params === null) return
+  if (typeof params !== 'object' || Array.isArray(params)) {
+    throw new ZToolsError(errorCodes.invalidRequest, 'system_indexer_status params must be an object')
+  }
+  if (Object.keys(params as Record<string, unknown>).length > 0) {
+    throw new ZToolsError(errorCodes.invalidRequest, 'system_indexer_status does not accept parameters')
+  }
+}
+
+/** 校验并解析 system_indexer_rebuild 入参 */
+export function parseSystemIndexerRebuildParams(params: unknown): SystemIndexerRebuildParams {
+  if (params === undefined || params === null) return {}
+  if (typeof params !== 'object' || Array.isArray(params)) {
+    throw new ZToolsError(errorCodes.invalidRequest, 'system_indexer_rebuild params must be an object')
+  }
+  const rec = params as Record<string, unknown>
+  const allowedKeys = new Set(['targetPath', 'scanner'])
+  if (Object.keys(rec).some((key) => !allowedKeys.has(key))) {
+    throw new ZToolsError(errorCodes.invalidRequest, 'system_indexer_rebuild contains unknown parameters')
+  }
+  let targetPath: string | undefined
+  if (rec.targetPath !== undefined) {
+    if (typeof rec.targetPath !== 'string' || rec.targetPath.trim().length === 0 || rec.targetPath.length > 1024) {
+      throw new ZToolsError(errorCodes.invalidRequest, 'system_indexer_rebuild targetPath must be a non-empty string')
+    }
+    targetPath = rec.targetPath.trim()
+  }
+  let scanner: 'auto' | 'usn' | 'directory' | undefined
+  if (rec.scanner !== undefined) {
+    if (typeof rec.scanner !== 'string' || !INDEXER_REBUILD_ALLOWED_SCANNERS.has(rec.scanner)) {
+      throw new ZToolsError(errorCodes.invalidRequest, 'system_indexer_rebuild scanner must be auto, usn, or directory')
+    }
+    scanner = rec.scanner as 'auto' | 'usn' | 'directory'
+  }
+  return {
+    ...(targetPath !== undefined ? { targetPath } : {}),
+    ...(scanner !== undefined ? { scanner } : {})
+  }
+}
+
+/** 受控内部索引诊断状态查询：仅宿主主窗口可调用，严禁第三方插件或失效会话访问 */
+export async function getSystemIndexerStatusForCaller(
+  caller: CallerIdentity,
+  sidecars: CoreServices['sidecars']
+): Promise<SystemIndexerStatusResult> {
+  if (!isHostCaller(caller)) {
+    throw new ZToolsError(errorCodes.permissionDenied, 'Only host shell can inspect indexer status')
+  }
+  const status = sidecars.getStatus().indexer
+  let totalIndexed = 0
+  let indexedDrives: string[] = []
+  let indexing = false
+  let runtimeError = status.lastError
+
+  if (status.state === 'running') {
+    try {
+      const stats = await sidecars.getStats()
+      totalIndexed = Number.isFinite(stats.total_indexed) ? stats.total_indexed : 0
+      indexedDrives = Array.isArray(stats.indexed_drives) ? [...stats.indexed_drives] : []
+      indexing = stats.indexing === true
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      console.warn('[IpcRouter] 读取索引引擎实时统计失败:', message)
+      runtimeError = runtimeError ?? message
+    }
+  }
+
+  return {
+    mode: status.mode,
+    state: status.state,
+    serviceState: status.serviceState,
+    totalIndexed,
+    indexedDrives,
+    indexing,
+    lastError: runtimeError
+  }
+}
+
+/** 受控内部索引恢复与全盘重建入口：仅宿主主窗口可调用 */
+export async function rebuildSystemIndexerForCaller(
+  params: unknown,
+  caller: CallerIdentity,
+  sidecars: CoreServices['sidecars'],
+  dataRoot: string
+): Promise<SystemIndexerRebuildResult> {
+  if (!isHostCaller(caller)) {
+    throw new ZToolsError(errorCodes.permissionDenied, 'Only host shell can rebuild file index')
+  }
+  const parsed = parseSystemIndexerRebuildParams(params)
+  const cachePath = path.join(dataRoot, 'cache', 'file-index.zidx')
+  return await sidecars.rebuildIndex({
+    ...(parsed.targetPath ? { targetPath: parsed.targetPath } : {}),
+    ...(parsed.scanner ? { scanner: parsed.scanner } : {}),
+    cachePath
+  })
 }
 
 type Handler = (params: unknown, caller: CallerIdentity, signal: AbortSignal) => Promise<unknown>
@@ -1648,7 +1755,25 @@ export class IpcRouter {
                 captureScreenRegionToPng: async (rect: ScreenRectangle, outputPath: string) => {
                   const png = await captureRegionPng({
                     getAllDisplays: () => electronScreen.getAllDisplays(),
-                    getSources: thumbnailSize => desktopCapturer.getSources({ types: ['screen'], thumbnailSize })
+                    getSources: async thumbnailSize => {
+                      if (process.platform === 'win32') {
+                        try {
+                          const nativeSnaps = await captureWindowsDisplaySnapshots()
+                          if (nativeSnaps && nativeSnaps.length > 0) {
+                            return nativeSnaps.map(snap => ({
+                              display_id: String(snap.displayId),
+                              thumbnail: snap.image
+                            }))
+                          }
+                        } catch (err) {
+                          console.warn(
+                            '[Router] captureScreenRegionToPng 原生色彩抓屏失败，回退至 desktopCapturer:',
+                            err instanceof Error ? err.message : String(err)
+                          )
+                        }
+                      }
+                      return desktopCapturer.getSources({ types: ['screen'], thumbnailSize })
+                    }
                   }, rect)
                   await writeFile(outputPath, png)
                   return true
@@ -1727,6 +1852,18 @@ export class IpcRouter {
         recognizeImage: recognizePngBufferWithOcr,
         onHud: msg => {
           void sharedHudOverlay.show(msg, 1800)
+        },
+        getShowEditToolbar: async () => {
+          try {
+            const raw = await services.config.get('user_settings.json', 'screen.pinShowEditToolbar', 'false')
+            return raw === 'true'
+          } catch (err) {
+            console.warn('[IpcRouter] 读取贴图编辑工具栏持久化配置失败，回退默认关闭:', err)
+            return false
+          }
+        },
+        setShowEditToolbar: async (visible: boolean) => {
+          await services.config.set('user_settings.json', 'screen.pinShowEditToolbar', String(Boolean(visible)), true)
         }
       }),
       mgr => mgr.stop()
@@ -5126,6 +5263,8 @@ export class IpcRouter {
     if (this.#registered || this.#stopping) throw new Error('IpcRouter can only be registered once')
     this.#capabilityPrompt.register()
     ipcMain.handle(IPC_CALL_CHANNEL, (event, value) => this.#handle(event, value))
+    ipcMain.handle(IPC_SYSTEM_INDEXER_STATUS_CHANNEL, (event, value) => this.#handleIndexerStatusChannel(event, value))
+    ipcMain.handle(IPC_SYSTEM_INDEXER_REBUILD_CHANNEL, (event, value) => this.#handleIndexerRebuildChannel(event, value))
     ipcMain.handle(RUNTIME_CAPABILITY_REQUEST_CANCEL_CHANNEL, (event, value) => this.#handleRuntimeCapabilityRequestCancel(event, value))
     ipcMain.handle(NETWORK_REQUEST_CANCEL_CHANNEL, (event, value) => this.#handleNetworkRequestCancel(event, value))
     const fileDrop = new FileDropService(this.registry, this.#files, this.#clipboard)
@@ -5193,6 +5332,8 @@ export class IpcRouter {
     attempt(() => this.#attribution.stop())
     if (this.#registered) {
       attempt(() => ipcMain.removeHandler(IPC_CALL_CHANNEL))
+      attempt(() => ipcMain.removeHandler(IPC_SYSTEM_INDEXER_STATUS_CHANNEL))
+      attempt(() => ipcMain.removeHandler(IPC_SYSTEM_INDEXER_REBUILD_CHANNEL))
       attempt(() => ipcMain.removeHandler(RUNTIME_CAPABILITY_REQUEST_CANCEL_CHANNEL))
       attempt(() => ipcMain.removeHandler(NETWORK_REQUEST_CANCEL_CHANNEL))
       attempt(() => ipcMain.removeHandler(FILE_DROP_CHANNEL))
@@ -5323,6 +5464,36 @@ export class IpcRouter {
       // 主窗口声明式插件的会话归属：只附加 attributedPlugin，type / pluginId 不变；失效令牌按未归属处理
       caller = this.#attribution.attributeCaller(caller, request)
       failureStage = 'authorization'
+      if (
+        request.method === IPC_SYSTEM_INDEXER_STATUS_CHANNEL ||
+        request.method === IPC_SYSTEM_INDEXER_REBUILD_CHANNEL
+      ) {
+        validateCallerWebContents(caller, event.sender)
+        if (!isHostCaller(caller)) {
+          throw new ZToolsError(
+            errorCodes.permissionDenied,
+            `Only host shell is authorized to call internal diagnostic method: ${request.method}`
+          )
+        }
+        failureStage = 'validation'
+        if (request.method === IPC_SYSTEM_INDEXER_STATUS_CHANNEL) {
+          assertSystemIndexerStatusParams(request.params)
+        } else {
+          parseSystemIndexerRebuildParams(request.params)
+        }
+        const internalHandler: Handler = request.method === IPC_SYSTEM_INDEXER_STATUS_CHANNEL
+          ? (_params, activeCaller) => getSystemIndexerStatusForCaller(activeCaller, this.#services.sidecars)
+          : (params, activeCaller) => rebuildSystemIndexerForCaller(params, activeCaller, this.#services.sidecars, this.#services.dataRoot)
+        failureStage = 'execute'
+        const data = await this.#execute(
+          event,
+          request,
+          caller,
+          internalHandler,
+          ownerContext ? () => isCurrentTrustedSdkLaneContext(ownerContext) : undefined
+        )
+        return { messageId: request.messageId, success: true, data }
+      }
       authorizeIpcRequest(caller, request, event.sender)
       if (!isPlatformSupportedMethod(request.method)) {
         throw new ZToolsError(
@@ -5454,6 +5625,39 @@ export class IpcRouter {
 
   async #handleNetworkRequestCancel(event: IpcMainInvokeEvent, value: unknown): Promise<ZToolsResponse> {
     return this.#networkRequestCancellationEndpoint.cancel(event, value)
+  }
+
+  async #handleIndexerStatusChannel(
+    event: IpcMainInvokeEvent,
+    value: unknown
+  ): Promise<{ success: true; data: SystemIndexerStatusResult } | { success: false; error: ReturnType<typeof toLocalizedPublicError> }> {
+    try {
+      if (this.#stopping) throw new ZToolsError(errorCodes.appStopping, 'Application is exiting')
+      const caller = this.registry.get(event.sender.id)
+      if (!caller) throw new ZToolsError(errorCodes.permissionDenied, 'Caller is not registered')
+      validateCallerWebContents(caller, event.sender)
+      assertSystemIndexerStatusParams(value)
+      const data = await getSystemIndexerStatusForCaller(caller, this.#services.sidecars)
+      return { success: true, data }
+    } catch (error) {
+      return { success: false, error: toLocalizedPublicError(error) }
+    }
+  }
+
+  async #handleIndexerRebuildChannel(
+    event: IpcMainInvokeEvent,
+    value: unknown
+  ): Promise<{ success: true; data: SystemIndexerRebuildResult } | { success: false; error: ReturnType<typeof toLocalizedPublicError> }> {
+    try {
+      if (this.#stopping) throw new ZToolsError(errorCodes.appStopping, 'Application is exiting')
+      const caller = this.registry.get(event.sender.id)
+      if (!caller) throw new ZToolsError(errorCodes.permissionDenied, 'Caller is not registered')
+      validateCallerWebContents(caller, event.sender)
+      const data = await rebuildSystemIndexerForCaller(value, caller, this.#services.sidecars, this.#services.dataRoot)
+      return { success: true, data }
+    } catch (error) {
+      return { success: false, error: toLocalizedPublicError(error) }
+    }
   }
 
   async #handleFileDrop(

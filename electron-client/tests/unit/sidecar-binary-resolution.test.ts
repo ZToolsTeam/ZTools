@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
+  isControlledRegularFile,
   isTrustedWindowsUiAccessLocation,
   ManagedSidecarProcess,
   resolveSidecarBinaryPath,
@@ -331,4 +332,69 @@ test('start 阶段 100ms 握手尚未完成时调用 stop() 立即收敛且不�
   assert.equal(proc.pid, null)
   assert.notEqual(stopOutcome.exitMethod, 'none')
   assert.ok(Date.now() - startedAt < 1500, '握手未完成时停机不应等满 1s RPC 超时')
+})
+
+test('isControlledRegularFile 校验符号链接逃逸、大小写与目录挂载/联结解析', () => {
+  const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-controlled-file-')))
+  const realResources = path.join(tmpRoot, 'real-install', 'resources')
+  const realNativeDir = path.join(realResources, 'native')
+  const outsideDir = path.join(tmpRoot, 'outside')
+  const mountedResources = path.join(tmpRoot, 'mounted-resources')
+
+  try {
+    fs.mkdirSync(realNativeDir, { recursive: true })
+    fs.mkdirSync(outsideDir, { recursive: true })
+
+    const regularBin = path.join(realNativeDir, 'ztools-indexer.exe')
+    const outsideBin = path.join(outsideDir, 'evil.exe')
+    fs.writeFileSync(regularBin, 'MZ', 'utf8')
+    fs.writeFileSync(outsideBin, 'EVIL', 'utf8')
+
+    // 1. 普通受控文件放行；目录本身与不存在文件拒绝
+    assert.equal(isControlledRegularFile(regularBin, realNativeDir), true)
+    assert.equal(isControlledRegularFile(realNativeDir, realNativeDir), false)
+    assert.equal(isControlledRegularFile(path.join(realNativeDir, 'missing.exe'), realNativeDir), false)
+    // 2. 位于受控目录之外的普通文件必须拒绝
+    assert.equal(isControlledRegularFile(outsideBin, realNativeDir), false)
+
+    // 3. Windows 路径大小写变体应正常放行
+    if (process.platform === 'win32') {
+      const upperCasedPath = regularBin.toUpperCase()
+      const lowerCasedRoot = realNativeDir.toLowerCase()
+      assert.equal(isControlledRegularFile(upperCasedPath, lowerCasedRoot), true)
+    }
+
+    // 4. 受控根目录自身位于目录联结（junction/symlink）挂载路径下时，内部普通文件必须放行
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir'
+    fs.symlinkSync(realResources, mountedResources, linkType)
+    const mountedNativeDir = path.join(mountedResources, 'native')
+    const mountedRegularBin = path.join(mountedNativeDir, 'ztools-indexer.exe')
+    assert.equal(isControlledRegularFile(mountedRegularBin, mountedNativeDir), true)
+    assert.equal(
+      resolveSidecarBinaryPath('ztools-indexer', {
+        isPackaged: true,
+        resourcesPath: mountedResources,
+        platform: 'win32',
+        env: {}
+      }),
+      mountedRegularBin
+    )
+
+    // 5. 受控目录内部的子目录联结指向外部目录时，经由该链接访问的外部文件必须被拦截
+    const escapedSubdir = path.join(realNativeDir, 'win32-x64')
+    fs.symlinkSync(outsideDir, escapedSubdir, linkType)
+    assert.equal(isControlledRegularFile(path.join(escapedSubdir, 'evil.exe'), realNativeDir), false)
+
+    // 6. 文件级符号链接必须被 lstatSync 直接拦截（Windows 无开发者模式时可能 EPERM，跳过该子断言）
+    const symlinkBin = path.join(realNativeDir, 'symlink-indexer.exe')
+    try {
+      fs.symlinkSync(regularBin, symlinkBin, 'file')
+      assert.equal(isControlledRegularFile(symlinkBin, realNativeDir), false)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      assert.ok(code === 'EPERM' || code === 'EACCES', `Unexpected symlink error: ${String(code)}`)
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
 })
