@@ -17,20 +17,24 @@ public:
     acronym.clear();
     full_pinyin.clear();
     lower_str.clear();
-    lower_str.reserve(utf8_str.size());
-    full_pinyin.reserve(utf8_str.size() + 16);
-    acronym.reserve(16);
+    // 仅在超过 MSVC 15B SSO 阈值时预留 lower_str，避免对短字符串强制触发堆分配
+    if (utf8_str.size() > 15) {
+      lower_str.reserve(utf8_str.size());
+    }
 
     size_t i = 0;
     bool prev_was_ascii_word = false;
     bool prev_was_ascii_lower = false;
+    bool has_hanzi_pinyin = false;
 
     while (i < utf8_str.size()) {
       const unsigned char c = static_cast<unsigned char>(utf8_str[i]);
       if (c < 0x80) {
         const char lower_c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
         lower_str.push_back(lower_c);
-        full_pinyin.push_back(lower_c);
+        if (has_hanzi_pinyin) {
+          full_pinyin.push_back(lower_c);
+        }
 
         const bool is_upper = (c >= 'A' && c <= 'Z');
         const bool is_lower = (c >= 'a' && c <= 'z');
@@ -64,13 +68,19 @@ public:
             ((static_cast<uint32_t>(static_cast<unsigned char>(utf8_str[i + 1])) & 0x3Fu) << 6) |
             (static_cast<uint32_t>(static_cast<unsigned char>(utf8_str[i + 2])) & 0x3Fu);
           const std::string_view three_bytes = utf8_str.substr(i, 3);
+          const size_t lower_before_len = lower_str.size();
           lower_str.append(three_bytes);
 
           const std::string_view py = pinyin_data::LookupHanziPinyin(cp);
           if (!py.empty()) {
+            // 仅当文件名真实包含汉字时才按需延迟物化 full_pinyin，纯 ASCII 文件名零冗余堆分配
+            if (!has_hanzi_pinyin) {
+              has_hanzi_pinyin = true;
+              full_pinyin.assign(lower_str.data(), lower_before_len);
+            }
             acronym.push_back(py[0]);
             full_pinyin.append(py);
-          } else {
+          } else if (has_hanzi_pinyin) {
             full_pinyin.append(three_bytes);
           }
         }

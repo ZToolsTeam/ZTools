@@ -11,15 +11,19 @@
  * - 其他普通颜色（十六进制、rgb()、颜色关键字等）原样返回；非字符串或空值返回空串（由调用方决定回退）。
  */
 
-/** 枚举键名 → 主题变量（键名统一为小写、去掉连字符与下划线）；无原型，"constructor" 之类不会误命中 */
+/**
+ * 枚举键名 → 主题变量（键名统一为小写、去掉连字符与下划线）；无原型，"constructor" 之类不会误命中。
+ * 其中 orange / blue 通过 declarative-fluent.css 中的语义桥接变量自动适配：
+ * 纯色方案保持原有大地色（--rc-h-orange-fg / --rc-h-slate-fg），高对比度方案走 --rc-warning / --rc-accent-text。
+ */
 const SEMANTIC_BY_NAME = Object.assign(Object.create(null), {
   primarytext: "var(--rc-text-primary)",
   secondarytext: "var(--rc-text-muted)",
   red: "var(--rc-error)",
   green: "var(--rc-success)",
   yellow: "var(--rc-warning)",
-  orange: "var(--rc-h-orange-fg)",
-  blue: "var(--rc-h-slate-fg)"
+  orange: "var(--rc-decl-orange)",
+  blue: "var(--rc-decl-blue)"
 });
 
 /** 枚举取值（packages/declarative-ui/src/constants/colors.ts）→ 枚举键名 */

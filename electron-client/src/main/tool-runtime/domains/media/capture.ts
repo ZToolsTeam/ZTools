@@ -8,6 +8,8 @@ import { TOOL_RUNTIME_ERROR_CODES } from '../../../../contracts/tool-runtime/com
 import type {
   MediaCaptureContainer,
   MediaCaptureControls,
+  MediaCaptureCursorEffects,
+  MediaCaptureCursorEffectsErrorCode,
   MediaCaptureMode,
   MediaCapturePauseResumeResponse,
   MediaCaptureRegion,
@@ -29,10 +31,25 @@ import type {
   RecordOverlaySession
 } from '../../../platform/screen-record-overlay-types.js'
 import { verifyWin32WindowSourceAlive } from '../../../platform/windows/window-record-target.js'
+import { parseWin32WindowSourceHwnd } from '../../../platform/windows/window-record-target.js'
+import { startWin32CursorEventTracker } from '../../../platform/windows/cursor-event-tracker.js'
+import { resolveExistingWinHelperPath } from '../../../platform/windows/win-helper-path.js'
 import type { ToolRuntimeCoreContext } from '../../core/domain-types.js'
 import { createToolRuntimeError } from '../../core/errors.js'
 import type { ManagedToolTask } from '../../core/task-manager.js'
 import type { MediaDomainDriver, ResolvedMediaTranscodeJob } from './driver.js'
+import {
+  buildCursorFxCompositorSource,
+  CursorEffectsError,
+  resolveCursorMoveHz,
+  serializeCursorFxEvent,
+  toCursorEffectsErrorCode,
+  type CursorEffectsRuntimeStatus,
+  type CursorEventTracker,
+  type CursorFxRendererConfig,
+  type CursorTrackerFactory,
+  type CursorTrackTarget
+} from './cursor-effects.js'
 import {
   buildAtomicMediaTempOutputPath,
   commitAtomicMediaOutput,
@@ -62,6 +79,8 @@ export interface ResolvedMediaCaptureStartOptions {
   readonly showCursor: boolean
   readonly region?: MediaCaptureRegion
   readonly controls?: MediaCaptureControls
+  /** 光标特效选项（已规范化：未开启时为 undefined） */
+  readonly cursorEffects?: MediaCaptureCursorEffects
 }
 
 export interface MediaCaptureAdapterStartParams
@@ -69,6 +88,10 @@ export interface MediaCaptureAdapterStartParams
   readonly sourceId: string
   readonly tempFilePath: string
   readonly onUnexpectedError: (errorMessage: string) => void
+  /** 屏幕源对应的 Electron 显示器 ID（用于光标特效坐标归一化），缺省时由适配器自行解析 */
+  readonly displayId?: string
+  /** 录制中光标特效意外失效时回调（录制本身继续） */
+  readonly onCursorEffectsDegraded?: (code: MediaCaptureCursorEffectsErrorCode) => void
 }
 
 export interface MediaCaptureActiveHandle {
@@ -78,11 +101,15 @@ export interface MediaCaptureActiveHandle {
   resume?(): Promise<void>
   stop(): Promise<{ readonly bytesWritten: number; readonly durationMs: number }>
   cancel(): Promise<void>
+  /** 请求开启光标特效时返回实际生效状态，未请求时返回 undefined */
+  getCursorEffectsStatus?(): CursorEffectsRuntimeStatus | undefined
 }
 
 export interface MediaCaptureAdapter {
   listSources(request: MediaCaptureSourcesRequest): Promise<readonly MediaCaptureSourceItem[]>
   startRecording(params: MediaCaptureAdapterStartParams): Promise<MediaCaptureActiveHandle>
+  /** 当前宿主是否具备光标特效所需的原生侧车（决定是否声明 cursor-effects 扩展） */
+  supportsCursorEffects?(): boolean
   /** 按显示器 ID 轻量化解析桌面采集源（含单屏空 display_id 安全兜底） */
   resolveScreenSourceByDisplayId?(displayId?: string): Promise<MediaCaptureSourceItem | undefined>
   /** 窗口录制开录前轻量化验活目标窗口 sourceId */
@@ -167,13 +194,20 @@ interface ElectronCaptureRuntime {
     getAllDisplays(): Array<{
       id: number
       size: { width: number; height: number }
+      bounds?: { x: number; y: number; width: number; height: number }
       scaleFactor: number
     }>
     getPrimaryDisplay?(): {
       id: number
       size: { width: number; height: number }
+      bounds?: { x: number; y: number; width: number; height: number }
       scaleFactor: number
     }
+    /** Windows 专有：将 DIP 矩形映射为物理像素矩形 */
+    dipToScreenRect?(
+      window: null,
+      rect: { x: number; y: number; width: number; height: number }
+    ): { x: number; y: number; width: number; height: number }
   }
   readonly ipcMain?: {
     on(channel: string, listener: (event: unknown, ...args: unknown[]) => void): void
@@ -231,6 +265,8 @@ export interface OffscreenCaptureScriptConfig {
   readonly includeMicrophone: boolean
   readonly baseUrl: string
   readonly token: string
+  /** 仅开启光标特效且追踪器就绪时传入；缺省时生成脚本与未引入特效前逐字一致 */
+  readonly cursorFx?: CursorFxRendererConfig
 }
 
 /**
@@ -238,19 +274,39 @@ export interface OffscreenCaptureScriptConfig {
  * 严禁在模板字符串内混入任何 TypeScript 类型注解或泛型语法，避免渲染器 V8 解析抛出 SyntaxError。
  */
 export function buildOffscreenCaptureScript(config: OffscreenCaptureScriptConfig): string {
+  const hasCursorFx = config.cursorFx !== undefined && (config.cursorFx.highlight || config.cursorFx.clicks)
   const recorderConfig = JSON.stringify({
     sourceId: config.sourceId,
     frameRate: config.frameRate,
     includeSystemAudio: config.includeSystemAudio,
     includeMicrophone: config.includeMicrophone,
     baseUrl: config.baseUrl,
-    token: config.token
+    token: config.token,
+    ...(hasCursorFx ? { cursorFx: config.cursorFx } : {})
   })
+  const compositorSetup = hasCursorFx ? buildCursorFxCompositorSource() : ''
+  const streamSetup = hasCursorFx
+    ? `const rawVideoTracks = desktopStream.getVideoTracks();
+    const cursorFxResult = __ztoolsCreateCursorFx(cfg, rawVideoTracks[0], cfg.cursorFx, headers);
+    if (cursorFxResult.error) {
+      await post('/cursor-fx-error', cursorFxResult.error);
+    }
+    const videoTracks = cursorFxResult.track ? [cursorFxResult.track] : rawVideoTracks;
+    const sourceStreams = [desktopStream, microphoneStream].filter(Boolean);
+    let audioContext = null;
+    let stream = cursorFxResult.error
+      ? desktopStream
+      : new MediaStream([...videoTracks, ...desktopStream.getAudioTracks()]);`
+    : `const videoTracks = desktopStream.getVideoTracks();
+    const sourceStreams = [desktopStream, microphoneStream].filter(Boolean);
+    let audioContext = null;
+    let stream = desktopStream;`
+  const stopCursorFx = hasCursorFx ? 'cursorFxResult.stop();\n      ' : ''
   return `(async () => {
     const cfg = ${recorderConfig};
     const headers = { 'x-capture-token': cfg.token };
     const post = (endpoint, body) => fetch(cfg.baseUrl + endpoint, { method: 'POST', headers, body }).catch(() => {});
-    const videoConstraint = {
+    ${compositorSetup}const videoConstraint = {
       mandatory: {
         chromeMediaSource: 'desktop',
         chromeMediaSourceId: cfg.sourceId,
@@ -265,10 +321,7 @@ export function buildOffscreenCaptureScript(config: OffscreenCaptureScriptConfig
     if (cfg.includeMicrophone) {
       microphoneStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
     }
-    const videoTracks = desktopStream.getVideoTracks();
-    const sourceStreams = [desktopStream, microphoneStream].filter(Boolean);
-    let audioContext = null;
-    let stream = desktopStream;
+    ${streamSetup}
     if (microphoneStream) {
       if (cfg.includeSystemAudio && desktopStream.getAudioTracks().length > 0) {
         audioContext = new AudioContext();
@@ -320,7 +373,7 @@ export function buildOffscreenCaptureScript(config: OffscreenCaptureScriptConfig
       void post('/error', ev && ev.error ? ev.error.message : 'MediaRecorder error');
     };
     recorder.onstop = async () => {
-      await uploadChain;
+      ${stopCursorFx}await uploadChain;
       for (const t of stream.getTracks()) t.stop();
       for (const sourceStream of sourceStreams) {
         for (const t of sourceStream.getTracks()) t.stop();
@@ -335,13 +388,103 @@ export function buildOffscreenCaptureScript(config: OffscreenCaptureScriptConfig
 /** 预热离屏采集窗口空闲自动回收时间（毫秒），防止长期驻留内存 */
 const WARM_CAPTURE_WINDOW_IDLE_TTL_MS = 90_000
 
+export interface ElectronMediaCaptureAdapterOptions {
+  readonly createCursorTracker?: CursorTrackerFactory
+  readonly isWinHelperAvailable?: () => boolean
+}
+
 /**
  * 默认 Electron 离屏沙箱录制适配器：
  * 严禁在无 Electron 运行时造假源或模拟录制。
  */
 export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
+  readonly #createCursorTracker: CursorTrackerFactory
+  readonly #isWinHelperAvailable: () => boolean
   #warmWindow: ElectronCaptureBrowserWindow | undefined
   #warmWindowTimer: ReturnType<typeof setTimeout> | undefined
+
+  constructor(options: ElectronMediaCaptureAdapterOptions = {}) {
+    this.#createCursorTracker = options.createCursorTracker ?? startWin32CursorEventTracker
+    this.#isWinHelperAvailable =
+      options.isWinHelperAvailable ??
+      (() => process.platform === 'win32' && resolveExistingWinHelperPath() !== undefined)
+  }
+
+  supportsCursorEffects(): boolean {
+    return this.#isWinHelperAvailable()
+  }
+
+  /** 解析光标特效追踪目标（物理像素坐标）与当前缩放倍率 */
+  async #resolveCursorTrackTarget(
+    electron: ElectronCaptureRuntime,
+    params: MediaCaptureAdapterStartParams
+  ): Promise<{ readonly target: CursorTrackTarget; readonly scale: number }> {
+    if (params.mode === 'window') {
+      const hwnd = parseWin32WindowSourceHwnd(params.sourceId)
+      if (!hwnd) {
+        throw new CursorEffectsError(
+          'CURSOR_FX_TRACKER_FAILED',
+          `Unable to resolve Win32 HWND from window sourceId "${params.sourceId}"`
+        )
+      }
+      const scale = params.region?.scaleFactor ?? electron.screen?.getPrimaryDisplay?.()?.scaleFactor ?? 1
+      return { target: { kind: 'window', hwnd }, scale }
+    }
+
+    const displays = electron.screen?.getAllDisplays() ?? []
+    let targetDisplayId = params.displayId
+    if (!targetDisplayId && params.sourceId.startsWith('screen:') && electron.desktopCapturer) {
+      const rawSources = await electron.desktopCapturer
+        .getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 }, fetchWindowIcons: false })
+        .catch(() => [])
+      const matched = rawSources.find((src) => src.id === params.sourceId)
+      if (matched?.display_id) {
+        targetDisplayId = String(matched.display_id)
+      }
+    }
+    const matchedDisplay =
+      (targetDisplayId ? displays.find((d) => String(d.id) === String(targetDisplayId)) : undefined) ??
+      electron.screen?.getPrimaryDisplay?.() ??
+      displays[0]
+
+    if (!matchedDisplay) {
+      throw new CursorEffectsError(
+        'CURSOR_FX_TRACKER_FAILED',
+        `Unable to resolve display bounds for sourceId "${params.sourceId}"`
+      )
+    }
+    const scale = matchedDisplay.scaleFactor > 0 ? matchedDisplay.scaleFactor : 1
+    const logicalRect = matchedDisplay.bounds ?? {
+      x: 0,
+      y: 0,
+      width: matchedDisplay.size.width,
+      height: matchedDisplay.size.height
+    }
+    const physicalRect =
+      typeof electron.screen?.dipToScreenRect === 'function'
+        ? electron.screen.dipToScreenRect(null, logicalRect)
+        : {
+            x: Math.round(logicalRect.x * scale),
+            y: Math.round(logicalRect.y * scale),
+            width: Math.round(logicalRect.width * scale),
+            height: Math.round(logicalRect.height * scale)
+          }
+    if (physicalRect.width < 1 || physicalRect.height < 1) {
+      throw new CursorEffectsError('CURSOR_FX_TRACKER_FAILED', 'Resolved physical display bounds are empty')
+    }
+    return {
+      target: {
+        kind: 'screen',
+        rect: {
+          x: Math.round(physicalRect.x),
+          y: Math.round(physicalRect.y),
+          width: Math.round(physicalRect.width),
+          height: Math.round(physicalRect.height)
+        }
+      },
+      scale
+    }
+  }
 
   #clearWarmWindowTimer(): void {
     if (this.#warmWindowTimer) {
@@ -561,6 +704,13 @@ export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
         { primitiveId: 'media.capture', stage: 'executing' }
       )
     }
+    if (!electron.session) {
+      throw createToolRuntimeError(
+        TOOL_RUNTIME_ERROR_CODES.capabilityUnsupported,
+        'Offscreen screen recording requires Electron session support',
+        { primitiveId: 'media.capture', stage: 'executing' }
+      )
+    }
 
     await fs.mkdir(path.dirname(params.tempFilePath), { recursive: true })
     const sessionToken = randomBytes(24).toString('hex')
@@ -575,6 +725,86 @@ export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
     let streamWriteError: Error | null = null
     let stopResolve: (() => void) | null = null
     let stopReject: ((err: Error) => void) | null = null
+    const cursorEffectsRequested =
+      params.cursorEffects !== undefined && (params.cursorEffects.highlight || params.cursorEffects.clicks)
+    let cursorFxStatus: CursorEffectsRuntimeStatus | undefined
+    let cursorFxRendererConfig: CursorFxRendererConfig | undefined
+    let cursorTracker: CursorEventTracker | undefined
+    const cursorEventClients = new Set<http.ServerResponse>()
+    let ingestServer: http.Server | undefined
+    let win: ElectronCaptureBrowserWindow | undefined
+    let cleanupPromise: Promise<void> | undefined
+
+    const cleanupResources = (): Promise<void> => {
+      if (cleanupPromise) return cleanupPromise
+      cleanupPromise = (async () => {
+        for (const client of cursorEventClients) {
+          try {
+            client.destroy()
+          } catch {
+            // 连接已关闭，忽略
+          }
+        }
+        cursorEventClients.clear()
+        if (cursorTracker) {
+          const trackerToStop = cursorTracker
+          cursorTracker = undefined
+          await trackerToStop.stop().catch(() => undefined)
+        }
+        if (win && !win.isDestroyed()) {
+          win.destroy()
+        }
+        if (ingestServer) {
+          const serverToClose = ingestServer
+          ingestServer = undefined
+          serverToClose.closeAllConnections?.()
+          if (serverToClose.listening) {
+            await new Promise<void>((resolve) => {
+              serverToClose.close(() => resolve())
+            })
+          }
+        }
+        await new Promise<void>((resolve) => {
+          if (writeStream.closed || writeStream.destroyed) {
+            resolve()
+            return
+          }
+          writeStream.end(() => resolve())
+        })
+      })()
+      return cleanupPromise
+    }
+
+    const markCursorFxDegraded = (code: MediaCaptureCursorEffectsErrorCode): void => {
+      if (!cursorEffectsRequested) return
+      if (cursorFxStatus?.active === false) return
+      cursorFxStatus = { active: false, error: code }
+      params.onCursorEffectsDegraded?.(code)
+    }
+
+    if (cursorEffectsRequested && params.cursorEffects) {
+      try {
+        const resolved = await this.#resolveCursorTrackTarget(electron, params)
+        const tracker = await this.#createCursorTracker(resolved.target, {
+          moveHz: resolveCursorMoveHz(params.frameRate)
+        })
+        cursorTracker = tracker
+        cursorFxStatus = { active: true }
+        cursorFxRendererConfig = {
+          highlight: params.cursorEffects.highlight,
+          clicks: params.cursorEffects.clicks,
+          scale: resolved.scale
+        }
+        tracker.onUnexpectedExit(() => {
+          if (!stopped) {
+            markCursorFxDegraded('CURSOR_FX_TRACKER_EXITED')
+          }
+        })
+      } catch (error) {
+        // 特效属于非敏感增强链路：追踪器不可用时照常录制，明确返回未生效错误码供前端提示
+        cursorFxStatus = { active: false, error: toCursorEffectsErrorCode(error) }
+      }
+    }
 
     const getEffectiveDurationMs = (): number =>
       accumulatedActiveMs +
@@ -603,10 +833,51 @@ export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
     }
 
     // 仅绑定 127.0.0.1 随机临时端口并用一次性随机令牌鉴权，离屏沙箱窗口零 preload、零 Node、零多余 IPC 暴露
-    const ingestServer = http.createServer((req, res) => {
-      // 引导页：为离屏窗口提供同源安全上下文，仅凭一次性令牌访问
+    const server = http.createServer((req, res) => {
+      // 引导页与光标事件流：仅凭一次性令牌访问
       if (req.method === 'GET') {
         const requestUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+        if (requestUrl.pathname === '/cursor-events') {
+          if (!verifyToken(req.headers['x-capture-token'])) {
+            res.writeHead(403)
+            res.end()
+            return
+          }
+          res.writeHead(200, {
+            'Content-Type': 'application/x-ndjson; charset=utf-8',
+            'Cache-Control': 'no-store',
+            Connection: 'keep-alive'
+          })
+          res.flushHeaders?.()
+          if (!cursorTracker || stopped) {
+            res.end()
+            return
+          }
+          cursorEventClients.add(res)
+          let unsub: (() => void) | undefined
+          const detach = (): void => {
+            cursorEventClients.delete(res)
+            if (unsub) {
+              const fn = unsub
+              unsub = undefined
+              fn()
+            }
+          }
+          unsub = cursorTracker.subscribe((evt) => {
+            if (res.writableEnded || res.destroyed) {
+              detach()
+              return
+            }
+            try {
+              res.write(`${serializeCursorFxEvent(evt)}\n`)
+            } catch {
+              detach()
+            }
+          })
+          req.once('close', detach)
+          res.once('close', detach)
+          return
+        }
         if (requestUrl.pathname !== '/' || !verifyToken(requestUrl.searchParams.get('token') ?? undefined)) {
           res.writeHead(403)
           res.end()
@@ -673,6 +944,27 @@ export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
         })
         return
       }
+      if (req.url === '/cursor-fx-error') {
+        const chunks: Buffer[] = []
+        req.on('data', (chunk: Buffer) => chunks.push(chunk))
+        req.once('end', () => {
+          res.writeHead(204)
+          res.end()
+          const rawCode = Buffer.concat(chunks).toString('utf8').trim()
+          const code: MediaCaptureCursorEffectsErrorCode =
+            rawCode === 'CURSOR_FX_COMPOSITOR_UNSUPPORTED'
+              ? 'CURSOR_FX_COMPOSITOR_UNSUPPORTED'
+              : 'CURSOR_FX_TRACKER_FAILED'
+          markCursorFxDegraded(code)
+          // 合成器不可用时立即停止不再需要的原生鼠标监听侧车
+          if (cursorTracker) {
+            const trackerToStop = cursorTracker
+            cursorTracker = undefined
+            void trackerToStop.stop().catch(() => undefined)
+          }
+        })
+        return
+      }
       if (req.url === '/stopped') {
         req.resume()
         req.once('end', () => {
@@ -692,68 +984,47 @@ export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
       res.end()
     })
 
-    const port = await new Promise<number>((resolve, reject) => {
-      ingestServer.once('error', reject)
-      ingestServer.listen(0, '127.0.0.1', () => {
-        const addr = ingestServer.address()
-        if (!addr || typeof addr === 'string') {
-          reject(new Error('Failed to bind local capture ingest server'))
-          return
-        }
-        resolve(addr.port)
-      })
-    })
-    const baseUrl = `http://127.0.0.1:${port}`
-
-    if (!electron.session) {
-      ingestServer.close()
-      writeStream.destroy()
-      throw createToolRuntimeError(
-        TOOL_RUNTIME_ERROR_CODES.capabilityUnsupported,
-        'Offscreen screen recording requires Electron session support',
-        { primitiveId: 'media.capture', stage: 'executing' }
-      )
-    }
-    configureCaptureSessionPermissions(electron.session.fromPartition(MEDIA_CAPTURE_PARTITION))
-
-    const win = this.#takeOrCreateOffscreenWindow(electron)
-
-    const cleanupResources = async (): Promise<void> => {
-      if (!win.isDestroyed()) {
-        win.destroy()
-      }
-      await new Promise<void>((resolve) => {
-        ingestServer.close(() => resolve())
-      })
-      await new Promise<void>((resolve) => {
-        if (writeStream.closed) {
-          resolve()
-          return
-        }
-        writeStream.end(() => resolve())
-      })
-    }
-
-    win.on('closed', () => {
-      if (!stopped) {
-        stopped = true
-        void cleanupResources().finally(() => {
-          params.onUnexpectedError('Offscreen capture window closed unexpectedly')
-        })
-      }
-    })
-
+    ingestServer = server
+    let activeWin: ElectronCaptureBrowserWindow
     try {
-      await win.loadURL(buildOffscreenCaptureBootstrapUrl(baseUrl, sessionToken))
+      const port = await new Promise<number>((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(0, '127.0.0.1', () => {
+          const addr = server.address()
+          if (!addr || typeof addr === 'string') {
+            reject(new Error('Failed to bind local capture ingest server'))
+            return
+          }
+          resolve(addr.port)
+        })
+      })
+      const baseUrl = `http://127.0.0.1:${port}`
+
+      configureCaptureSessionPermissions(electron.session.fromPartition(MEDIA_CAPTURE_PARTITION))
+
+      activeWin = this.#takeOrCreateOffscreenWindow(electron)
+      win = activeWin
+
+      activeWin.on('closed', () => {
+        if (!stopped) {
+          stopped = true
+          void cleanupResources().finally(() => {
+            params.onUnexpectedError('Offscreen capture window closed unexpectedly')
+          })
+        }
+      })
+
+      await activeWin.loadURL(buildOffscreenCaptureBootstrapUrl(baseUrl, sessionToken))
       const captureScript = buildOffscreenCaptureScript({
         sourceId: params.sourceId,
         frameRate: params.frameRate ?? 30,
         includeSystemAudio: params.includeSystemAudio,
         includeMicrophone: params.includeMicrophone,
         baseUrl,
-        token: sessionToken
+        token: sessionToken,
+        ...(cursorFxRendererConfig ? { cursorFx: cursorFxRendererConfig } : {})
       })
-      await win.webContents.executeJavaScript(captureScript)
+      await activeWin.webContents.executeJavaScript(captureScript)
     } catch (error) {
       stopped = true
       acceptChunks = false
@@ -768,9 +1039,10 @@ export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
     return {
       tempFilePath: params.tempFilePath,
       getBytesWritten: () => bytesWritten,
+      getCursorEffectsStatus: () => (cursorFxStatus ? { ...cursorFxStatus } : undefined),
       pause: async () => {
-        if (stopped || paused || win.isDestroyed()) return
-        await win.webContents.executeJavaScript(
+        if (stopped || paused || activeWin.isDestroyed()) return
+        await activeWin.webContents.executeJavaScript(
           'window.__ztoolsPauseCapture ? window.__ztoolsPauseCapture() : undefined'
         )
         if (activeSegmentStartedAt !== undefined) {
@@ -780,8 +1052,8 @@ export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
         paused = true
       },
       resume: async () => {
-        if (stopped || !paused || win.isDestroyed()) return
-        await win.webContents.executeJavaScript(
+        if (stopped || !paused || activeWin.isDestroyed()) return
+        await activeWin.webContents.executeJavaScript(
           'window.__ztoolsResumeCapture ? window.__ztoolsResumeCapture() : undefined'
         )
         activeSegmentStartedAt = Date.now()
@@ -827,7 +1099,7 @@ export class ElectronMediaCaptureAdapter implements MediaCaptureAdapter {
             stopResolve = settleResolve
             stopReject = settleReject
             // paused 态直接 stop()，严禁先 resume() 避免多录杂帧
-            void win.webContents
+            void activeWin.webContents
               .executeJavaScript(
                 'if (window.__ztoolsRecorder && window.__ztoolsRecorder.state !== "inactive") { window.__ztoolsRecorder.stop(); } else if (window.__ztoolsCaptureStopSignal) { window.__ztoolsCaptureStopSignal(); }'
               )
@@ -891,6 +1163,9 @@ interface CaptureSessionRecord {
   state: MediaCaptureSessionState
   bytesWritten: number
   durationMs: number
+  /** 仅在请求开启光标特效时写入：特效是否生效及未生效原因码 */
+  cursorEffectsActive?: boolean | undefined
+  cursorEffectsError?: MediaCaptureCursorEffectsErrorCode | undefined
   errorMessage?: string | undefined
 }
 
@@ -989,6 +1264,40 @@ export class MediaCaptureSessionManager {
 
   async listSources(request: MediaCaptureSourcesRequest): Promise<readonly MediaCaptureSourceItem[]> {
     return this.#adapter.listSources(request)
+  }
+
+  /** 当前宿主适配器是否支持录制画面光标特效 */
+  supportsCursorEffects(): boolean {
+    return this.#adapter.supportsCursorEffects?.() === true
+  }
+
+  #syncCursorEffectsFromHandle(record: CaptureSessionRecord, handle: MediaCaptureActiveHandle): void {
+    if (!record.options.cursorEffects) return
+    const status = handle.getCursorEffectsStatus?.()
+    if (!status) return
+    record.cursorEffectsActive = status.active
+    record.cursorEffectsError = status.error
+  }
+
+  #handleCursorEffectsDegraded(
+    record: CaptureSessionRecord,
+    code: MediaCaptureCursorEffectsErrorCode
+  ): void {
+    if (!record.options.cursorEffects) return
+    if (record.cursorEffectsActive === false) return
+    record.cursorEffectsActive = false
+    record.cursorEffectsError = code
+    if (record.state !== 'recording' && record.state !== 'paused') return
+    record.task.emitProgress({
+      phase: 'running',
+      captureState: record.state,
+      durationMs: this.#getEffectiveDurationMs(record),
+      includeSystemAudio: record.includeSystemAudio,
+      includeMicrophone: record.includeMicrophone,
+      cursorEffectsActive: false,
+      cursorEffectsError: code,
+      message: record.state
+    })
   }
 
   async start(
@@ -1110,8 +1419,10 @@ export class MediaCaptureSessionManager {
         sourceId,
         includeSystemAudio: record.includeSystemAudio,
         includeMicrophone: record.includeMicrophone,
+        ...(record.targetDisplayId !== undefined ? { displayId: record.targetDisplayId } : {}),
         tempFilePath: record.tempFilePath,
-        onUnexpectedError: (errMsg) => this.#handleUnexpectedError(record, errMsg)
+        onUnexpectedError: (errMsg) => this.#handleUnexpectedError(record, errMsg),
+        onCursorEffectsDegraded: (code) => this.#handleCursorEffectsDegraded(record, code)
       })
       if (record.task.signal.aborted || record.state !== 'recording') {
         await handle.cancel().catch(() => undefined)
@@ -1124,6 +1435,7 @@ export class MediaCaptureSessionManager {
         )
       }
       record.handle = handle
+      this.#syncCursorEffectsFromHandle(record, handle)
       record.segmentStartedAt = this.#now()
       record.task.emitProgress({
         phase: 'running',
@@ -1132,6 +1444,10 @@ export class MediaCaptureSessionManager {
         durationMs: 0,
         includeSystemAudio: record.includeSystemAudio,
         includeMicrophone: record.includeMicrophone,
+        ...(record.cursorEffectsActive !== undefined
+          ? { cursorEffectsActive: record.cursorEffectsActive }
+          : {}),
+        ...(record.cursorEffectsError !== undefined ? { cursorEffectsError: record.cursorEffectsError } : {}),
         message: 'recording'
       })
       return {
@@ -1507,9 +1823,11 @@ export class MediaCaptureSessionManager {
         sourceId: resolvedSourceId,
         includeSystemAudio: record.includeSystemAudio,
         includeMicrophone: record.includeMicrophone,
+        ...(record.targetDisplayId !== undefined ? { displayId: record.targetDisplayId } : {}),
         ...(effectiveRegion !== undefined ? { region: effectiveRegion } : {}),
         tempFilePath: record.tempFilePath,
-        onUnexpectedError: (errMsg) => this.#handleUnexpectedError(record, errMsg)
+        onUnexpectedError: (errMsg) => this.#handleUnexpectedError(record, errMsg),
+        onCursorEffectsDegraded: (code) => this.#handleCursorEffectsDegraded(record, code)
       })
 
       if (record.task.signal.aborted || (record.state !== 'armed' && record.state !== 'countdown')) {
@@ -1521,6 +1839,7 @@ export class MediaCaptureSessionManager {
       }
 
       record.handle = handle
+      this.#syncCursorEffectsFromHandle(record, handle)
       record.state = 'recording'
       record.segmentStartedAt = this.#now()
       record.overlay?.setState({
@@ -1560,6 +1879,10 @@ export class MediaCaptureSessionManager {
         durationMs: 0,
         includeSystemAudio: record.includeSystemAudio,
         includeMicrophone: record.includeMicrophone,
+        ...(record.cursorEffectsActive !== undefined
+          ? { cursorEffectsActive: record.cursorEffectsActive }
+          : {}),
+        ...(record.cursorEffectsError !== undefined ? { cursorEffectsError: record.cursorEffectsError } : {}),
         message: 'recording'
       })
     } catch (error) {
@@ -1912,6 +2235,10 @@ export class MediaCaptureSessionManager {
         outputPath: record.options.outputPath,
         includeSystemAudio: record.includeSystemAudio,
         includeMicrophone: record.includeMicrophone,
+        ...(record.cursorEffectsActive !== undefined
+          ? { cursorEffectsActive: record.cursorEffectsActive }
+          : {}),
+        ...(record.cursorEffectsError !== undefined ? { cursorEffectsError: record.cursorEffectsError } : {}),
         ...(record.errorMessage !== undefined ? { errorMessage: record.errorMessage } : {})
       })
     }

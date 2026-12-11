@@ -603,6 +603,20 @@
     },
     "appearance": {
       "title": "外观",
+      "schemeLabel": "界面方案",
+      "schemeDesc": "选择整体视觉层次、按钮质感与图标风格，实时应用于浅色与深色模式",
+      "schemeAriaLabel": "界面方案",
+      "schemeSaveFailed": "界面方案保存失败：{reason}",
+      "schemes": {
+        "solid": {
+          "name": "纯色方案",
+          "desc": "柔和中性灰阶与大地色线性图标，低干扰专注办公"
+        },
+        "high-contrast": {
+          "name": "高对比度",
+          "desc": "鲜明层次边界、立体主按钮与高辨识度渐变插件徽章"
+        }
+      },
       "themeAriaLabel": "界面主题",
       "theme": {
         "system": "跟随系统",
@@ -614,6 +628,7 @@
       "accentDesc": "用于标志、选中标记、主按钮与搜索框聚焦光晕",
       "accentAriaLabel": "主题色",
       "accentSaveFailed": "主题色设置保存失败：{reason}",
+      "accentLockedHint": "当前界面方案使用专属锁定配色，无需单独调整主题色",
       "accents": {
         "ember": "余烬橙",
         "glacier": "冰川蓝",
@@ -856,6 +871,7 @@
     "toast": {
       "copied": "已复制到剪贴板",
       "pasteSent": "已发送粘贴请求",
+      "charCount": "共 {count} 个字符",
       "shownInFileManager": "已在{fileManager}中显示",
       "pasteFailed": "粘贴失败",
       "actionFailed": "操作失败",
@@ -1176,7 +1192,9 @@
     "unsupportedMode": "不支持的主题模式",
     "themeNotSaved": "主题设置未保存",
     "unsupportedAccent": "不支持的主题色",
-    "accentNotSaved": "主题色设置未保存"
+    "accentNotSaved": "主题色设置未保存",
+    "unsupportedScheme": "不支持的界面方案",
+    "schemeNotSaved": "界面方案未保存"
   },
   "categoriesStore": {
     "loadFailed": "加载分类失败"

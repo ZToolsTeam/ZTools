@@ -8,14 +8,16 @@
     <div
       ref="panelRef"
       class="action-panel"
+      :class="{ 'is-compact': !showSearch }"
       :style="anchoredPanelStyle"
+      tabindex="-1"
       role="dialog"
       aria-modal="true"
       :aria-label="t('declarative.actionPanel.dialogLabel')"
       @keydown.stop="handleKeyDown"
     >
-      <!-- 搜索框 -->
-      <div class="action-panel-search">
+      <!-- 搜索框（动作数 >= 5 时展示；少动作菜单直接呈现清爽列表，避免冗余干扰） -->
+      <div v-if="showSearch" class="action-panel-search">
         <label for="action-panel-query" class="sr-only">{{ t('declarative.actionPanel.searchLabel') }}</label>
         <input
           id="action-panel-query"
@@ -63,8 +65,10 @@
       <!-- 底部提示 -->
       <div class="action-panel-foot">
         <span class="action-panel-hint">
-          <ShortcutKeys combo="ArrowUp+ArrowDown" /> {{ t('declarative.actionPanel.select') }}
-          <span class="action-panel-dot">·</span>
+          <template v-if="filteredActions.length > 1">
+            <ShortcutKeys combo="ArrowUp+ArrowDown" /> {{ t('declarative.actionPanel.select') }}
+            <span class="action-panel-dot">·</span>
+          </template>
           <ShortcutKeys combo="Enter" /> {{ t('declarative.actionPanel.execute') }}
         </span>
         <span class="action-panel-hint"><ShortcutKeys combo="Escape" /> {{ t('declarative.actionPanel.close') }}</span>
@@ -187,8 +191,12 @@ function onItemMouseMove(event, idx) {
   selectAt(idx);
 }
 
+// 动作总数 >= 5 时才展示顶部搜索框；少动作时以紧凑菜单呈现
+const ACTION_SEARCH_THRESHOLD = 5;
+const showSearch = computed(() => props.actions.length >= ACTION_SEARCH_THRESHOLD);
+
 const filteredActions = computed(() => {
-  if (!query.value.trim()) return props.actions;
+  if (!showSearch.value || !query.value.trim()) return props.actions;
   const q = query.value.toLowerCase();
   return props.actions.filter((a) => {
     const title = resolveActionTitle(a).toLowerCase();
@@ -491,7 +499,7 @@ watch(
       selectAt(0);
       nextTick(() => {
         updateAnchoredPosition();
-        searchInputRef.value?.focus();
+        (showSearch.value ? searchInputRef.value : panelRef.value)?.focus();
       });
     } else {
       measuredAnchoredPos.value = null;
@@ -558,11 +566,15 @@ function executeAction(action) {
   display: flex;
   flex-direction: column;
   border-radius: var(--rc-radius-xl);
-  border: 1px solid var(--rc-border-highlight);
+  border: 1px solid var(--rc-card-border);
   background: var(--rc-surface);
   box-shadow: var(--rc-shadow-lg);
   overflow: hidden;
+  outline: none;
   animation: action-panel-in 0.14s ease-out;
+}
+.action-panel.is-compact {
+  width: 280px;
 }
 @keyframes action-panel-in {
   from { opacity: 0; transform: translateY(4px) scale(0.985); }
@@ -575,7 +587,7 @@ function executeAction(action) {
   align-items: center;
   gap: 12px;
   padding: 0 14px 0 16px;
-  border-bottom: 1px solid var(--rc-border);
+  border-bottom: 1px solid var(--rc-card-border);
 }
 .action-panel-input {
   flex: 1;
@@ -618,10 +630,17 @@ function executeAction(action) {
   align-items: center;
   gap: 10px;
   padding: 0 8px;
+  border: 1px solid transparent;
   border-radius: var(--rc-radius-md);
   font-size: var(--rc-fs-body);
   color: var(--rc-text-secondary);
   cursor: pointer;
+  transition: background-color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease, color var(--rc-dur-fast) ease, box-shadow var(--rc-dur-fast) ease;
+}
+.action-panel-item:not(.is-selected):hover {
+  background: var(--rc-state-hover-bg);
+  border-color: var(--rc-state-hover-border);
+  color: var(--rc-text-primary);
 }
 .action-panel-icon-slot {
   width: 15px;
@@ -629,8 +648,10 @@ function executeAction(action) {
 }
 
 .action-panel-item.is-selected {
-  background: var(--rc-surface-active);
-  color: var(--rc-text-primary);
+  background: var(--rc-state-selected-bg);
+  border-color: var(--rc-state-selected-border);
+  color: var(--rc-state-selected-text);
+  box-shadow: var(--rc-state-selected-shadow);
   font-weight: 500;
 }
 .action-panel-marker {
@@ -641,7 +662,7 @@ function executeAction(action) {
   background: transparent;
 }
 .action-panel-item.is-selected .action-panel-marker {
-  background: var(--rc-accent);
+  background: var(--rc-state-selected-bar);
   box-shadow: var(--rc-marker-glow);
 }
 .action-panel-icon {
@@ -649,15 +670,26 @@ function executeAction(action) {
   color: var(--rc-text-muted);
 }
 .action-panel-item.is-selected .action-panel-icon {
-  color: var(--rc-accent-text);
+  color: var(--rc-state-selected-text);
 }
-/* 危险动作（Action.Style.Destructive）：错误色文字，选中时浅错误色底，不用强调色 */
+/* 危险动作（Action.Style.Destructive）：错误色文字，悬浮/选中时接入危险语义底色与边框，不用强调色 */
 .action-panel-item.is-destructive,
 .action-panel-item.is-destructive .action-panel-icon {
   color: var(--rc-error);
 }
+.action-panel-item.is-destructive:not(.is-selected):hover {
+  background: var(--rc-btn-danger-bg);
+  border-color: var(--rc-btn-danger-border);
+  color: var(--rc-error);
+}
 .action-panel-item.is-destructive.is-selected {
-  background: var(--rc-error-subtle);
+  background: var(--rc-btn-danger-bg);
+  border-color: var(--rc-btn-danger-border);
+  color: var(--rc-error);
+  box-shadow: none;
+}
+.action-panel-item.is-destructive.is-selected .action-panel-icon {
+  color: var(--rc-error);
 }
 .action-panel-item.is-destructive.is-selected .action-panel-marker {
   background: var(--rc-error);
@@ -677,7 +709,7 @@ function executeAction(action) {
   align-items: center;
   justify-content: space-between;
   padding: 0 14px 0 16px;
-  border-top: 1px solid var(--rc-border);
+  border-top: 1px solid var(--rc-card-border);
   font-size: var(--rc-fs-caption);
   color: var(--rc-text-faint);
 }

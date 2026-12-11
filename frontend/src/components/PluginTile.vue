@@ -1,5 +1,6 @@
 <script setup>
-import { DownloadIcon, EllipsisIcon, PinIcon, RotateCwIcon } from '@lucide/vue'
+import { DownloadIcon, EllipsisIcon, PinIcon, RotateCwIcon, StarIcon } from '@lucide/vue'
+import { StarFilledIcon } from '@/utils/appIcons'
 import { computed } from 'vue'
 import { RcButton, RcSquircle, RcTag } from '@/components/base'
 import ShortcutKeys from '@/components/base/ShortcutKeys.vue'
@@ -24,11 +25,13 @@ const props = defineProps({
   hasUpdate: { type: Boolean, default: false },
   updating: { type: Boolean, default: false },
   installed: { type: Boolean, default: true },
+  showFavorite: { type: Boolean, default: false },
+  isFavorite: { type: Boolean, default: false },
   /** 插件启动快捷键（触发器中保存的写法，如 'Alt+V'、'CommandOrControl+Shift+J'、'DoubleCtrl'） */
   hotkey: { type: String, default: '' }
 })
 
-const emit = defineEmits(['open', 'menu', 'update'])
+const emit = defineEmits(['open', 'menu', 'update', 'toggle-favorite'])
 
 const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed } = usePluginIcon(() => props.plugin)
 
@@ -87,6 +90,12 @@ function onUpdateClick(event) {
   if (!canUpdate.value || props.updating) return
   emit('update', props.plugin)
 }
+
+function onFavoriteClick(event) {
+  event?.stopPropagation?.()
+  event?.preventDefault?.()
+  emit('toggle-favorite', props.plugin)
+}
 </script>
 
 <template>
@@ -97,7 +106,8 @@ function onUpdateClick(event) {
     :class="{
       'is-focused': focused,
       'is-revoked': revoked,
-      'is-uninstalled': !installed && !revoked
+      'is-uninstalled': !installed && !revoked,
+      'has-favorite-action': showFavorite
     }"
     :title="title"
     @click="onTileOpen"
@@ -107,6 +117,7 @@ function onUpdateClick(event) {
   >
     <span class="tile-icon-wrap">
       <RcSquircle
+        :plugin-id="plugin.pluginId || plugin.id || ''"
         :glyph="pluginGlyph"
         :fallback-glyph="fallbackGlyph"
         :src="displayIconUrl && !iconFailed ? displayIconUrl : ''"
@@ -172,6 +183,21 @@ function onUpdateClick(event) {
         <EllipsisIcon class="w-3.5 h-3.5" aria-hidden="true" />
       </button>
     </span>
+
+    <button
+      v-if="showFavorite"
+      type="button"
+      class="tile-fav-btn"
+      :class="{ 'is-active': isFavorite }"
+      :title="isFavorite ? t('common.unfavorite') : t('market.card.addFavorite')"
+      :aria-label="isFavorite ? t('common.unfavorite') : t('market.card.addFavorite')"
+      :aria-pressed="isFavorite"
+      @click.stop="onFavoriteClick"
+      @keydown.enter.stop
+      @keydown.space.stop
+    >
+      <component :is="isFavorite ? StarFilledIcon : StarIcon" class="w-3.5 h-3.5" aria-hidden="true" />
+    </button>
   </div>
 </template>
 
@@ -185,9 +211,9 @@ function onUpdateClick(event) {
   gap: 10px;
   padding: 10px 10px 10px 12px;
   border-radius: var(--rc-radius-lg);
-  border: 1px solid var(--rc-border);
+  border: 1px solid var(--rc-card-border);
   background: var(--rc-surface);
-  box-shadow: var(--rc-shadow-sm);
+  box-shadow: var(--rc-card-shadow);
   color: var(--rc-text-secondary);
   font: inherit;
   text-align: left;
@@ -200,9 +226,9 @@ function onUpdateClick(event) {
 }
 
 .plugin-tile:hover {
-  border-color: var(--rc-border-highlight);
-  background: var(--rc-surface-subtle);
-  box-shadow: var(--rc-shadow-md);
+  border-color: var(--rc-card-hover-border);
+  background: var(--rc-card-hover-bg);
+  box-shadow: var(--rc-card-hover-shadow);
 }
 
 /* 收藏页未安装插件：虚线发丝边框 + 微降对比度表面，与已安装卡片一眼区分 */
@@ -231,10 +257,11 @@ function onUpdateClick(event) {
   outline: none;
 }
 
-.plugin-tile.is-focused {
+.plugin-tile.is-focused,
+.plugin-tile.is-focused:hover {
   outline: none;
-  border-color: transparent;
-  background: color-mix(in srgb, var(--rc-accent) 3.5%, var(--rc-surface));
+  border-color: var(--rc-state-selected-border);
+  background: var(--rc-state-selected-bg);
   box-shadow: var(--rc-focus-ring);
 }
 
@@ -271,6 +298,10 @@ function onUpdateClick(event) {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.plugin-tile.is-focused .tile-name {
+  color: var(--rc-state-selected-text);
 }
 
 .tile-pin {
@@ -377,7 +408,7 @@ function onUpdateClick(event) {
     color var(--rc-dur) ease;
 }
 
-/* 有更新按钮时与「···」并排占位，避免悬停时「···」遮挡更新按钮或触发简介跳动 */
+/* 有更新按钮且无收藏星标时与「···」并排占位；有收藏星标时下方规则将「···」收口至右下角与星标同列 */
 .tile-side.has-update-action .tile-more-btn {
   position: static;
   transform: none;
@@ -386,7 +417,7 @@ function onUpdateClick(event) {
   pointer-events: auto;
 }
 
-.plugin-tile:hover .tile-side.has-update-action .tile-more-btn,
+.plugin-tile:hover .tile-side.has-update-action .tile-more-btn:not(:hover),
 .tile-side.has-update-action .tile-more-btn:focus-visible {
   background: var(--rc-kbd-bg);
   opacity: 1;
@@ -413,5 +444,74 @@ function onUpdateClick(event) {
   outline: none;
   border-color: var(--rc-accent);
   color: var(--rc-text-primary);
+}
+
+/* 右上角收藏星标按钮：常驻可见、点击即时切换收藏，无论是否有更新按钮均与右下「···」同列上下对齐、零重叠 */
+.plugin-tile.has-favorite-action .tile-head {
+  padding-right: 22px;
+}
+
+.plugin-tile.has-favorite-action .tile-side {
+  position: static;
+  margin-right: 22px;
+}
+
+.plugin-tile.has-favorite-action .tile-side .tile-more-btn {
+  position: absolute;
+  top: auto;
+  bottom: 5px;
+  right: 6px;
+  transform: none;
+  width: 22px;
+  height: 22px;
+}
+
+.tile-fav-btn {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--rc-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--rc-text-faint);
+  opacity: 0.72;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    opacity var(--rc-dur) ease,
+    color var(--rc-dur) ease,
+    background-color var(--rc-dur) ease,
+    border-color var(--rc-dur) ease,
+    transform var(--rc-dur) ease;
+}
+
+.plugin-tile:hover .tile-fav-btn,
+.tile-fav-btn:focus-visible {
+  opacity: 1;
+}
+
+.tile-fav-btn:hover {
+  background: var(--rc-surface-hover);
+  border-color: var(--rc-border);
+  color: var(--rc-warning);
+}
+
+.tile-fav-btn.is-active {
+  color: var(--rc-warning);
+  opacity: 1;
+}
+
+.tile-fav-btn.is-active:hover {
+  color: var(--rc-warning);
+}
+
+.tile-fav-btn:focus-visible {
+  outline: none;
+  border-color: var(--rc-accent);
 }
 </style>

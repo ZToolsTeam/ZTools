@@ -24,7 +24,11 @@ export const PLUGIN_VERSION_INCOMPATIBLE = 'PLUGIN_VERSION_INCOMPATIBLE'
 const SUPPORTED_UPDATE_PLATFORMS = new Set(['windows', 'macos'])
 const SHA256_PATTERN = /^[a-f0-9]{64}$/i
 const V2_CATALOG_CACHE_TTL_MS = 60 * 1000
-const V2_CATALOG_FETCH_TIMEOUT_MS = 2500
+// 冷启动 DNS/TLS 握手在弱网或代理下常超过 2.5s；放宽至 6.5s（位于外层 8s 超时之内），减少首屏误降级为 9 款内置插件
+const V2_CATALOG_FETCH_TIMEOUT_MS = 6500
+// 用户主动点击安装时会强制重读目录（校验下架开关与安装包摘要），此时用户已在等待「安装中」；
+// 冷连接（代理/弱网首次 TLS）读取约 1.6MB 目录可能超过 6.5s，放宽到 20s，避免首次安装必然失败
+export const V2_CATALOG_INSTALL_TIMEOUT_MS = 20000
 
 let _v2CatalogCache = null
 let _v2CatalogCacheTime = 0
@@ -53,13 +57,13 @@ export function isV2PluginDownloadUrl(value) {
  * 合并并发请求；拉取失败明确报错，不能把故障当成空目录或已是最新版。
  * @returns {Promise<Array<object>>}
  */
-export async function loadV2StaticCatalogList({ forceRefresh = false } = {}) {
+export async function loadV2StaticCatalogList({ forceRefresh = false, timeoutMs } = {}) {
   const now = Date.now()
   if (!forceRefresh && _v2CatalogCache && now - _v2CatalogCacheTime < V2_CATALOG_CACHE_TTL_MS) {
     return _v2CatalogCache
   }
   if (_v2CatalogPending) return _v2CatalogPending
-  _v2CatalogPending = fetchCatalogList()
+  _v2CatalogPending = fetchCatalogList(timeoutMs)
   try { return await _v2CatalogPending } finally { _v2CatalogPending = null }
 }
 
@@ -69,7 +73,10 @@ export async function loadV2StaticCatalogList({ forceRefresh = false } = {}) {
  * @param {{ allowNotFound?: boolean, signal?: AbortSignal }} [options]
  * @returns {Promise<Array<object>>}
  */
-async function fetchSingleCatalog(url, { allowNotFound = false, signal: externalSignal } = {}) {
+async function fetchSingleCatalog(
+  url,
+  { allowNotFound = false, signal: externalSignal, timeoutMs = V2_CATALOG_FETCH_TIMEOUT_MS } = {}
+) {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
   const onExternalAbort = () => controller?.abort()
   if (externalSignal) {
@@ -79,7 +86,7 @@ async function fetchSingleCatalog(url, { allowNotFound = false, signal: external
       externalSignal.addEventListener('abort', onExternalAbort, { once: true })
     }
   }
-  const timer = controller ? setTimeout(() => controller.abort(), V2_CATALOG_FETCH_TIMEOUT_MS) : null
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
   try {
     const res = await fetch(url, {
       headers: { Accept: 'application/json' },
@@ -112,9 +119,9 @@ async function fetchSingleCatalog(url, { allowNotFound = false, signal: external
  * @param {AbortSignal} [signal] - 主目录失败时的联级取消信号
  * @returns {Promise<Array<object>>}
  */
-async function fetchNativeCatalogList(url, signal) {
+async function fetchNativeCatalogList(url, signal, timeoutMs) {
   try {
-    return await fetchSingleCatalog(url, { allowNotFound: true, signal })
+    return await fetchSingleCatalog(url, { allowNotFound: true, signal, timeoutMs })
   } catch (err) {
     if (!signal?.aborted) {
       console.warn('[pluginCatalog] 拉取原生插件附加目录失败，已忽略:', err)
@@ -151,7 +158,7 @@ function mergeCatalogLists(primaryList, nativeList) {
   return merged
 }
 
-async function fetchCatalogList() {
+async function fetchCatalogList(timeoutMs) {
   try {
     const extraUrl = typeof nativeCatalogUrl === 'string' ? nativeCatalogUrl.trim() : ''
     // native-catalog.json 仅承载 Windows 原生 DLL 发行包；macOS 宿主跳过拉取，防止覆盖双端插件的 macOS target
@@ -159,12 +166,12 @@ async function fetchCatalogList() {
     const nativeCancelController =
       shouldFetchNative && typeof AbortController !== 'undefined' ? new AbortController() : null
 
-    const primaryPromise = fetchSingleCatalog(V2_CATALOG_CDN_URL).catch((err) => {
+    const primaryPromise = fetchSingleCatalog(V2_CATALOG_CDN_URL, { timeoutMs }).catch((err) => {
       nativeCancelController?.abort()
       throw err
     })
     const nativePromise = shouldFetchNative
-      ? fetchNativeCatalogList(extraUrl, nativeCancelController?.signal)
+      ? fetchNativeCatalogList(extraUrl, nativeCancelController?.signal, timeoutMs)
       : Promise.resolve([])
 
     const [primaryResult, nativeResult] = await Promise.allSettled([primaryPromise, nativePromise])

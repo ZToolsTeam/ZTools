@@ -22,7 +22,11 @@ beforeEach(() => {
 });
 
 const COLORS_TS = path.resolve(__dirname, "../../../../packages/declarative-ui/src/constants/colors.ts");
-const THEME_CSS = path.resolve(__dirname, "../../assets/css/theme.css");
+const THEME_DIR = path.resolve(__dirname, "../../assets/css/themes");
+const SOLID_THEME_CSS = path.join(THEME_DIR, "solid.css");
+const HIGH_CONTRAST_THEME_CSS = path.join(THEME_DIR, "high-contrast.css");
+const DECLARATIVE_FLUENT_CSS = path.resolve(__dirname, "../style/declarative-fluent.css");
+const DECLARATIVE_COMPONENTS_DIR = path.resolve(__dirname, "../components");
 
 /** 读取 Color 枚举：{ 键名: 取值 } */
 function readColorEnum() {
@@ -32,16 +36,53 @@ function readColorEnum() {
   return Object.fromEntries([...body[1].matchAll(/(\w+)\s*=\s*"([^"]+)"/g)].map((m) => [m[1], m[2]]));
 }
 
-/** 读取 theme.css 中浅色（:root 第一段）与深色作用域里的变量值 */
+/** 解析 CSS 文本中的选择器与变量声明块 */
+function parseCssBlocks(css) {
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  return [...stripped.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+    selector: m[1].trim(),
+    body: m[2]
+  }));
+}
+
+function parseVars(body) {
+  return Object.fromEntries([...body.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
+}
+
+/** 递归把 var(--xxx) 解析为最终值（防循环引用） */
+function resolveCssVar(vars, name, depth = 0) {
+  if (depth > 8) return vars[name] || "";
+  const val = vars[name];
+  if (!val) return "";
+  const m = /^var\(\s*(--[\w-]+)\s*\)$/.exec(val);
+  return m ? resolveCssVar(vars, m[1], depth + 1) : val;
+}
+
+/** 读取纯色（solid.css）与高对比度（high-contrast.css）+ 声明式桥接（declarative-fluent.css）的浅/深变量集 */
 function readThemeVars() {
-  const css = readFileSync(THEME_CSS, "utf8");
-  const blocks = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({ selector: m[1].trim(), body: m[2] }));
-  const parse = (body) => Object.fromEntries([...body.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
-  // 浅色块的选择器可能是 ":root" 或 ":root, [data-theme='light']" 这样的列表
-  const light = blocks.find((b) => b.selector.split(",").some((part) => part.trim().endsWith(":root")));
-  const dark = blocks.find((b) => /dark/.test(b.selector) && /--rc-text-primary/.test(b.body));
-  if (!light || !dark) throw new Error("theme.css 中没有找到浅色 / 深色变量块");
-  return { light: parse(light.body), dark: parse(dark.body) };
+  const solidBlocks = parseCssBlocks(readFileSync(SOLID_THEME_CSS, "utf8"));
+  const hcBlocks = parseCssBlocks(readFileSync(HIGH_CONTRAST_THEME_CSS, "utf8"));
+  const fluentBlocks = parseCssBlocks(readFileSync(DECLARATIVE_FLUENT_CSS, "utf8"));
+
+  const solidLightBlock = solidBlocks.find((b) => b.selector.split(",").some((part) => part.trim() === ":root"));
+  const solidDarkBlock = solidBlocks.find((b) => /\.dark/.test(b.selector) && /--rc-text-primary/.test(b.body));
+  const hcLightBlock = hcBlocks.find((b) => b.selector.includes("[data-scheme='high-contrast']") && !/dark/.test(b.selector) && /--rc-text-primary/.test(b.body));
+  const hcDarkBlock = hcBlocks.find((b) => b.selector.includes("[data-scheme='high-contrast']") && /dark/.test(b.selector) && /--rc-text-primary/.test(b.body));
+  const fluentBaseBlock = fluentBlocks.find((b) => b.selector.split(",").some((part) => part.trim() === ":root"));
+  const fluentHcBlock = fluentBlocks.find((b) => b.selector.includes("[data-scheme='high-contrast']") && /--rc-decl-/.test(b.body));
+
+  if (!solidLightBlock || !solidDarkBlock || !hcLightBlock || !hcDarkBlock || !fluentBaseBlock || !fluentHcBlock) {
+    throw new Error("主题 CSS 中缺少纯色、高对比度或声明式桥接变量块");
+  }
+
+  const fluentBase = parseVars(fluentBaseBlock.body);
+  const fluentHc = parseVars(fluentHcBlock.body);
+  const light = { ...parseVars(solidLightBlock.body), ...fluentBase };
+  const dark = { ...parseVars(solidDarkBlock.body), ...fluentBase };
+  const hcLight = { ...light, ...parseVars(hcLightBlock.body), ...fluentHc };
+  const hcDark = { ...dark, ...parseVars(hcDarkBlock.body), ...fluentHc };
+
+  return { light, dark, hcLight, hcDark };
 }
 
 /** #rrggbb 的相对亮度（0 黑 ~ 1 白） */
@@ -115,22 +156,43 @@ describe("语义色映射：Color 枚举契约", () => {
     expect(resolveThemeColor(colors.Magenta)).toBe(colors.Magenta);
   });
 
-  it("映射到的变量在浅色和深色主题都有定义，且浅色主题下文字色与背景对比足够", () => {
+  it("映射到的变量在纯色与高对比度浅/深四态均有定义，且前景色与背景对比足够", () => {
     for (const value of Object.values(colors)) {
       const resolved = resolveThemeColor(value);
       const name = /^var\((--[\w-]+)\)$/.exec(resolved)?.[1];
       if (!name) continue;
-      expect(theme.light[name], `浅色缺少 ${name}`).toBeTruthy();
-      expect(theme.dark[name], `深色缺少 ${name}`).toBeTruthy();
-      expect(theme.light[name]).not.toBe(theme.dark[name]);
+      const solidLightVal = resolveCssVar(theme.light, name);
+      const solidDarkVal = resolveCssVar(theme.dark, name);
+      const hcLightVal = resolveCssVar(theme.hcLight, name);
+      const hcDarkVal = resolveCssVar(theme.hcDark, name);
+      expect(solidLightVal, `纯色浅色缺少 ${name}`).toBeTruthy();
+      expect(solidDarkVal, `纯色深色缺少 ${name}`).toBeTruthy();
+      expect(hcLightVal, `高对比度浅色缺少 ${name}`).toBeTruthy();
+      expect(hcDarkVal, `高对比度深色缺少 ${name}`).toBeTruthy();
+      expect(solidLightVal).not.toBe(solidDarkVal);
+      expect(hcLightVal).not.toBe(hcDarkVal);
     }
-    // 回归点：SecondaryText 原来在浅色背景上是 60% 白，几乎看不见
+    // 纯色下橙/蓝保持原大地色，高对比度下切到高辨识度语义 Token
+    expect(theme.light["--rc-decl-orange"]).toBe("var(--rc-h-orange-fg)");
+    expect(theme.light["--rc-decl-blue"]).toBe("var(--rc-h-slate-fg)");
+    expect(theme.hcLight["--rc-decl-orange"]).toBe("var(--rc-warning)");
+    expect(theme.hcLight["--rc-decl-blue"]).toBe("var(--rc-accent-text)");
+    expect(theme.hcDark["--rc-decl-orange"]).toBe("var(--rc-warning)");
+    expect(theme.hcDark["--rc-decl-blue"]).toBe("var(--rc-accent-text)");
+
+    // 回归点：SecondaryText 原来在浅色背景上是 60% 白，几乎看不见；同时验证高对比度四态对比度
     const lightBg = theme.light["--rc-surface"];
     const darkBg = theme.dark["--rc-canvas"];
+    const hcLightBg = theme.hcLight["--rc-surface"];
+    const hcDarkBg = theme.hcDark["--rc-surface"];
     expect(contrast(theme.light["--rc-text-muted"], lightBg)).toBeGreaterThan(4.5);
     expect(contrast(theme.light["--rc-text-primary"], lightBg)).toBeGreaterThan(7);
     expect(contrast(theme.dark["--rc-text-muted"], darkBg)).toBeGreaterThan(4.5);
     expect(contrast(theme.dark["--rc-text-primary"], darkBg)).toBeGreaterThan(7);
+    expect(contrast(theme.hcLight["--rc-text-muted"], hcLightBg)).toBeGreaterThan(4.5);
+    expect(contrast(theme.hcLight["--rc-text-primary"], hcLightBg)).toBeGreaterThan(10);
+    expect(contrast(theme.hcDark["--rc-text-muted"], hcDarkBg)).toBeGreaterThan(4.5);
+    expect(contrast(theme.hcDark["--rc-text-primary"], hcDarkBg)).toBeGreaterThan(10);
   });
 
   it("识别空白 / 大小写不同的写法、枚举键名与 raycast- 前缀名", () => {
@@ -194,7 +256,11 @@ describe("语义色映射：图标与标签共用同一映射", () => {
     const danger = tags.find((t) => t.text() === "磁盘将满");
     const neutral = tags.find((t) => t.text() === "镜像");
     expect(danger.attributes("style")).toContain("var(--rc-error)");
+    expect(danger.attributes("style")).toContain("var(--rc-btn-danger-bg)");
+    expect(danger.attributes("style")).toContain("var(--rc-btn-danger-border)");
     expect(neutral.attributes("style")).toContain("var(--rc-text-secondary)");
+    expect(neutral.attributes("style")).toContain("var(--rc-state-hover-bg)");
+    expect(neutral.attributes("style")).toContain("var(--rc-card-border)");
     expect(neutral.attributes("style")).not.toContain("--rc-h-slate-fg");
   });
 });
@@ -372,5 +438,90 @@ describe("List.Item.Detail：正文不被 Metadata 挡住", () => {
     await flush();
     expect(wrapper.find("[data-decl-detail-body]").text()).toContain("只有正文");
     expect(wrapper.find("[data-decl-detail-metadata]").exists()).toBe(false);
+  });
+});
+
+describe("声明式渲染层高对比度语义 Token 接入契约", () => {
+  const TARGET_FILES = [
+    DECLARATIVE_FLUENT_CSS,
+    path.join(DECLARATIVE_COMPONENTS_DIR, "ListRenderer.vue"),
+    path.join(DECLARATIVE_COMPONENTS_DIR, "ActionPanelModal.vue"),
+    path.join(DECLARATIVE_COMPONENTS_DIR, "DetailRenderer.vue"),
+    path.join(DECLARATIVE_COMPONENTS_DIR, "FormRenderer.vue"),
+    path.join(DECLARATIVE_COMPONENTS_DIR, "DeclInput.vue"),
+    path.join(DECLARATIVE_COMPONENTS_DIR, "DeclCheckbox.vue"),
+    path.join(DECLARATIVE_COMPONENTS_DIR, "ListAccessory.vue")
+  ];
+
+  it("目标样式与组件禁止出现硬编码 #hex 与 scheme === high-contrast 分支", () => {
+    for (const filePath of TARGET_FILES) {
+      const content = readFileSync(filePath, "utf8");
+      const stylePart = filePath.endsWith(".css")
+        ? content
+        : [...content.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1]).join("\n");
+      expect(stylePart, `${path.basename(filePath)} 样式中发现硬编码 hex`).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+      expect(content, `${path.basename(filePath)} 不应存在 scheme 判断分支`).not.toMatch(/scheme\s*===?\s*['"]high-contrast['"]/);
+    }
+  });
+
+  it("核心组件均接入对应的语义交互、按钮与边框 Token", () => {
+    const fluentCss = readFileSync(DECLARATIVE_FLUENT_CSS, "utf8");
+    expect(fluentCss).toContain("--mica-surface-hover: var(--rc-state-hover-bg)");
+    expect(fluentCss).toContain("--mica-surface-active: var(--rc-state-selected-bg)");
+    expect(fluentCss).toContain("--mica-border: var(--rc-card-border)");
+    expect(fluentCss).toContain("border: 1px solid var(--rc-state-selected-border)");
+
+    const listVue = readFileSync(path.join(DECLARATIVE_COMPONENTS_DIR, "ListRenderer.vue"), "utf8");
+    for (const token of [
+      "--rc-state-hover-bg",
+      "--rc-state-hover-border",
+      "--rc-state-selected-bg",
+      "--rc-state-selected-border",
+      "--rc-state-selected-text",
+      "--rc-state-selected-shadow",
+      "--rc-state-selected-bar",
+      "--rc-state-dim-bg",
+      "--rc-state-dim-border",
+      "--rc-btn-ghost-bg",
+      "--rc-btn-secondary-bg",
+      "--rc-btn-soft-bg",
+      "--rc-card-border"
+    ]) {
+      expect(listVue, `ListRenderer.vue 缺少 ${token}`).toContain(token);
+    }
+
+    const actionVue = readFileSync(path.join(DECLARATIVE_COMPONENTS_DIR, "ActionPanelModal.vue"), "utf8");
+    for (const token of [
+      "--rc-card-border",
+      "--rc-shadow-lg",
+      "--rc-state-hover-bg",
+      "--rc-state-hover-border",
+      "--rc-state-selected-bg",
+      "--rc-state-selected-border",
+      "--rc-state-selected-text",
+      "--rc-state-selected-bar",
+      "--rc-btn-danger-bg",
+      "--rc-btn-danger-border"
+    ]) {
+      expect(actionVue, `ActionPanelModal.vue 缺少 ${token}`).toContain(token);
+    }
+
+    const inputVue = readFileSync(path.join(DECLARATIVE_COMPONENTS_DIR, "DeclInput.vue"), "utf8");
+    expect(inputVue).toContain("var(--rc-border-highlight)");
+    expect(inputVue).toContain("var(--rc-focus-ring)");
+
+    const checkboxVue = readFileSync(path.join(DECLARATIVE_COMPONENTS_DIR, "DeclCheckbox.vue"), "utf8");
+    expect(checkboxVue).toContain("var(--rc-border-highlight)");
+    expect(checkboxVue).toContain("var(--rc-state-hover-bg)");
+    expect(checkboxVue).toContain("var(--rc-accent-fill)");
+    expect(checkboxVue).toContain("var(--rc-accent-contrast)");
+
+    const formVue = readFileSync(path.join(DECLARATIVE_COMPONENTS_DIR, "FormRenderer.vue"), "utf8");
+    expect(formVue).toContain("var(--rc-card-border)");
+    expect(formVue).toContain("var(--rc-btn-secondary-bg)");
+    expect(formVue).toContain("var(--rc-btn-ghost-bg)");
+
+    const detailVue = readFileSync(path.join(DECLARATIVE_COMPONENTS_DIR, "DetailRenderer.vue"), "utf8");
+    expect(detailVue).toContain("var(--rc-card-border)");
   });
 });

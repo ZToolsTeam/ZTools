@@ -26,9 +26,9 @@
 namespace ztools::indexer {
 
 // Windows NTFS 实时 USN Journal 增量监听器：
-// 按卷维护 FRN -> DirNode 与 FRN -> FileEntry 映射，捕获创建/删除/重命名/关闭事件，
-// 以 500ms 批量防抖生成该卷最新条目集合并回调上层原子切换不可变快照；
-// 支持 CancelIoEx 瞬时停止，日志失效或 JournalID 变化时自动触发单卷重扫重建。
+// 按卷维护裁剪后的 FRN -> DirNode 与有界 FRN -> RawItem 映射，仅响应创建/删除/重命名事件，
+// 实时拦截黑名单与 AppData/ProgramData 非走廊子树噪声，以防抖批量生成有界配额条目并回调原子切换快照；
+// 支持 CancelIoEx 瞬时停止，线程退出时立即归还常驻容器内存与句柄，日志失效时触发带配额单卷重扫。
 class UsnRealtimeWatcher {
 public:
   struct VolumeSeed {
@@ -36,6 +36,7 @@ public:
     std::string root_utf8;     // 例如 "C:\\"
     uint64_t journal_id = 0;
     int64_t next_usn = 0;
+    size_t max_entries = 0;    // 单卷配额上限（0 表示仅用于单测无界场景，生产必传正数配额）
     std::unordered_map<uint64_t, UsnJournalScanner::DirNode> dir_map;
     std::vector<UsnJournalScanner::RawItem> raw_items;
   };
@@ -46,7 +47,7 @@ public:
   UsnRealtimeWatcher(
     VolumeCommitCallback on_commit,
     VolumeRescanCallback on_rescan,
-    uint32_t debounce_ms = 500
+    uint32_t debounce_ms = 1500
   ) : on_commit_(std::move(on_commit)),
       on_rescan_(std::move(on_rescan)),
       debounce_ms_(debounce_ms) {}
@@ -64,16 +65,23 @@ public:
       return false;
     }
 
+    ReapExitedVolumes();
+
     auto ctx = std::make_shared<VolumeContext>();
     ctx->drive_prefix = seed.drive_prefix;
     ctx->drive_root_utf8 = WideToUtf8(seed.drive_prefix);
     ctx->root_utf8 = seed.root_utf8;
     ctx->journal_id = seed.journal_id;
     ctx->next_usn = seed.next_usn;
+    ctx->max_entries = seed.max_entries;
     ctx->dir_map = std::move(seed.dir_map);
     ctx->raw_by_frn.reserve(seed.raw_items.size());
     for (auto& item : seed.raw_items) {
       ctx->raw_by_frn[item.frn] = std::move(item);
+    }
+    // 立即释放已转存的临时向量内存
+    {
+      std::vector<UsnJournalScanner::RawItem>().swap(seed.raw_items);
     }
 
     ctx->stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -118,6 +126,7 @@ public:
   }
 
   void StopVolume(const std::string& root_utf8) {
+    ReapExitedVolumes();
     std::shared_ptr<VolumeContext> target;
     {
       std::lock_guard<std::mutex> lk(mutex_);
@@ -129,11 +138,14 @@ public:
     TerminateContext(target);
   }
 
-  void StopAll() {
+  void StopAll(bool permanent = false) {
     std::vector<std::shared_ptr<VolumeContext>> list;
     {
       std::lock_guard<std::mutex> lk(mutex_);
       stopping_all_ = true;
+      if (permanent) {
+        permanently_stopped_ = true;
+      }
       list.reserve(volumes_.size());
       for (auto& [_, ctx] : volumes_) {
         list.push_back(std::move(ctx));
@@ -146,17 +158,25 @@ public:
   }
 
   void ResetForStart() {
-    StopAll();
+    StopAll(false);
     std::lock_guard<std::mutex> lk(mutex_);
-    stopping_all_ = false;
+    if (!permanently_stopped_) {
+      stopping_all_ = false;
+    }
   }
 
   size_t ActiveVolumeCount() const {
     std::lock_guard<std::mutex> lk(mutex_);
-    return volumes_.size();
+    size_t active = 0;
+    for (const auto& [_, ctx] : volumes_) {
+      if (ctx && !ctx->loop_exited.load(std::memory_order_acquire)) {
+        ++active;
+      }
+    }
+    return active;
   }
 
-  // 供扫描端同时收集 RawItem 与 VolumeSeed（避免重复跑两遍 MFT）
+  // 供扫描端同时收集裁剪后的有效 RawItem 与 VolumeSeed（避免重复跑两遍 MFT，也绝不缓存黑名单子树下的垃圾项）
   static bool ScanVolumeForWatch(
     const std::wstring& target,
     std::vector<FileEntry>& out_entries,
@@ -224,16 +244,61 @@ public:
     }
 
     const size_t before_count = out_entries.size();
-    UsnJournalScanner::ResolveEntries(drive_root_utf8, "", dir_map, raw_items, out_entries, cancel_flag, max_entries);
+    // 仅将通过黑名单/走廊/深度与配额过滤的存活 RawItem 交给监听器常驻，立斩 70%+ 冗余内存
+    std::vector<UsnJournalScanner::RawItem> kept_raw_items;
+    UsnJournalScanner::ResolveEntries(
+      drive_root_utf8,
+      "",
+      dir_map,
+      raw_items,
+      out_entries,
+      cancel_flag,
+      max_entries,
+      &kept_raw_items
+    );
+    // 立即释放未剪枝的原始 raw_items（可能达数百万条）
+    {
+      std::vector<UsnJournalScanner::RawItem>().swap(raw_items);
+    }
+
+    // 对 dir_map 同步标记位于 AppData/ProgramData 非走廊或 Program Files 超深子树中的目录为 excluded 并清空名称，减少常驻内存
+    for (auto& [frn, node] : dir_map) {
+      if (node.excluded) continue;
+      if (UsnJournalScanner::EvaluateParentFrnPolicy(frn, drive_root_utf8, dir_map) ==
+          UsnJournalScanner::DirPathPolicy::ExcludeSubtree) {
+        node.excluded = true;
+        std::string().swap(node.name);
+      }
+    }
 
     out_seed.drive_prefix = drive_prefix;
     out_seed.root_utf8 = drive_root_utf8 + "\\";
     out_seed.journal_id = static_cast<uint64_t>(journalData.UsnJournalID);
     out_seed.next_usn = static_cast<int64_t>(journalData.NextUsn);
+    out_seed.max_entries = max_entries;
     out_seed.dir_map = std::move(dir_map);
-    out_seed.raw_items = std::move(raw_items);
+    out_seed.raw_items = std::move(kept_raw_items);
 
     return out_entries.size() > before_count || !out_seed.raw_items.empty();
+  }
+
+  // 供单元测试直接验证单条增量记录的排除/配额与删除回收策略
+  static bool ApplyUsnRecordForTest(
+    const std::string& drive_root_utf8,
+    size_t max_entries,
+    std::unordered_map<uint64_t, UsnJournalScanner::DirNode>& dir_map,
+    std::unordered_map<uint64_t, UsnJournalScanner::RawItem>& raw_by_frn,
+    const USN_RECORD_V2* record
+  ) {
+    VolumeContext ctx;
+    ctx.drive_root_utf8 = drive_root_utf8;
+    ctx.max_entries = max_entries;
+    ctx.dir_map = std::move(dir_map);
+    ctx.raw_by_frn = std::move(raw_by_frn);
+    const bool changed = ApplyUsnRecordStatic(ctx, record);
+    dir_map = std::move(ctx.dir_map);
+    raw_by_frn = std::move(ctx.raw_by_frn);
+    return changed;
   }
 
 private:
@@ -243,11 +308,13 @@ private:
     std::string root_utf8;
     uint64_t journal_id = 0;
     int64_t next_usn = 0;
+    size_t max_entries = 0;
     std::unordered_map<uint64_t, UsnJournalScanner::DirNode> dir_map;
     std::unordered_map<uint64_t, UsnJournalScanner::RawItem> raw_by_frn;
     HANDLE vol_handle = INVALID_HANDLE_VALUE;
     HANDLE stop_event = nullptr;
     std::atomic<bool> stop_requested{false};
+    std::atomic<bool> loop_exited{false};
     std::thread worker;
   };
 
@@ -261,6 +328,29 @@ private:
     return out;
   }
 
+  void ReapExitedVolumes() {
+    std::vector<std::shared_ptr<VolumeContext>> dead;
+    {
+      std::lock_guard<std::mutex> lk(mutex_);
+      for (auto it = volumes_.begin(); it != volumes_.end();) {
+        if (!it->second || it->second->loop_exited.load(std::memory_order_acquire)) {
+          dead.push_back(std::move(it->second));
+          it = volumes_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (auto& ctx : dead) {
+      TerminateContext(ctx);
+    }
+  }
+
+  static void ReleaseContextContainers(VolumeContext& ctx) noexcept {
+    std::unordered_map<uint64_t, UsnJournalScanner::RawItem>().swap(ctx.raw_by_frn);
+    std::unordered_map<uint64_t, UsnJournalScanner::DirNode>().swap(ctx.dir_map);
+  }
+
   static void TerminateContext(const std::shared_ptr<VolumeContext>& ctx) {
     if (!ctx) return;
     ctx->stop_requested.store(true, std::memory_order_release);
@@ -270,7 +360,7 @@ private:
     if (ctx->vol_handle != INVALID_HANDLE_VALUE) {
       CancelIoEx(ctx->vol_handle, nullptr);
     }
-    if (ctx->worker.joinable()) {
+    if (ctx->worker.joinable() && ctx->worker.get_id() != std::this_thread::get_id()) {
       ctx->worker.join();
     }
     if (ctx->vol_handle != INVALID_HANDLE_VALUE) {
@@ -281,9 +371,11 @@ private:
       CloseHandle(ctx->stop_event);
       ctx->stop_event = nullptr;
     }
+    ReleaseContextContainers(*ctx);
   }
 
-  bool ApplyUsnRecord(VolumeContext& ctx, const USN_RECORD_V2* record) {
+  static bool ApplyUsnRecordStatic(VolumeContext& ctx, const USN_RECORD_V2* record) {
+    if (record == nullptr) return false;
     const DWORD reason = record->Reason;
     const uint64_t frn = static_cast<uint64_t>(record->FileReferenceNumber);
     const uint64_t parent_frn = static_cast<uint64_t>(record->ParentFileReferenceNumber);
@@ -295,14 +387,16 @@ private:
     if ((reason & USN_REASON_FILE_DELETE) != 0) {
       const bool removed_raw = ctx.raw_by_frn.erase(frn) > 0;
       const bool removed_dir = ctx.dir_map.erase(frn) > 0;
+      if (removed_raw && ctx.raw_by_frn.bucket_count() > 65536 && ctx.raw_by_frn.load_factor() < 0.25f) {
+        ctx.raw_by_frn.rehash(0);
+      }
       return removed_raw || removed_dir;
     }
 
-    // 仅处理创建、重命名新名或关闭事件，忽略旧名与纯数据写入噪声
+    // 仅处理真正影响名称/路径拓扑的创建与重命名新名事件，彻底剔除纯 USN_REASON_CLOSE 写入/扫描噪声
     constexpr DWORD kInterestingMask =
       USN_REASON_FILE_CREATE |
-      USN_REASON_RENAME_NEW_NAME |
-      USN_REASON_CLOSE;
+      USN_REASON_RENAME_NEW_NAME;
     if ((reason & kInterestingMask) == 0) {
       return false;
     }
@@ -325,11 +419,38 @@ private:
       return false;
     }
 
+    std::string parent_path;
+    const auto parent_policy = UsnJournalScanner::EvaluateParentFrnPolicy(
+      parent_frn,
+      ctx.drive_root_utf8,
+      ctx.dir_map,
+      &parent_path
+    );
+
     if (is_dir) {
-      const bool excluded = UsnJournalScanner::ShouldExcludeDirectoryName(name, attrs);
-      ctx.dir_map[frn] = UsnJournalScanner::DirNode{parent_frn, excluded ? std::string() : name, excluded};
+      bool excluded = UsnJournalScanner::ShouldExcludeDirectoryName(name, attrs) ||
+                      parent_policy == UsnJournalScanner::DirPathPolicy::ExcludeSubtree;
+      if (!excluded) {
+        const std::string full_dir = parent_path + "\\" + name;
+        if (UsnJournalScanner::EvaluateDirectoryPathPolicy(full_dir) ==
+            UsnJournalScanner::DirPathPolicy::ExcludeSubtree) {
+          excluded = true;
+        }
+      }
       if (excluded) {
+        // 若父目录本身已排除，无需为深层子目录无限膨胀 dir_map（仅顶层被排除目录需保留哨兵）
+        if (parent_policy != UsnJournalScanner::DirPathPolicy::ExcludeSubtree) {
+          ctx.dir_map[frn] = UsnJournalScanner::DirNode{parent_frn, std::string(), true};
+        } else {
+          ctx.dir_map.erase(frn);
+        }
         return ctx.raw_by_frn.erase(frn) > 0;
+      }
+
+      ctx.dir_map[frn] = UsnJournalScanner::DirNode{parent_frn, name, false};
+      const bool already_exists = (ctx.raw_by_frn.find(frn) != ctx.raw_by_frn.end());
+      if (!already_exists && ctx.max_entries > 0 && ctx.raw_by_frn.size() >= ctx.max_entries) {
+        return false;
       }
       ctx.raw_by_frn[frn] = UsnJournalScanner::RawItem{
         frn,
@@ -342,8 +463,17 @@ private:
       return true;
     }
 
+    if (parent_policy != UsnJournalScanner::DirPathPolicy::AllowAll) {
+      return ctx.raw_by_frn.erase(frn) > 0;
+    }
+
     if (is_system || (attrs & (FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_VIRTUAL)) != 0) {
       return ctx.raw_by_frn.erase(frn) > 0;
+    }
+
+    const bool already_exists = (ctx.raw_by_frn.find(frn) != ctx.raw_by_frn.end());
+    if (!already_exists && ctx.max_entries > 0 && ctx.raw_by_frn.size() >= ctx.max_entries) {
+      return false;
     }
 
     ctx.raw_by_frn[frn] = UsnJournalScanner::RawItem{
@@ -368,6 +498,7 @@ private:
     }
 
     std::vector<FileEntry> entries;
+    // 严格传入单卷配额 ctx.max_entries，彻底封死无上限膨胀漏洞
     UsnJournalScanner::ResolveEntries(
       ctx.drive_root_utf8,
       "",
@@ -375,7 +506,7 @@ private:
       items,
       entries,
       &ctx.stop_requested,
-      0
+      ctx.max_entries
     );
     if (!ctx.stop_requested.load(std::memory_order_acquire)) {
       on_commit_(ctx.root_utf8, std::move(entries));
@@ -383,6 +514,17 @@ private:
   }
 
   void RunVolumeLoop(const std::shared_ptr<VolumeContext>& ctx) {
+    // 退出守卫：无论正常停止、日志失效或异常退出，立刻归还数百 MB 的 raw_by_frn / dir_map，杜绝上下文滞留泄漏
+    struct LoopExitGuard {
+      std::shared_ptr<VolumeContext> c;
+      ~LoopExitGuard() {
+        if (c) {
+          ReleaseContextContainers(*c);
+          c->loop_exited.store(true, std::memory_order_release);
+        }
+      }
+    } exit_guard{ctx};
+
     HANDLE io_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (io_event == nullptr) {
       return;
@@ -395,12 +537,12 @@ private:
     size_t pending_changes = 0;
     auto last_change_time = std::chrono::steady_clock::now();
 
+    // 仅订阅影响文件存在性与路径名称的事件，屏蔽高频文件内容写入/关闭噪声
     constexpr DWORD kReasonMask =
       USN_REASON_FILE_CREATE |
       USN_REASON_FILE_DELETE |
       USN_REASON_RENAME_NEW_NAME |
-      USN_REASON_RENAME_OLD_NAME |
-      USN_REASON_CLOSE;
+      USN_REASON_RENAME_OLD_NAME;
 
     try {
       while (!ctx->stop_requested.load(std::memory_order_acquire)) {
@@ -408,8 +550,8 @@ private:
         read_data.StartUsn = ctx->next_usn;
         read_data.ReasonMask = kReasonMask;
         read_data.ReturnOnlyOnClose = FALSE;
-        // 若已有待防抖提交的变更，采用短超时保证 500ms 内及时刷出；空闲期 500ms 轮询等待
-        read_data.Timeout = dirty ? 1000000ULL : 5000000ULL; // 100ms / 500ms（单位 100ns）
+        // 若已有待防抖提交的变更，采用短超时保证防抖窗到期及时刷出；空闲期 500ms 轮询等待
+        read_data.Timeout = dirty ? 2000000ULL : 5000000ULL; // 200ms / 500ms（单位 100ns）
         read_data.BytesToWaitFor = 1;
         read_data.UsnJournalID = ctx->journal_id;
 
@@ -475,7 +617,7 @@ private:
             }
             if (header->MajorVersion == 2 && header->RecordLength >= offsetof(USN_RECORD_V2, FileName)) {
               const auto* record = reinterpret_cast<const USN_RECORD_V2*>(buffer.data() + offset);
-              if (ApplyUsnRecord(*ctx, record)) {
+              if (ApplyUsnRecordStatic(*ctx, record)) {
                 dirty = true;
                 ++pending_changes;
                 last_change_time = std::chrono::steady_clock::now();
@@ -505,9 +647,10 @@ private:
 
   VolumeCommitCallback on_commit_;
   VolumeRescanCallback on_rescan_;
-  uint32_t debounce_ms_ = 500;
+  uint32_t debounce_ms_ = 1500;
   mutable std::mutex mutex_;
   bool stopping_all_ = false;
+  bool permanently_stopped_ = false;
   std::unordered_map<std::string, std::shared_ptr<VolumeContext>> volumes_;
 };
 

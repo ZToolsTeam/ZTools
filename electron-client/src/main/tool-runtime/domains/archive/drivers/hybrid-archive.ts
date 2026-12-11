@@ -541,7 +541,11 @@ export class HybridArchiveDriver implements ArchiveDomainDriver {
               throw createToolRuntimeError(
                 TOOL_RUNTIME_ERROR_CODES.policyViolation,
                 `Destination file "${nextRel}" already exists and overwrite is false`,
-                { primitiveId: 'archive.extract' }
+                {
+                  primitiveId: 'archive.extract',
+                  i18nKey: 'error.FILE_ALREADY_EXISTS',
+                  publicExtras: { reason: 'FILE_ALREADY_EXISTS' }
+                }
               )
             }
           }

@@ -1,4 +1,5 @@
 import { getLocale } from "@ztools/declarative-ui";
+import { QUICK_TODAY_TOKEN_ZH, QUICK_TOMORROW_TOKEN_ZH } from "./quick-sugar.zh-data.js";
 /**
  * ZTools 极简待办事项业务逻辑 (纯函数)
  */
@@ -89,12 +90,12 @@ export function parseQuickAddInput(input, now = Date.now()) {
                 continue;
             }
         }
-        if (lower === "@today") {
+        if (lower === "@today" || token === QUICK_TODAY_TOKEN_ZH) {
             dueDate = formatLocalDateKey(now);
             hasSyntaxSugar = true;
             continue;
         }
-        if (lower === "@tomorrow") {
+        if (lower === "@tomorrow" || token === QUICK_TOMORROW_TOKEN_ZH) {
             const tomorrow = new Date(now);
             tomorrow.setDate(tomorrow.getDate() + 1);
             dueDate = formatLocalDateKey(tomorrow.getTime());
@@ -214,16 +215,21 @@ export function filterAndSearchTodos(todos, filter = "all", searchQuery = "", no
     else if (filter === "today") {
         list = list.filter((item) => !item.completed && Boolean(item.dueDate) && item.dueDate <= todayKey);
     }
-    // 2. 关键词检索（支持标题、#标签、@today 匹配）
+    // 2. 关键词检索（支持标题、#标签、@today/@今天、@tomorrow/@明天 匹配）
     const q = (searchQuery || "").trim().toLowerCase();
     if (q) {
         const tagQuery = q.startsWith("#") ? q.slice(1) : q;
+        const tomorrow = new Date(now);
+        tomorrow.setDate(tomorrow.getDate() + 1);
+        const tomorrowKey = formatLocalDateKey(tomorrow.getTime());
         list = list.filter((item) => {
             if (item.title.toLowerCase().includes(q))
                 return true;
             if (item.tags?.some((tag) => tag.toLowerCase().includes(tagQuery) || `#${tag.toLowerCase()}` === q))
                 return true;
-            if (q === "@today" && item.dueDate === todayKey)
+            if ((q === "@today" || q === QUICK_TODAY_TOKEN_ZH) && item.dueDate === todayKey)
+                return true;
+            if ((q === "@tomorrow" || q === QUICK_TOMORROW_TOKEN_ZH) && item.dueDate === tomorrowKey)
                 return true;
             if (item.dueDate && item.dueDate.includes(q.replace(/^@/, "")))
                 return true;

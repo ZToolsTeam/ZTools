@@ -22,7 +22,20 @@ export function exifToolCommand(platform = process.platform): { file: string; pr
   return platform === 'win32' ? { file: executable, prefix: [] } : { file: '/usr/bin/perl', prefix: [executable] }
 }
 
-export async function runExifTool(args: string[], signal: AbortSignal): Promise<string> {
+export interface ExifToolRunOptions {
+  /**
+   * 退出码为 0 且 stderr 每一行都是 `Warning:` 时视为成功（警告写入日志）。
+   * 只用于随后会重新读取并严格校验输出文件的写入步骤；任何 `Error:` 行或非零退出码仍然失败。
+   */
+  allowWarnings?: boolean
+}
+
+/** 拆分 ExifTool 的 stderr：返回非警告行（为空表示只有警告）。 */
+export function exifToolFatalLines(stderr: string): string[] {
+  return stderr.split(/\r?\n/).map(line => line.trim()).filter(line => line && !/^Warning:/.test(line))
+}
+
+export async function runExifTool(args: string[], signal: AbortSignal, options: ExifToolRunOptions = {}): Promise<string> {
   signal.throwIfAborted()
   if (args.some(arg => arg.includes('\0'))) throw new Error('Media processing arguments contain null bytes')
   const useArgumentStream = process.platform === 'win32'
@@ -47,8 +60,11 @@ export async function runExifTool(args: string[], signal: AbortSignal): Promise<
         return
       }
       if (stderr.trim()) {
-        reject(new Error(stderr.trim()))
-        return
+        if (!options.allowWarnings || exifToolFatalLines(stderr).length > 0) {
+          reject(new Error(stderr.trim()))
+          return
+        }
+        console.warn('[MediaMetadata] ExifTool 警告（输出将重新校验）:', stderr.trim())
       }
       if (stdinError) {
         reject(stdinError)
@@ -92,16 +108,18 @@ export async function cleanMediaCopy(file: string, mode: 'location' | 'metadata'
   if (!cleanableTypes.has(type)) throw new Error('Only JPEG, PNG, and HEIC photos can be cleaned; audio and video files are inspect-only')
   const hash = tagValue(before, 'ImageDataHash')
   if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/i.test(hash)) throw new Error('Unable to verify image data hash; processing aborted')
-  const copyDisplay = exifDisplayTags.map(tag => {
-    const present = Object.keys(before).some(key => /^(?:IFD\d|ExifIFD|InteropIFD):/.test(key) && key.endsWith(':' + tag))
-    // 新建 EXIF 目录会自动补 YCbCrPositioning 等默认值；原图没有的声明也不新增。
-    return '-EXIF:' + tag + (present ? '' : '=')
-  })
+  const inExif = (tag: string) => Object.keys(before).some(key => /^(?:IFD\d|ExifIFD|InteropIFD):/.test(key) && key.endsWith(':' + tag))
+  // 新建 EXIF 目录会自动补 YCbCrPositioning 等默认值；原图没有的声明也不新增。
+  const copyTags = exifDisplayTags.filter(inExif).map(tag => '-EXIF:' + tag)
+  const clearTags = exifDisplayTags.filter(tag => !inExif(tag)).map(tag => '-EXIF:' + tag + '=')
+  // 只回写原图确有的方向；截图、PNG 等没有 Orientation 时复制它会让 ExifTool 报“No writable tags set”。
+  if (tagValue(before, 'Orientation') !== undefined) copyTags.unshift('-Orientation')
   const remove = mode === 'location'
     ? ['-GPS:all=', '-GPS*=', '-XMP:all=', '-IPTC:all=', '-MakerNotes:all=', '-Photoshop:all=', '-Location*=', '-Trailer:all=']
     // 按组移除拍摄信息，不能用 -all=：PNG 的 gAMA/sRGB 等也会被它删除。
-    : ['-EXIF:all=', '-XMP:all=', '-IPTC:all=', '-MakerNotes:all=', '-Photoshop:all=', '-Comment=', '-Trailer:all=', '-tagsFromFile', '@', '-Orientation', ...copyDisplay]
-  await runExifTool(['-overwrite_original', ...remove, file], signal)
+    : ['-EXIF:all=', '-XMP:all=', '-IPTC:all=', '-MakerNotes:all=', '-Photoshop:all=', '-Comment=', '-Trailer:all=', ...(copyTags.length ? ['-tagsFromFile', '@', ...copyTags] : []), ...clearTags]
+  // 写入警告不直接判失败：下方重新读取并逐项校验图像数据、方向、色彩与残留标签，任何不符都会中止保存。
+  await runExifTool(['-overwrite_original', ...remove, file], signal, { allowWarnings: true })
   const after = await readMediaTags(file, signal)
   for (const key of ['FileType', 'ImageDataHash', 'ImageWidth', 'ImageHeight', 'Orientation', 'ProfileID']) {
     if (JSON.stringify(tagValue(before, key)) !== JSON.stringify(tagValue(after, key))) throw new Error('Image content or display parameters changed unexpectedly; save aborted')

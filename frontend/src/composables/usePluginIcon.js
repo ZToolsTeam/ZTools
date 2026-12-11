@@ -24,6 +24,12 @@ export function usePluginIcon(pluginGetter) {
     return plugin?.localIconPath || ''
   })
   const displayIconUrl = computed(() => remoteIconUrl.value || localIconPath.value)
+  // 规范化插件标识，供高对比度方案 1:1 专属鲜亮图标注册表与稳定哈希回退使用
+  const pluginId = computed(() => {
+    const plugin = typeof pluginGetter === 'function' ? pluginGetter() : pluginGetter?.value
+    return String(plugin?.pluginId || plugin?.id || '').trim()
+  })
+
   // 官方插件统一使用品牌线性图形（设计规范：避免各插件自带图标风格不一）
   const pluginGlyph = computed(() => {
     const plugin = typeof pluginGetter === 'function' ? pluginGetter() : pluginGetter.value
@@ -40,6 +46,7 @@ export function usePluginIcon(pluginGetter) {
   const onIconError = () => { iconFailed.value = true }
 
   return {
+    pluginId,
     pluginGlyph,
     fallbackGlyph,
     displayIconUrl,

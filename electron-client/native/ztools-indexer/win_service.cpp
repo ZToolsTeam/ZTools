@@ -608,13 +608,13 @@ public:
     }
 
     // 等待全部活跃客户端会话线程结束
-    std::vector<std::thread> clients_to_join;
+    std::vector<ClientThreadSlot> clients_to_join;
     {
       std::lock_guard<std::mutex> lk(clients_mutex_);
       clients_to_join.swap(client_threads_);
     }
-    for (auto& t : clients_to_join) {
-      if (t.joinable()) t.join();
+    for (auto& slot : clients_to_join) {
+      if (slot.thread.joinable()) slot.thread.join();
     }
 
     if (first_pipe_ != INVALID_HANDLE_VALUE) {
@@ -681,11 +681,33 @@ private:
     }
   }
 
+  void ReapFinishedClientThreads() {
+    std::vector<ClientThreadSlot> finished_slots;
+    {
+      std::lock_guard<std::mutex> lk(clients_mutex_);
+      for (auto it = client_threads_.begin(); it != client_threads_.end();) {
+        if (it->finished && it->finished->load(std::memory_order_acquire)) {
+          finished_slots.push_back(std::move(*it));
+          it = client_threads_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (auto& slot : finished_slots) {
+      if (slot.thread.joinable()) {
+        slot.thread.join();
+      }
+    }
+  }
+
   void IdleMonitorLoop() {
     while (!stop_requested_.load(std::memory_order_acquire)) {
       if (WaitForSingleObject(stop_event_, 500) == WAIT_OBJECT_0) {
         return;
       }
+      // 定期回收已断开会话线程，杜绝长期运行服务累积线程句柄与对象泄漏
+      ReapFinishedClientThreads();
       bool should_exit = false;
       {
         std::lock_guard<std::mutex> lk(idle_mutex_);
@@ -706,7 +728,16 @@ private:
     }
   }
 
-  void HandleClientSession(HANDLE pipe) {
+  void HandleClientSession(HANDLE pipe, std::shared_ptr<std::atomic<bool>> finished_flag) {
+    struct FinishGuard {
+      std::shared_ptr<std::atomic<bool>> flag;
+      ~FinishGuard() {
+        if (flag) {
+          flag->store(true, std::memory_order_release);
+        }
+      }
+    } finish_guard{std::move(finished_flag)};
+
     HANDLE read_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE write_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (read_event == nullptr || write_event == nullptr) {
@@ -802,11 +833,11 @@ private:
     }
 
     session_alive->store(false, std::memory_order_release);
+    // 先在锁外取消可能挂起在 WritePipeLineOverlapped 中的异步写 I/O，防止与持有 write_mutex 的 bg_worker 互锁
+    CancelIoEx(pipe, nullptr);
     {
-      // 等待可能仍在异步后台线程中写入该管道的回调彻底完成
+      // 等待可能仍在异步后台线程中写入该管道的回调彻底退出后再关闭句柄（不再调用可无限阻塞的 FlushFileBuffers）
       std::lock_guard<std::mutex> lk(*write_mutex);
-      CancelIoEx(pipe, nullptr);
-      FlushFileBuffers(pipe);
       DisconnectNamedPipe(pipe);
       CloseHandle(pipe);
     }
@@ -870,10 +901,15 @@ private:
       HANDLE client_pipe = current_pipe;
       current_pipe = INVALID_HANDLE_VALUE;
 
+      ReapFinishedClientThreads();
       OnClientConnected();
+      auto finished_flag = std::make_shared<std::atomic<bool>>(false);
       std::lock_guard<std::mutex> lk(clients_mutex_);
-      client_threads_.emplace_back([this, client_pipe]() {
-        HandleClientSession(client_pipe);
+      client_threads_.push_back(ClientThreadSlot{
+        std::thread([this, client_pipe, finished_flag]() {
+          HandleClientSession(client_pipe, finished_flag);
+        }),
+        finished_flag
       });
     }
 
@@ -902,8 +938,13 @@ private:
   size_t active_clients_ = 0;
   std::chrono::steady_clock::time_point idle_since_;
 
+  struct ClientThreadSlot {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> finished;
+  };
+
   std::mutex clients_mutex_;
-  std::vector<std::thread> client_threads_;
+  std::vector<ClientThreadSlot> client_threads_;
   std::thread accept_thread_;
   std::thread idle_thread_;
 };
@@ -1398,6 +1439,32 @@ int RunIndexerServiceSelfTest() noexcept {
         server.Stop();
         std::filesystem::remove_all(temp_dir, ec);
         return 1;
+      }
+
+      // 追加连续短连接压测，验证已断开会话线程被及时回收（不泄漏句柄/线程对象）
+      for (int round = 0; round < 6; ++round) {
+        HANDLE short_pipe = CreateFileW(
+          test_pipe.c_str(),
+          GENERIC_READ | GENERIC_WRITE,
+          0,
+          nullptr,
+          OPEN_EXISTING,
+          SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+          nullptr
+        );
+        if (short_pipe == INVALID_HANDLE_VALUE) {
+          std::cerr << "[self-test] Short-lived client connect failed at round " << round << "\n";
+          server.Stop();
+          std::filesystem::remove_all(temp_dir, ec);
+          return 1;
+        }
+        const std::string ping_req = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\",\"params\":{}}\n";
+        DWORD wbytes = 0;
+        WriteFile(short_pipe, ping_req.data(), static_cast<DWORD>(ping_req.size()), &wbytes, nullptr);
+        char ping_resp[256]{};
+        DWORD rbytes = 0;
+        ReadFile(short_pipe, ping_resp, sizeof(ping_resp), &rbytes, nullptr);
+        CloseHandle(short_pipe);
       }
 
       // 断开客户端后等待 1 秒空闲超时自动退服（最多等 5 秒）

@@ -489,14 +489,24 @@ export class UntrustedWorkerHost {
       } else {
         const toolCode = toSafeToolErrorCode(msg.error?.toolCode)
         const stage = toSafeErrorStage(msg.error?.stage)
+        const rawMessage = msg.error?.message || `Untrusted worker action "${pending.action}" failed`
+        const isAlreadyExists =
+          toolCode === TOOL_RUNTIME_ERROR_CODES.policyViolation &&
+          /already exists and overwrite is false/i.test(rawMessage)
         pending.reject(
           createToolRuntimeError(
             toolCode,
-            msg.error?.message || `Untrusted worker action "${pending.action}" failed`,
+            rawMessage,
             {
               ...(pending.primitiveId ? { primitiveId: pending.primitiveId } : {}),
               ...(stage ? { stage } : {}),
-              ...(msg.error?.detail ? { detail: msg.error.detail } : {})
+              ...(msg.error?.detail ? { detail: msg.error.detail } : {}),
+              ...(isAlreadyExists
+                ? {
+                    i18nKey: 'error.FILE_ALREADY_EXISTS',
+                    publicExtras: { reason: 'FILE_ALREADY_EXISTS' }
+                  }
+                : {})
             }
           )
         )

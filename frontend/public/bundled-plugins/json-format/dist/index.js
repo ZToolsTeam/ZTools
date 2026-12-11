@@ -1,5 +1,5 @@
 import React from "@ztools/declarative-ui";
-import { Detail, Form, ActionPanel, Action, Icon, Color, showToast, Toast, Clipboard, useNavigation, useLocale } from "@ztools/declarative-ui";
+import { Detail, Form, ActionPanel, Action, Icon, Color, showToast, Toast, Clipboard, useNavigation, useLocale, getHostTransport } from "@ztools/declarative-ui";
 import { useMemo } from "@ztools/declarative-ui";
 import { t } from "./i18n.js";
 import { validateJson, formatJson, minifyJson, escapeJson, unescapeJson, sortJsonKeys, jsonToTsInterface, jsonToRustStruct, jsonToGoStruct, extractJsonPaths, fencedCode } from "./logic.js";
@@ -9,30 +9,63 @@ let jsonFileSeq = 0;
 function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-async function readTextFileFromHost(filePath) {
+function unwrapHostResponse(raw, fallbackError) {
+    if (isRecord(raw)) {
+        if (raw.success === false || raw.ok === false) {
+            const err = raw.error;
+            const msg = isRecord(err) ? String(err.message || err.code || fallbackError) : String(err || fallbackError);
+            throw new Error(msg);
+        }
+        if ("data" in raw && raw.data !== undefined) {
+            return unwrapHostResponse(raw.data, fallbackError);
+        }
+    }
+    return raw;
+}
+async function callJsonHostMethod(method, params, unsupportedMsg, fallbackError) {
+    const hostTransport = typeof getHostTransport === "function" ? getHostTransport() : null;
+    if (hostTransport && typeof hostTransport.call === "function") {
+        const raw = await hostTransport.call(method, params);
+        return unwrapHostResponse(raw, fallbackError);
+    }
     const g = globalThis;
-    const methods = g.window?.__ztoolsElectron?.transport?.methods ?? g.__ztoolsElectron?.transport?.methods;
-    const fn = methods?.filesystem_read_file;
-    if (typeof fn !== "function") {
-        throw new Error(t("hostNoReadFile"));
+    const methods = g.window?.__ztoolsElectron?.transport?.methods ??
+        g.__ztoolsElectron?.transport?.methods ??
+        g.window?.ztools?.transport?.methods ??
+        g.ztools?.transport?.methods;
+    const fn = methods?.[method];
+    if (typeof fn === "function") {
+        jsonFileSeq = (jsonFileSeq + 1) % 1_000_000;
+        const raw = await fn({
+            messageId: `json_file_${Date.now()}_${jsonFileSeq}`,
+            params
+        });
+        return unwrapHostResponse(raw, fallbackError);
     }
-    jsonFileSeq = (jsonFileSeq + 1) % 1_000_000;
-    const raw = await fn({
-        messageId: `json_file_${Date.now()}_${jsonFileSeq}`,
-        params: { path: filePath, encoding: "utf8" }
-    });
-    if (isRecord(raw) && raw.success === false) {
-        const err = raw.error;
-        const msg = isRecord(err) ? String(err.message || err.code || t("readFileFailed")) : String(err || t("readFileFailed"));
-        throw new Error(msg);
+    const directCall = g.window?.ztools?.transport?.call ?? g.ztools?.transport?.call;
+    if (typeof directCall === "function") {
+        const raw = await directCall(method, params);
+        return unwrapHostResponse(raw, fallbackError);
     }
-    const data = isRecord(raw) && "data" in raw ? raw.data : raw;
+    throw new Error(unsupportedMsg);
+}
+async function readTextFileFromHost(filePath) {
+    const data = await callJsonHostMethod("filesystem_read_file", { path: filePath, encoding: "utf8" }, t("hostNoReadFile"), t("readFileFailed"));
     if (typeof data === "string")
         return data;
     if (isRecord(data) && typeof data.content === "string")
         return data.content;
     throw new Error(t("readFileInvalid"));
 }
+const SAMPLE_JSON_DATA = {
+    name: "ZTools",
+    version: "1.3.0",
+    features: ["json-format", "codegen", "validation"],
+    config: {
+        indent: 2,
+        strict: true
+    }
+};
 /** JSONPath 索引在详情页里只展示前 N 项，取值过长时截断（复制动作给全量） */
 const PATH_PREVIEW_LIMIT = 15;
 const PATH_VALUE_MAX = 60;
@@ -192,6 +225,10 @@ export default function JsonFormatCommand(props = {}) {
     };
     const handleSubmit = async (values) => {
         const text = typeof values.jsonInput === "string" ? values.jsonInput : jsonText;
+        if (!text.trim()) {
+            await showToast(Toast.Style.Success, t("emptySubmitTitle"), t("emptySubmitMessage"));
+            return;
+        }
         const res = validateJson(text);
         if (!res.valid) {
             await showToast(Toast.Style.Failure, t("syntaxErrorToast"), res.error);
@@ -243,12 +280,12 @@ export default function JsonFormatCommand(props = {}) {
             await showToast(Toast.Style.Failure, t("clipboardLoadedInvalid"), res.error);
         }
     };
-    const fileInputProps = createCompatFileInputProps(async (files) => {
-        const targetPath = files[0]?.trim();
-        if (!targetPath)
+    const loadJsonFileByPath = async (targetPath) => {
+        const trimmed = targetPath.trim();
+        if (!trimmed)
             return;
         try {
-            const content = await readTextFileFromHost(targetPath);
+            const content = await readTextFileFromHost(trimmed);
             setJsonText(content);
             const res = validateJson(content);
             if (res.valid) {
@@ -261,6 +298,33 @@ export default function JsonFormatCommand(props = {}) {
         catch (err) {
             await showToast(Toast.Style.Failure, t("readFileFailed"), err instanceof Error ? err.message : String(err));
         }
+    };
+    const handlePickJsonFile = async () => {
+        try {
+            const data = await callJsonHostMethod("window_show_open_dialog", {
+                title: t("pickJsonFileTitle"),
+                properties: ["openFile"],
+                filters: [{ name: t("pickJsonFileFilter"), extensions: ["json", "jsonl", "txt"] }]
+            }, t("hostNoDialog"), t("readFileFailed"));
+            if (!isRecord(data) || data.canceled === true)
+                return;
+            const firstPath = (Array.isArray(data.filePaths) && typeof data.filePaths[0] === "string" ? data.filePaths[0] : "") ||
+                (typeof data.filePath === "string" ? data.filePath : "");
+            await loadJsonFileByPath(firstPath);
+        }
+        catch (err) {
+            await showToast(Toast.Style.Failure, t("readFileFailed"), err instanceof Error ? err.message : String(err));
+        }
+    };
+    const handleLoadSampleJson = async () => {
+        const space = codegen ? 2 : indent === "tab" ? "\t" : indent;
+        const sample = JSON.stringify(SAMPLE_JSON_DATA, null, space);
+        setJsonText(sample);
+        await showToast(Toast.Style.Success, t("sampleLoadedToast"));
+    };
+    const fileInputProps = createCompatFileInputProps(async (files) => {
+        if (files[0])
+            await loadJsonFileByPath(files[0]);
     }, {
         extensions: [".json", ".jsonl", ".txt"],
         onTextPaste: (text) => {
@@ -281,7 +345,9 @@ export default function JsonFormatCommand(props = {}) {
             !codegen && outputs && (React.createElement(Action, { title: t("sortKeysAction"), icon: Icon.List, onAction: handleSortKeys })),
             !codegen && outputs && (React.createElement(Action, { title: t("escapeAction"), icon: Icon.Code, onAction: handleEscape })),
             !codegen && unescaped?.ok && (React.createElement(Action, { title: t("unescapeAction"), icon: Icon.Document, onAction: handleUnescape })),
-            React.createElement(Action, { title: t("pasteClipboard"), icon: Icon.Clipboard, shortcut: { modifiers: ["ctrl", "shift"], key: "v" }, onAction: handleLoadClipboard })) },
+            React.createElement(Action, { title: t("pasteClipboard"), icon: Icon.Clipboard, shortcut: { modifiers: ["ctrl", "shift"], key: "v" }, onAction: handleLoadClipboard }),
+            React.createElement(Action, { title: t("pickJsonFile"), icon: Icon.Folder, shortcut: { modifiers: ["ctrl"], key: "o" }, onAction: handlePickJsonFile }),
+            React.createElement(Action, { title: t("loadSampleJson"), icon: Icon.Document, onAction: handleLoadSampleJson })) },
         React.createElement(Form.TextArea, { id: "jsonInput", title: t("inputTitle"), placeholder: codegen ? t("inputPlaceholderCodegen") : t("inputPlaceholderMain"), value: jsonText, autoFocus: true, onChange: (val) => setJsonText(val), error: outputError
                 ? outputError
                 : validation.valid || !jsonText.trim()

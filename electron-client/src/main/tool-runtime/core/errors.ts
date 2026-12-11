@@ -97,6 +97,7 @@ export interface ToolRuntimeErrorOptions {
   readonly fields?: string[]
   readonly path?: string
   readonly primitiveId?: string
+  readonly i18nKey?: string
   readonly stage?: ToolRuntimeErrorStage
   readonly retryable?: boolean
   readonly userAction?: ToolRuntimeUserAction
@@ -133,7 +134,7 @@ export function createToolRuntimeError(
   }
   return new ZToolsError(mapToolErrorToZToolsCode(toolCode), message, {
     hostCode: toolCode,
-    i18nKey: `error.${toolCode}`,
+    i18nKey: options.i18nKey ?? `error.${toolCode}`,
     ...(options.fields ? { fields: options.fields } : {}),
     ...(options.path ? { path: options.path } : {}),
     public: publicPayload

@@ -25,7 +25,7 @@
   }
 
   .lucide {
-    stroke-width: 1.75;
+    stroke-width: var(--rc-icon-stroke-width, 1.75);
   }
 
   .lucide.icon-filled {
@@ -78,17 +78,22 @@
     content-visibility: auto;
   }
 
-  /* 侧边栏项目：左侧 6px 积木标记，选中时点亮为余烬橙 */
+  /* 侧边栏项目：左侧 6px 积木标记，选中时点亮 */
   .sidebar-item {
     display: flex;
     align-items: center;
     gap: 10px;
     padding: 0 10px 0 6px;
     height: 32px;
+    border: 1px solid transparent;
     border-radius: var(--rc-radius-md);
     color: var(--rc-text-secondary);
     cursor: pointer;
-    transition: background-color var(--rc-dur) ease, color var(--rc-dur) ease;
+    transition:
+      background-color var(--rc-dur) ease,
+      border-color var(--rc-dur) ease,
+      color var(--rc-dur) ease,
+      box-shadow var(--rc-dur) ease;
     font-size: var(--rc-fs-body);
     font-weight: 400;
     user-select: none;
@@ -105,18 +110,22 @@
   }
 
   .sidebar-item:hover {
-    background: var(--rc-surface-hover);
+    background: var(--rc-state-hover-bg);
+    border-color: var(--rc-state-hover-border);
     color: var(--rc-text-primary);
   }
 
-  .sidebar-item.active {
-    background: var(--rc-surface-active);
-    color: var(--rc-text-primary);
+  .sidebar-item.active,
+  .sidebar-item.active:hover {
+    background: var(--rc-state-selected-bg);
+    border-color: var(--rc-state-selected-border);
+    color: var(--rc-state-selected-text);
+    box-shadow: var(--rc-state-selected-shadow);
     font-weight: 500;
   }
 
   .sidebar-item.active::before {
-    background: var(--rc-accent);
+    background: var(--rc-state-selected-bar);
     box-shadow: var(--rc-marker-glow);
   }
 
@@ -127,26 +136,30 @@
     transition: color var(--rc-dur) ease;
   }
 
-  .sidebar-item:hover svg,
-  .sidebar-item.active svg {
+  .sidebar-item:hover svg {
     color: var(--rc-text-primary);
+  }
+
+  .sidebar-item.active svg {
+    color: var(--rc-state-selected-text);
   }
 
   /* 工具卡片 - 符合设计规范 */
   .tool-card {
     background-color: var(--rc-surface);
     border-radius: var(--radius-xl);
-    border: 1px solid var(--rc-border);
+    border: 1px solid var(--rc-card-border);
     padding: var(--spacing-md);
     cursor: pointer;
     transition: all var(--duration-standard) var(--easing-standard);
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--rc-card-shadow);
   }
 
   .tool-card:hover {
     transform: translateY(-4px);
-    border-color: var(--rc-accent);
-    box-shadow: var(--shadow-lg);
+    background-color: var(--rc-card-hover-bg);
+    border-color: var(--rc-card-hover-border);
+    box-shadow: var(--rc-card-hover-shadow);
   }
 
   /* 插件卡片 - 符合设计规范 */
@@ -154,17 +167,18 @@
     min-width: 200px;
     background-color: var(--rc-surface);
     border-radius: var(--radius-xl);
-    border: 1px solid var(--rc-border);
+    border: 1px solid var(--rc-card-border);
     padding: var(--spacing-md);
     cursor: pointer;
     transition: all var(--duration-standard) var(--easing-standard);
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--rc-card-shadow);
   }
 
   .plugin-card:hover {
     transform: translateY(-4px);
-    border-color: var(--rc-accent);
-    box-shadow: var(--shadow-lg);
+    background-color: var(--rc-card-hover-bg);
+    border-color: var(--rc-card-hover-border);
+    box-shadow: var(--rc-card-hover-shadow);
   }
 }
 
@@ -310,12 +324,22 @@ a:hover {
 }
 
 .ant-dropdown-menu-item {
+  border: 1px solid transparent !important;
   color: var(--rc-text-primary) !important;
   border-radius: var(--radius-md, 12px) !important;
 }
 
 .ant-dropdown-menu-item:hover {
-  background-color: var(--rc-surface-hover) !important;
+  background-color: var(--rc-state-hover-bg) !important;
+  border-color: var(--rc-state-hover-border) !important;
+}
+
+.ant-dropdown-menu-item-selected,
+.ant-dropdown-menu-item-selected:hover {
+  background-color: var(--rc-state-selected-bg) !important;
+  border-color: var(--rc-state-selected-border) !important;
+  color: var(--rc-state-selected-text) !important;
+  box-shadow: var(--rc-state-selected-shadow) !important;
 }
 
 /* Menu 菜单 */
@@ -325,11 +349,21 @@ a:hover {
 }
 
 .ant-menu-item {
+  border: 1px solid transparent;
   color: var(--rc-text-primary) !important;
 }
 
 .ant-menu-item:hover {
-  background-color: var(--rc-surface-hover) !important;
+  background-color: var(--rc-state-hover-bg) !important;
+  border-color: var(--rc-state-hover-border) !important;
+}
+
+.ant-menu-item-selected,
+.ant-menu-item-selected:hover {
+  background-color: var(--rc-state-selected-bg) !important;
+  border-color: var(--rc-state-selected-border) !important;
+  color: var(--rc-state-selected-text) !important;
+  box-shadow: var(--rc-state-selected-shadow) !important;
 }
 
 /* Modal 模态框 */

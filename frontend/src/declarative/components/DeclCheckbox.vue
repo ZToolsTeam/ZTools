@@ -67,17 +67,25 @@ function handleClick(e) {
   background: var(--rc-surface);
   color: var(--rc-accent-contrast);
   cursor: pointer;
-  transition: background-color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease;
+  transition: background-color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease, box-shadow var(--rc-dur-fast) ease;
 }
 
 .decl-checkbox:hover:not(:disabled) {
-  border-color: var(--rc-text-muted);
+  background: var(--rc-state-hover-bg);
+  border-color: var(--rc-btn-secondary-border-hover);
 }
 
 .decl-checkbox.is-checked,
 .decl-checkbox.is-mixed {
-  background: var(--rc-accent);
-  border-color: var(--rc-accent);
+  background: var(--rc-accent-fill);
+  border-color: var(--rc-accent-fill);
+  color: var(--rc-accent-contrast);
+}
+
+.decl-checkbox.is-checked:hover:not(:disabled),
+.decl-checkbox.is-mixed:hover:not(:disabled) {
+  background: var(--rc-accent-fill-hover);
+  border-color: var(--rc-accent-fill-hover);
 }
 
 .decl-checkbox:disabled {

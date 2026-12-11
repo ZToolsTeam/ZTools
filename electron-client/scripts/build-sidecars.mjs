@@ -211,7 +211,9 @@ function getWindowsSidecarSpecs() {
     'selection_gesture_handler.hpp',
     'icon_handler.hpp',
     'window_target_handler.hpp',
-    'screen_capture_handler.hpp'
+    'screen_capture_handler.hpp',
+    'mouse_click_counter.hpp',
+    'mouse_track_handler.hpp'
   ]
     .map(file => path.join(winHelperDir, file))
     .concat(sharedRpc)

@@ -7,6 +7,7 @@ import type { FileRecord, SearchFilesResult, SubdirStatRecord } from '../../serv
 
 import { createApplicationListCache } from '../common/application-list-cache.js'
 import { batchMacosApplicationNames, collectSpotlightPaths, macosApplicationName } from './spotlight-search.js'
+import { buildSpotlightFilterQuery, filterSortAndPaginateFileRecords } from '../../services/file-search-query.js'
 
 /** dir: 扫描根目录的展开规则（~ 开头按用户主目录）；路由登记结果授权时用同一规则得到扫描根 */
 export function expandHomeDir(inputPath: string): string {
@@ -410,9 +411,11 @@ export async function searchFilesOnMacos(
 
   const qLower = cleanQuery.toLowerCase()
   const resultsMap = new Map<string, FileRecord>()
+  // 纯过滤查询（ext:/dm:/size:/通配符等）走 Spotlight 元数据谓词；不做文件名子串匹配（语法串本身不是文件名）
+  const filterPredicate = buildSpotlightFilterQuery(cleanQuery)
 
   // 1. 先合并内存预设 fallbackFiles 匹配项
-  for (const item of fallbackFiles) {
+  for (const item of filterPredicate === null ? fallbackFiles : []) {
     if (
       item.name.toLowerCase().includes(qLower) ||
       item.acronym.toLowerCase().includes(qLower) ||
@@ -430,7 +433,7 @@ export async function searchFilesOnMacos(
   const cachedApps = process.platform === 'darwin' ? await getCachedMacosApplications() : []
   const knownAppPaths = new Set(options.excludeApplications ? cachedApps.map(app => app.path) : [])
   if (process.platform === 'darwin' && resultsMap.size < safeLimit) {
-    if (!options.excludeApplications) {
+    if (!options.excludeApplications && filterPredicate === null) {
       for (const appItem of cachedApps) {
         if (
           appItem.name.toLowerCase().includes(qLower) ||
@@ -442,7 +445,9 @@ export async function searchFilesOnMacos(
         }
       }
     }
-    const spotlight = await collectSpotlightPaths(cleanQuery, Math.max(safeLimit, Math.min(128, safeLimit * 4)))
+    const spotlight = filterPredicate === null
+      ? await collectSpotlightPaths(cleanQuery, Math.max(safeLimit, Math.min(128, safeLimit * 4)))
+      : await collectSpotlightPaths(filterPredicate, Math.max(safeLimit, Math.min(128, safeLimit * 4)), { predicate: true })
     degraded = spotlight.degraded
     if (spotlight.paths.length > 0) source = 'macos-spotlight'
     partial = superseded()
@@ -465,7 +470,10 @@ export async function searchFilesOnMacos(
     partial ||= superseded()
     // Preserve partial Spotlight results and fill gaps from accessible local folders.
     if (resultsMap.size < safeLimit && !partial) {
-      const local = await scanLocalRecentFiles(cleanQuery, safeLimit)
+      // 过滤查询不能把语法串当文件名做子串匹配：取本地最近文件后按同一套查询语义过滤
+      const local = filterPredicate === null
+        ? await scanLocalRecentFiles(cleanQuery, safeLimit)
+        : { files: filterSortAndPaginateFileRecords((await scanLocalRecentFiles('', 500)).files, cleanQuery, safeLimit).files }
       for (const file of local.files) {
         if (!resultsMap.has(file.path) && !knownAppPaths.has(file.path)) resultsMap.set(file.path, file)
       }

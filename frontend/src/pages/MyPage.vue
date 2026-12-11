@@ -48,6 +48,7 @@ import {
 } from '@/utils/keymap'
 import { useAppI18n } from '@/i18n'
 import { getLocalizedPluginName, getLocalizedPluginDescription, getLocalizedCategoryName } from '@/utils/pluginI18n'
+import { compareFavoritePlugins, comparePluginsByPriority } from '@/utils/pluginPrioritySort'
 import { resolveErrorMessage } from '@/utils/errorMessage'
 
 const { t } = useAppI18n()
@@ -136,7 +137,7 @@ const draggingPlugin = ref(null)
 const dragOverIndex = ref(null)
 const recentOrder = ref([...homeLayoutCache.recentOrder])
 const showAllPlugins = ref(Boolean(homeLayoutCache.showAllPlugins)) // 控制"我的插件"折叠/展开
-const activeTab = ref(homeLayoutCache.activeTab || 'plugins') // 'plugins' | 'favorites' - 标签切换
+const activeTab = ref(homeLayoutCache.activeTab === 'favorites' ? 'favorites' : 'plugins') // 'plugins' | 'favorites' - 标签切换
 const pinnedList = ref([...homeLayoutCache.pinnedList]) // 响应式固定列表
 const focusedCardIndex = ref(Number(homeLayoutCache.focusedCardIndex) || 0) // 键盘流当前聚焦的卡片索引
 const myPageRootRef = ref(null)
@@ -243,55 +244,54 @@ const isNewUser = computed(() => {
 
 const pinnedSet = computed(() => new Set(pinnedList.value))
 
-// Computed - 已安装插件列表（按最近使用排序）
+// Computed - 全部已安装插件排序基线：
+// 1. 用户自定义拖拽顺序（recentOrder）优先级最高，按记录位置严格排列；
+// 2. 尚未录入自定义顺序的插件（首次未拖拽或新安装）按默认规则兜底：置顶 > 已收藏（最新收藏→名称首字母） > 其余已安装
 const installedPlugins = computed(() => {
   const plugins = pluginsStore.installedPlugins || []
   const currentPinnedSet = pinnedSet.value
-  // 分离固定和未固定的插件
-  const pinned = []
-  const unpinned = []
-  for (const p of plugins) {
-    if (currentPinnedSet.has(getPluginId(p))) {
-      pinned.push(p)
-    } else {
-      unpinned.push(p)
-    }
-  }
-  const orderList = recentOrder.value
-  const recentOrderMap = new Map(orderList.map((id, i) => [id, i]))
-
-  // 固定插件：优先用 recentOrder，没有记录的按 pinnedList 中的固定先后顺序排
   const pinnedOrder = pinnedList.value
   const pinnedOrderMap = new Map(pinnedOrder.map((id, i) => [id, i]))
-  const sortedPinned = [...pinned].sort((a, b) => {
-    const idA = getPluginId(a)
-    const idB = getPluginId(b)
-    const recentIdxA = recentOrderMap.get(idA)
-    const recentIdxB = recentOrderMap.get(idB)
 
-    // 都在 recentOrder 中，按 recentOrder 排
-    if (recentIdxA !== undefined && recentIdxB !== undefined) return recentIdxA - recentIdxB
-    // 只有一个在 recentOrder 中，有记录的排前面
-    if (recentIdxA !== undefined) return -1
-    if (recentIdxB !== undefined) return 1
-    // 都不在 recentOrder 中，按 pinnedList 的固定先后顺序排
-    const pinIdxA = pinnedOrderMap.get(idA) ?? -1
-    const pinIdxB = pinnedOrderMap.get(idB) ?? -1
+  const pinned = []
+  const favoritedUnpinned = []
+  const regularUnpinned = []
+  for (const p of plugins) {
+    const pid = getPluginId(p)
+    if (currentPinnedSet.has(pid)) {
+      pinned.push(p)
+    } else if (pluginsStore.isFavorite(pid)) {
+      favoritedUnpinned.push(p)
+    } else {
+      regularUnpinned.push(p)
+    }
+  }
+
+  const sortedPinned = [...pinned].sort((a, b) => {
+    const pinIdxA = pinnedOrderMap.get(getPluginId(a)) ?? -1
+    const pinIdxB = pinnedOrderMap.get(getPluginId(b)) ?? -1
     return pinIdxA - pinIdxB
   })
 
-  const sortedUnpinned = sortPluginsByCustomOrder(unpinned, orderList)
+  const sortedFavoritedUnpinned = [...favoritedUnpinned].sort((a, b) =>
+    compareFavoritePlugins(a, b, { favoriteAddedAt: pluginsStore.favoriteAddedAt })
+  )
 
-  return [...sortedPinned, ...sortedUnpinned]
+  const defaultOrdered = [...sortedPinned, ...sortedFavoritedUnpinned, ...regularUnpinned]
+  const orderList = recentOrder.value
+  if (!Array.isArray(orderList) || orderList.length === 0) {
+    return defaultOrdered
+  }
+
+  return sortPluginsByCustomOrder(defaultOrdered, orderList)
 })
 
 // Computed - 当前标签显示的列表
 const currentTabList = computed(() => {
   if (activeTab.value === 'plugins') {
     return installedPlugins.value
-  } else {
-    return favoritePlugins.value
   }
+  return favoritePlugins.value
 })
 
 // Computed - 显示的插件（根据折叠状态）
@@ -318,7 +318,7 @@ const favoritesCount = computed(() =>
   favoritesPending.value ? pluginsStore.favorites.size : favoritePlugins.value.length
 )
 
-// 两个标签叠放在同一格里，内容区高度取较高的一个，切换标签时下面的区块不会跳动
+// 两个标签叠放在同一格里，内容区高度只跟随当前标签
 const MY_PLUGIN_TABS = ['plugins', 'favorites']
 
 // 标签显示真实磁贴：当前标签、收藏详情已就绪且有内容
@@ -326,7 +326,7 @@ function showsRealTiles(tab) {
   return tab === activeTab.value && !(tab === 'favorites' && favoritesPending.value) && displayedPlugins.value.length > 0
 }
 
-// 占位磁贴数（收起状态，0 表示空状态）：用于另一个标签预留高度，以及收藏详情加载中
+// 占位磁贴数（收起状态，0 表示空状态）：用于其他标签预留宽度，以及收藏详情加载中
 function placeholderTileCount(tab) {
   const total = tab === 'plugins' ? installedCount.value : favoritesCount.value
   return Math.min(total, gridColumns.value * DEFAULT_ROWS)
@@ -346,9 +346,16 @@ function toggleShowAllPlugins() {
   }
 }
 
-// Computed - 收藏的插件（从 store 独立获取的完整数据）
+// Computed - 收藏的插件（统一按：已安装且收藏 > 未安装且收藏 > 已下架；同档按最新收藏→名称首字母）
 const favoritePlugins = computed(() => {
-  return pluginsStore.favoritePluginsList || []
+  const list = pluginsStore.favoritePluginsList || []
+  const priorityCtx = {
+    installedSet: installedSet.value,
+    favoritesSet: pluginsStore.favorites,
+    favoriteAddedAt: pluginsStore.favoriteAddedAt,
+    isRevoked: (pid) => pluginsStore.isRevoked(pid)
+  }
+  return [...list].sort((a, b) => comparePluginsByPriority(a, b, priorityCtx))
 })
 
 // Computed - 推荐插件
@@ -386,6 +393,12 @@ async function loadLaunchHotkeys() {
 
 function recentTimeLabel(plugin) {
   return formatRelativeTime(pluginsStore.recentUsedAt?.[getPluginId(plugin)])
+}
+
+function onTileToggleFavorite(plugin) {
+  const id = getPluginId(plugin)
+  if (!id) return
+  void handleToggleFavorite(id)
 }
 
 // 磁贴点击：已安装直接打开（与 Enter 一致），未安装的收藏项进入详情页
@@ -559,8 +572,14 @@ async function pinPlugin(pluginId) {
   if (!pinned.includes(pluginId)) {
     pinned.push(pluginId)
     await savePinnedList(pinned)
-    // 固定后立即持久化当前排序，防止重启后丢失
-    await persistCurrentOrder()
+    // 若用户已有自定义拖拽排序，将新置顶项移至最前并持久化；否则保留默认动态排序
+    if (recentOrder.value.length > 0) {
+      const nextOrder = [pluginId, ...recentOrder.value.filter((id) => id !== pluginId)]
+      await saveRecentOrder(nextOrder)
+      if (userStore.isLoggedIn) {
+        syncOrderToCloud()
+      }
+    }
     success(t('common.pinned'))
 
     if (userStore.isLoggedIn) {
@@ -575,8 +594,10 @@ async function unpinPlugin(pluginId) {
   if (index > -1) {
     pinned.splice(index, 1)
     await savePinnedList(pinned)
-    // 取消固定后立即持久化当前排序
-    await persistCurrentOrder()
+    // 仅在已有自定义拖拽排序时同步持久化，未拖拽过则继续跟随默认动态排序
+    if (recentOrder.value.length > 0) {
+      await persistCurrentOrder()
+    }
     success(t('common.unpin'))
 
     if (userStore.isLoggedIn) {
@@ -645,15 +666,8 @@ function reorderPlugins(plugin, toIndex) {
   const allPlugins = installedPlugins.value || []
   if (!allPlugins.length) return
 
-  const sourceIsPinned = isPinned(pluginId)
-  const sourceGroup = allPlugins.filter(
-    (item) => isPinned(getPluginId(item)) === sourceIsPinned
-  )
-
-  const fromGroupIndex = sourceGroup.findIndex(
-    (item) => getPluginId(item) === pluginId
-  )
-  if (fromGroupIndex < 0) return
+  const fromIndex = allPlugins.findIndex((item) => getPluginId(item) === pluginId)
+  if (fromIndex < 0) return
 
   const targetPlugin = displayedPlugins.value[toIndex] || allPlugins[toIndex]
   if (!targetPlugin) return
@@ -661,26 +675,15 @@ function reorderPlugins(plugin, toIndex) {
   const targetId = getPluginId(targetPlugin)
   if (!targetId) return
 
-  // 固定与未固定分组不允许跨组拖拽，保持固定组始终在前
-  if (isPinned(targetId) !== sourceIsPinned) return
+  const targetIndex = allPlugins.findIndex((item) => getPluginId(item) === targetId)
+  if (targetIndex < 0 || targetIndex === fromIndex) return
 
-  const toGroupIndex = sourceGroup.findIndex(
-    (item) => getPluginId(item) === targetId
-  )
-  if (toGroupIndex < 0 || toGroupIndex === fromGroupIndex) return
+  // 主页自定义拖拽优先级最高：允许跨收藏/置顶自由拖放到任意位置
+  const reordered = [...allPlugins]
+  const [moved] = reordered.splice(fromIndex, 1)
+  reordered.splice(targetIndex, 0, moved)
 
-  const reorderedGroup = [...sourceGroup]
-  const [moved] = reorderedGroup.splice(fromGroupIndex, 1)
-  reorderedGroup.splice(toGroupIndex, 0, moved)
-
-  const pinnedGroup = sourceIsPinned
-    ? reorderedGroup
-    : allPlugins.filter((item) => isPinned(getPluginId(item)))
-  const unpinnedGroup = sourceIsPinned
-    ? allPlugins.filter((item) => !isPinned(getPluginId(item)))
-    : reorderedGroup
-
-  const nextOrder = [...pinnedGroup, ...unpinnedGroup]
+  const nextOrder = reordered
     .map((item) => getPluginId(item))
     .filter((id) => id !== '')
 
@@ -1059,7 +1062,7 @@ function handleNavFocus(idx) {
 }
 
 watch(
-  () => installedPlugins.value.length,
+  () => currentTabList.value.length,
   (newLen, oldLen) => {
     if (oldLen > 0 && newLen < oldLen) {
       clampFocusedCardIndex()
@@ -1687,8 +1690,11 @@ onUnmounted(() => {
                   :updating="isUpdatingPlugin(getPluginId(plugin))"
                   :hotkey="launchHotkeys[getPluginId(plugin)] || ''"
                   :installed="installedSet.has(getPluginId(plugin))"
+                  :showFavorite="true"
+                  :isFavorite="pluginsStore.isFavorite(getPluginId(plugin))"
                   @open="onTileOpen"
                   @update="handleUpdatePlugin"
+                  @toggle-favorite="onTileToggleFavorite"
                   @menu="showPluginMenu"
                 />
               </div>
@@ -1738,6 +1744,7 @@ onUnmounted(() => {
             @contextmenu.prevent="showPluginMenu(plugin, $event)"
           >
             <RcSquircle
+              :plugin-id="getPluginId(plugin)"
               :glyph="resolvePluginGlyph(plugin)"
               :fallback-glyph="resolveKeywordGlyph(getLocalizedPluginName(plugin))"
               :src="plugin.localIconPath || (String(plugin.icon || '').startsWith('http') ? plugin.icon : '')"
@@ -1896,6 +1903,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   margin-bottom: 12px;
 }
 

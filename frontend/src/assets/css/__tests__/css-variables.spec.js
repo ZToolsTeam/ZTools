@@ -46,10 +46,18 @@ describe('CSS 变量引用完整性', () => {
     expect(missing).toEqual([])
   })
 
-  it('改版恢复的间距尺度在亮色根作用域定义，暗色主题不需要重复', () => {
-    const theme = fs.readFileSync(path.join(SRC, 'assets/css/theme.css'), 'utf8')
+  it('改版恢复的间距尺度在主题底座作用域定义，暗色主题不需要重复', () => {
+    const themeDir = path.join(SRC, 'assets/css/themes')
+    const bundleText = [
+      fs.readFileSync(path.join(SRC, 'assets/css/theme.css'), 'utf8'),
+      ...(fs.existsSync(themeDir)
+        ? fs.readdirSync(themeDir)
+            .filter((name) => name.endsWith('.css'))
+            .map((name) => fs.readFileSync(path.join(themeDir, name), 'utf8'))
+        : [])
+    ].join('\n')
     for (const token of ['--spacing-xs', '--spacing-sm', '--spacing-md', '--spacing-lg', '--radius-xl', '--shadow-lg']) {
-      expect(theme).toContain(`${token}:`)
+      expect(bundleText).toContain(`${token}:`)
     }
   })
 })

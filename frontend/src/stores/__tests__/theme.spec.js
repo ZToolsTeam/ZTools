@@ -15,6 +15,7 @@ describe('useThemeStore', () => {
     // 重置 DOM
     document.documentElement.classList.remove('dark')
     delete document.documentElement.dataset.accent
+    delete document.documentElement.dataset.scheme
     // 重置 window.ztools
     global.window.ztools = undefined
   })
@@ -24,10 +25,14 @@ describe('useThemeStore', () => {
     vi.unstubAllGlobals()
   })
 
-  it('初始状态 isDark 为 false，默认主题色为 ember', () => {
+  it('初始状态 isDark 为 false，默认主题色为 ember，默认 UI 方案为 solid', () => {
     const store = useThemeStore()
     expect(store.isDark).toBe(false)
     expect(store.accent).toBe('ember')
+    expect(store.scheme).toBe('solid')
+    expect(store.currentScheme.id).toBe('solid')
+    expect(store.iconStyle).toBe('earth-tinted')
+    expect(store.accentPolicy).toBe('inherit')
   })
 
   it('toggle 切换暗色模式', async () => {
@@ -187,8 +192,8 @@ describe('useThemeStore', () => {
     global.window.ztools = { config: { get: configGet } }
     const store = useThemeStore()
     await Promise.all([store.init(), store.init(), store.init()])
-    // 单轮初始化仅读取 ui.theme 与 ui.accent 各 1 次
-    expect(configGet).toHaveBeenCalledTimes(2)
+    // 单轮初始化仅读取 ui.theme、ui.accent 与 ui.scheme 各 1 次
+    expect(configGet).toHaveBeenCalledTimes(3)
   })
 
   it('toggle 调用 ztools.config.set 保存主题', async () => {
@@ -291,6 +296,183 @@ describe('useThemeStore', () => {
       eventsStore.destroy()
       expect(off).toHaveBeenCalledWith('system.AccentColorChange', handler)
       expect(handlers.has('system.AccentColorChange')).toBe(false)
+    })
+  })
+
+  describe('UI 方案（Scheme）全链路、首屏防闪烁与异常边界', () => {
+    it('theme-init.js 首屏脚本同步将合法 ztools_scheme 写入 html[data-scheme]，非法或缺失时回退 solid', () => {
+      const initScriptPath = path.resolve(process.cwd(), 'public/theme-init.js')
+      const scriptCode = readFileSync(initScriptPath, 'utf8')
+
+      const runInitWith = (storedScheme) => {
+        const storage = new Map()
+        if (storedScheme !== undefined) storage.set('ztools_scheme', storedScheme)
+        const docEl = {
+          classList: { toggle: vi.fn() },
+          dataset: {},
+          lang: ''
+        }
+        const sandbox = {
+          window: {},
+          document: { documentElement: docEl, title: '' },
+          navigator: { language: 'zh-CN' },
+          localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null) }
+        }
+        vm.runInNewContext(scriptCode, sandbox, { timeout: 2000, filename: initScriptPath })
+        return docEl.dataset.scheme
+      }
+
+      expect(runInitWith('high-contrast')).toBe('high-contrast')
+      expect(runInitWith('solid')).toBe('solid')
+      expect(runInitWith('invalid-scheme')).toBe('solid')
+      expect(runInitWith(undefined)).toBe('solid')
+    })
+
+    it('init 从宿主读取 ui.scheme 并迁移仅存在于 localStorage 的旧方案缓存', async () => {
+      global.window.ztools = {
+        config: {
+          get: vi.fn(async (key) => {
+            if (key === 'ui.scheme') return 'high-contrast'
+            return null
+          })
+        }
+      }
+      const store = useThemeStore()
+      await store.init()
+      expect(store.scheme).toBe('high-contrast')
+      expect(store.iconStyle).toBe('vivid-badge')
+      expect(store.accentPolicy).toBe('override')
+      expect(document.documentElement.dataset.scheme).toBe('high-contrast')
+
+      // 旧缓存迁移场景
+      setActivePinia(createPinia())
+      localStorage.clear()
+      localStorage.setItem('ztools_scheme', 'high-contrast')
+      const set = vi.fn().mockResolvedValue(true)
+      global.window.ztools = { config: { get: vi.fn().mockResolvedValue(null), set } }
+      const migratedStore = useThemeStore()
+      await migratedStore.init()
+      expect(set).toHaveBeenCalledWith('ui.scheme', 'high-contrast', true, 'user_settings.json')
+      expect(migratedStore.scheme).toBe('high-contrast')
+      expect(document.documentElement.dataset.scheme).toBe('high-contrast')
+    })
+
+    it('setScheme 切换方案后同步写入宿主配置、localStorage、DOM data-scheme 并联动 getters', async () => {
+      const configSet = vi.fn().mockResolvedValue(true)
+      global.window.ztools = { config: { set: configSet } }
+      const store = useThemeStore()
+
+      await store.setScheme('high-contrast')
+      expect(store.scheme).toBe('high-contrast')
+      expect(store.currentScheme.id).toBe('high-contrast')
+      expect(store.iconStyle).toBe('vivid-badge')
+      expect(store.accentPolicy).toBe('override')
+      expect(document.documentElement.dataset.scheme).toBe('high-contrast')
+      expect(localStorage.getItem('ztools_scheme')).toBe('high-contrast')
+      expect(configSet).toHaveBeenLastCalledWith('ui.scheme', 'high-contrast', true, 'user_settings.json')
+
+      await store.setScheme('solid')
+      expect(store.scheme).toBe('solid')
+      expect(store.iconStyle).toBe('earth-tinted')
+      expect(document.documentElement.dataset.scheme).toBe('solid')
+      expect(localStorage.getItem('ztools_scheme')).toBe('solid')
+    })
+
+    it('[边界防御] setScheme 拒绝非法方案标识且保持当前状态与 DOM 不变', async () => {
+      const store = useThemeStore()
+      await store.setScheme('high-contrast')
+
+      for (const badInput of ['glass', '', null, undefined, 42]) {
+        await expect(store.setScheme(badInput)).rejects.toThrow('不支持的界面方案')
+      }
+      expect(store.scheme).toBe('high-contrast')
+      expect(document.documentElement.dataset.scheme).toBe('high-contrast')
+    })
+
+    it('[故障注入] 宿主保存 UI 方案失败或抛错时拒绝更新并不污染 DOM', async () => {
+      const configSet = vi.fn()
+        .mockResolvedValueOnce(true)
+        .mockResolvedValueOnce(false)
+        .mockRejectedValueOnce(new Error('权限不足'))
+      global.window.ztools = { config: { set: configSet } }
+      const store = useThemeStore()
+
+      await store.setScheme('high-contrast')
+      await expect(store.setScheme('solid')).rejects.toThrow('界面方案未保存')
+      expect(store.scheme).toBe('high-contrast')
+      expect(document.documentElement.dataset.scheme).toBe('high-contrast')
+
+      await expect(store.setScheme('solid')).rejects.toThrow('权限不足')
+      expect(store.scheme).toBe('high-contrast')
+      expect(document.documentElement.dataset.scheme).toBe('high-contrast')
+    })
+
+    it('[并发竞态] 慢速 setScheme 挂起期间收到更新方案时，旧请求不覆盖新方案', async () => {
+      let resolveFirst
+      const configSet = vi.fn()
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve }))
+        .mockResolvedValueOnce(true)
+      global.window.ztools = { config: { set: configSet } }
+      const store = useThemeStore()
+
+      const firstTask = store.setScheme('high-contrast')
+      await vi.waitFor(() => expect(resolveFirst).toBeTypeOf('function'))
+      await store.setScheme('solid')
+      expect(store.scheme).toBe('solid')
+
+      resolveFirst(true)
+      await firstTask
+      expect(store.scheme).toBe('solid')
+      expect(document.documentElement.dataset.scheme).toBe('solid')
+    })
+
+    it('window storage 事件跨窗口同步 ztools_scheme', async () => {
+      const store = useThemeStore()
+      await store.init()
+      expect(store.scheme).toBe('solid')
+
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: 'ztools_scheme',
+        newValue: 'high-contrast'
+      }))
+      expect(store.scheme).toBe('high-contrast')
+      expect(document.documentElement.dataset.scheme).toBe('high-contrast')
+    })
+
+    it('[跨模块与成对清理] EventsStore 订阅 system.ThemeSchemeChange（支持字符串与对象负载），destroy 后解除监听', async () => {
+      const handlers = new Map()
+      const subscribe = vi.fn().mockResolvedValue(true)
+      const on = vi.fn((event, fn) => handlers.set(event, fn))
+      const off = vi.fn((event, fn) => {
+        if (handlers.get(event) === fn) handlers.delete(event)
+      })
+      global.window.ztools = { events: { subscribe, on, off } }
+
+      const themeStore = useThemeStore()
+      const eventsStore = useEventsStore()
+      await eventsStore.init()
+
+      expect(subscribe).toHaveBeenCalledWith('system.ThemeSchemeChange')
+      const handler = handlers.get('system.ThemeSchemeChange')
+      expect(handler).toBeTypeOf('function')
+
+      // 对象 payload
+      handler({ payload: { scheme: 'high-contrast' } })
+      expect(themeStore.scheme).toBe('high-contrast')
+      expect(document.documentElement.dataset.scheme).toBe('high-contrast')
+
+      // 字符串 payload
+      handler({ payload: 'solid' })
+      expect(themeStore.scheme).toBe('solid')
+      expect(document.documentElement.dataset.scheme).toBe('solid')
+
+      // 非法负载不破坏现有状态
+      handler({ payload: { scheme: 'not-registered' } })
+      expect(themeStore.scheme).toBe('solid')
+
+      eventsStore.destroy()
+      expect(off).toHaveBeenCalledWith('system.ThemeSchemeChange', handler)
+      expect(handlers.has('system.ThemeSchemeChange')).toBe(false)
     })
   })
 

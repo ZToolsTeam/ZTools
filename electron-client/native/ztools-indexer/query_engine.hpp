@@ -942,10 +942,28 @@ struct DirMatchMemo {
   int last_score = 0;
 };
 
-// Evaluates a single entry against a ParsedQuery; returns true if matched and writes relevance score.
-template <typename EntryT>
-inline bool EvaluateEntryAgainstQuery(
-  const EntryT& e,
+// 供紧凑索引条目复用的零拷贝只读查询视图（免去每条记录重复存储 path / path_lower / ext_lower）
+struct QueryEntryView {
+  std::string_view dir_lower;
+  std::string_view name;
+  std::string_view name_lower;
+  std::string_view ext_lower;
+  std::string_view acronym;
+  std::string_view pinyin_full;
+  uint64_t size = 0;
+  uint64_t mtime_ms = 0;
+  uint32_t name_mask = 0;
+  uint32_t path_mask = 0;
+  uint32_t pinyin_mask = 0;
+  uint32_t combined_mask = 0;
+  uint32_t name_cjk_mask = 0;
+  uint32_t path_cjk_mask = 0;
+  bool is_dir = false;
+};
+
+// 基于零拷贝视图评估单条记录对 ParsedQuery 的匹配度；仅在罕见全路径匹配分支按需在局部拼接完整路径
+inline bool EvaluateEntryViewAgainstQuery(
+  const QueryEntryView& e,
   const ParsedQuery& pq,
   int& out_score,
   DirMatchMemo* dir_memo = nullptr
@@ -955,11 +973,20 @@ inline bool EvaluateEntryAgainstQuery(
     return true;
   }
 
-  // Extract parent directory slice from path_lower (excludes filename)
-  const size_t dir_len = (e.path_lower.size() > e.name_lower.size())
-    ? (e.path_lower.size() - e.name_lower.size())
-    : 0;
-  const std::string_view dir_view(e.path_lower.data(), dir_len);
+  const std::string_view dir_view = e.dir_lower;
+  const size_t dir_len = dir_view.size();
+  const size_t full_path_len = dir_len + e.name_lower.size();
+
+  std::string materialized_path_lower;
+  auto get_path_lower = [&]() -> std::string_view {
+    if (dir_view.empty()) return e.name_lower;
+    if (materialized_path_lower.empty()) {
+      materialized_path_lower.reserve(full_path_len);
+      materialized_path_lower.append(dir_view);
+      materialized_path_lower.append(e.name_lower);
+    }
+    return materialized_path_lower;
+  };
 
   auto eval_clause = [&](const QueryClause& c, int clause_uid, int& clause_score) -> bool {
     clause_score = 0;
@@ -997,11 +1024,11 @@ inline bool EvaluateEntryAgainstQuery(
       }
 
       case ClauseKind::ExactSubstr: {
-        const std::string& hay = c.match_full_path ? e.path_lower : e.name_lower;
         const uint32_t hay_mask = c.match_full_path ? e.path_mask : e.name_mask;
         if ((hay_mask & c.ascii_mask) != c.ascii_mask) return false;
+        const std::string_view hay = c.match_full_path ? get_path_lower() : e.name_lower;
         const size_t pos = hay.find(c.value);
-        if (pos == std::string::npos) return false;
+        if (pos == std::string_view::npos) return false;
         clause_score = (pos == 0) ? 900 : 600;
         return true;
       }
@@ -1027,9 +1054,9 @@ inline bool EvaluateEntryAgainstQuery(
       }
 
       case ClauseKind::Glob: {
-        const std::string& hay = c.match_full_path ? e.path_lower : e.name_lower;
         const uint32_t hay_mask = c.match_full_path ? e.path_mask : e.name_mask;
         if ((hay_mask & c.ascii_mask) != c.ascii_mask) return false;
+        const std::string_view hay = c.match_full_path ? get_path_lower() : e.name_lower;
         if (MatchGlob(c.value, hay)) {
           clause_score = 700;
           return true;
@@ -1039,17 +1066,18 @@ inline bool EvaluateEntryAgainstQuery(
 
       case ClauseKind::PathMatch: {
         if ((e.path_mask & c.ascii_mask) != c.ascii_mask) return false;
+        const std::string_view full_path = get_path_lower();
         if (c.value.find('*') != std::string::npos || c.value.find('?') != std::string::npos) {
-          if (MatchGlob(c.value, e.path_lower)) {
+          if (MatchGlob(c.value, full_path)) {
             clause_score = 650;
             return true;
           }
           return false;
         }
-        const size_t pos = e.path_lower.find(c.value);
-        if (pos != std::string::npos) {
+        const size_t pos = full_path.find(c.value);
+        if (pos != std::string_view::npos) {
           // Boost if matching near end (filename / parent folder)
-          const size_t dist_from_end = e.path_lower.size() - (pos + c.value.size());
+          const size_t dist_from_end = full_path.size() - (pos + c.value.size());
           clause_score = (dist_from_end == 0) ? 950 : 650;
           return true;
         }
@@ -1086,7 +1114,7 @@ inline bool EvaluateEntryAgainstQuery(
         // 2. Prefix / substring on filename
         if ((e.name_mask & c.ascii_mask) == c.ascii_mask) {
           const size_t pos = e.name_lower.find(c.value);
-          if (pos != std::string::npos) {
+          if (pos != std::string_view::npos) {
             if (pos == 0) {
               clause_score = 1000;
             } else {
@@ -1100,11 +1128,11 @@ inline bool EvaluateEntryAgainstQuery(
 
         // 3. Pinyin & acronym match (for ASCII queries against Chinese/camelCase filenames)
         if (c.is_pure_ascii && (e.pinyin_mask & c.ascii_mask) == c.ascii_mask) {
-          if (e.acronym == c.value) {
+          if (!e.acronym.empty() && e.acronym == c.value) {
             clause_score = (c.value.size() >= 3) ? 920 : 760;
             return true;
           }
-          if (e.pinyin_full == c.value) {
+          if (!e.pinyin_full.empty() && e.pinyin_full == c.value) {
             clause_score = 940;
             return true;
           }
@@ -1116,7 +1144,8 @@ inline bool EvaluateEntryAgainstQuery(
             clause_score = 680;
             return true;
           }
-          if (e.pinyin_full.find(c.value) != std::string::npos || e.acronym.find(c.value) != std::string::npos) {
+          if ((!e.pinyin_full.empty() && e.pinyin_full.find(c.value) != std::string_view::npos) ||
+              (!e.acronym.empty() && e.acronym.find(c.value) != std::string_view::npos)) {
             clause_score = 520;
             return true;
           }
@@ -1197,11 +1226,41 @@ inline bool EvaluateEntryAgainstQuery(
 
   // Compact filename & shallower path preference
   const int name_penalty = static_cast<int>((std::min)(e.name.size(), size_t(100)));
-  const int path_penalty = static_cast<int>((std::min)(e.path.size(), size_t(240)) / 8);
+  const int path_penalty = static_cast<int>((std::min)(full_path_len, size_t(240)) / 8);
   const int dir_bonus = e.is_dir ? 25 : 0;
 
   out_score = best_branch_score + dir_bonus - name_penalty - path_penalty;
   return true;
+}
+
+// Evaluates a single entry against a ParsedQuery; returns true if matched and writes relevance score.
+template <typename EntryT>
+inline bool EvaluateEntryAgainstQuery(
+  const EntryT& e,
+  const ParsedQuery& pq,
+  int& out_score,
+  DirMatchMemo* dir_memo = nullptr
+) noexcept {
+  const size_t dir_len = (e.path_lower.size() > e.name_lower.size())
+    ? (e.path_lower.size() - e.name_lower.size())
+    : 0;
+  QueryEntryView view;
+  view.dir_lower = std::string_view(e.path_lower.data(), dir_len);
+  view.name = e.name;
+  view.name_lower = e.name_lower;
+  view.ext_lower = e.ext_lower;
+  view.acronym = e.acronym;
+  view.pinyin_full = e.pinyin_full;
+  view.size = e.size;
+  view.mtime_ms = e.mtime_ms;
+  view.name_mask = e.name_mask;
+  view.path_mask = e.path_mask;
+  view.pinyin_mask = e.pinyin_mask;
+  view.combined_mask = e.combined_mask;
+  view.name_cjk_mask = e.name_cjk_mask;
+  view.path_cjk_mask = e.path_cjk_mask;
+  view.is_dir = e.is_dir;
+  return EvaluateEntryViewAgainstQuery(view, pq, out_score, dir_memo);
 }
 
 } // namespace ztools::indexer

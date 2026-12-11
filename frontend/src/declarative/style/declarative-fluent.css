@@ -1,21 +1,46 @@
 /**
  * Fluent 2.0 / Mica 声明式渲染器沉浸式设计系统
  */
-:root {
-  /* 声明式渲染器标记全部桥接到 theme.css，随亮 / 暗主题切换 */
+:root,
+.dark,
+[data-theme='light'],
+[data-theme='dark'],
+[data-scheme] {
+  /* 声明式渲染器标记全部桥接到主题语义 Token，随亮 / 暗与视觉方案同步重求值 */
   --mica-bg: var(--rc-surface);
   --mica-bg-solid: var(--rc-surface);
   --mica-surface: var(--rc-surface-subtle);
-  --mica-surface-hover: var(--rc-surface-hover);
-  --mica-surface-active: var(--rc-surface-active);
-  --mica-border: var(--rc-border);
+  --mica-surface-hover: var(--rc-state-hover-bg);
+  --mica-surface-hover-border: var(--rc-state-hover-border);
+  --mica-surface-active: var(--rc-state-selected-bg);
+  --mica-surface-active-border: var(--rc-state-selected-border);
+  --mica-surface-active-text: var(--rc-state-selected-text);
+  --mica-surface-active-shadow: var(--rc-state-selected-shadow);
+  --mica-border: var(--rc-card-border);
   --mica-border-subtle: var(--rc-border-subtle);
+  --mica-border-strong: var(--rc-border-highlight);
+  --mica-card-shadow: var(--rc-card-shadow);
   --mica-accent: var(--rc-accent);
   --mica-accent-subtle: var(--rc-accent-subtle);
   --mica-text-primary: var(--rc-text-primary);
   --mica-text-secondary: var(--rc-text-secondary);
   --mica-text-muted: var(--rc-text-muted);
   --mica-badge-bg: var(--rc-kbd-bg);
+  /* 声明式语义色桥接：纯色方案保持原有大地色原值不变 */
+  --rc-decl-orange: var(--rc-h-orange-fg);
+  --rc-decl-blue: var(--rc-h-slate-fg);
+}
+
+[data-scheme='high-contrast'],
+[data-scheme='high-contrast'].dark,
+.dark [data-scheme='high-contrast'],
+[data-scheme='high-contrast'][data-theme='light'],
+[data-scheme='high-contrast'] [data-theme='light'],
+[data-scheme='high-contrast'][data-theme='dark'],
+[data-scheme='high-contrast'] [data-theme='dark'] {
+  /* 高对比度浅/深双态下橙/蓝语义色走高辨识度语义 Token（零硬编码） */
+  --rc-decl-orange: var(--rc-warning);
+  --rc-decl-blue: var(--rc-accent-text);
 }
 
 .declarative-mica-shell {
@@ -28,9 +53,16 @@
   font-family: var(--rc-font-sans);
 }
 
-/* 选中项：中性选中底色，标记方块由组件自身绘制，不再用整条彩色左边框 */
+/* 选中项：接入语义选中三态 Token，纯色下保持柔和灰底、高对比度下凸显边框与投影 */
 .declarative-item-active {
-  background: var(--mica-surface-active);
+  background: var(--rc-state-selected-bg);
+  border: 1px solid var(--rc-state-selected-border);
+  color: var(--rc-state-selected-text);
+  box-shadow: var(--rc-state-selected-shadow);
+}
+
+.declarative-pane-divider {
+  border-color: var(--mica-border);
 }
 
 .declarative-focus-ring:focus-visible {
@@ -96,9 +128,10 @@
   line-height: 1.4;
 }
 
-/* 声明式视图内的按钮与可聚焦行：键盘聚焦时统一显示主题焦点环 */
+/* 声明式视图内的按钮、单选分段与可聚焦行：键盘聚焦时统一显示主题焦点环 */
 [data-declarative-root] button:focus-visible,
 [data-declarative-root] [role="option"]:focus-visible,
+[data-declarative-root] [role="radio"]:focus-visible,
 [data-declarative-root] a:focus-visible {
   outline: none;
   box-shadow: var(--rc-focus-ring);

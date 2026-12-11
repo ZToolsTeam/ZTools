@@ -3282,7 +3282,8 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
         'includeMicrophone',
         'showCursor',
         'region',
-        'controls'
+        'controls',
+        'cursorEffects'
       ])
       return
     case 'tool_media_capture_stop':

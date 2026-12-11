@@ -4,6 +4,7 @@ import type {
   MediaAudioFadeOption,
   MediaCaptureContainer,
   MediaCaptureControls,
+  MediaCaptureCursorEffects,
   MediaCaptureMode,
   MediaCapturePauseResumeRequest,
   MediaCaptureRegion,
@@ -584,8 +585,10 @@ const CAPTURE_START_ALLOWED_KEYS = new Set([
   'includeMicrophone',
   'showCursor',
   'region',
-  'controls'
+  'controls',
+  'cursorEffects'
 ])
+const CAPTURE_CURSOR_FX_ALLOWED_KEYS = new Set(['highlight', 'clicks'])
 const CAPTURE_REGION_ALLOWED_KEYS = new Set(['x', 'y', 'width', 'height', 'scaleFactor'])
 const CAPTURE_CONTROLS_ALLOWED_KEYS = new Set(['interactive', 'hideCallerWindow', 'countdownSec'])
 const CAPTURE_COUNTDOWN_SECONDS: ReadonlySet<0 | 3 | 5> = new Set([0, 3, 5])
@@ -702,6 +705,34 @@ function validateCaptureControls(raw: unknown): MediaCaptureControls {
   }
 }
 
+/**
+ * 校验光标特效选项：两字段均必须为 boolean，未知字段拒绝；
+ * 两项都为 false 时规范化为 undefined（视为未开启）。
+ */
+function validateCaptureCursorEffects(raw: unknown): MediaCaptureCursorEffects | undefined {
+  if (!isPlainObject(raw)) {
+    throw createToolRuntimeError(
+      TOOL_RUNTIME_ERROR_CODES.policyViolation,
+      'cursorEffects must be an object',
+      { fields: ['cursorEffects'] }
+    )
+  }
+  rejectUnknownFields(raw, CAPTURE_CURSOR_FX_ALLOWED_KEYS, 'cursorEffects')
+  for (const field of ['highlight', 'clicks'] as const) {
+    if (typeof raw[field] !== 'boolean') {
+      throw createToolRuntimeError(
+        TOOL_RUNTIME_ERROR_CODES.policyViolation,
+        `cursorEffects.${field} must be a boolean`,
+        { fields: [`cursorEffects.${field}`] }
+      )
+    }
+  }
+  const highlight = raw.highlight as boolean
+  const clicks = raw.clicks as boolean
+  if (!highlight && !clicks) return undefined
+  return { highlight, clicks }
+}
+
 /** 校验 media.capture 开始录制请求 */
 export function validateMediaCaptureStartRequest(raw: unknown): MediaCaptureStartRequest {
   if (!isPlainObject(raw)) {
@@ -777,6 +808,8 @@ export function validateMediaCaptureStartRequest(raw: unknown): MediaCaptureStar
     }
   }
   const region = raw.region !== undefined ? validateCaptureRegion(raw.region) : undefined
+  const cursorEffects =
+    raw.cursorEffects !== undefined ? validateCaptureCursorEffects(raw.cursorEffects) : undefined
   if (mode === 'region' && region === undefined && !isInteractive) {
     throw createToolRuntimeError(
       TOOL_RUNTIME_ERROR_CODES.policyViolation,
@@ -797,7 +830,8 @@ export function validateMediaCaptureStartRequest(raw: unknown): MediaCaptureStar
     ...(raw.includeMicrophone !== undefined ? { includeMicrophone: raw.includeMicrophone as boolean } : {}),
     ...(raw.showCursor !== undefined ? { showCursor: raw.showCursor as boolean } : {}),
     ...(region !== undefined ? { region } : {}),
-    ...(controls !== undefined ? { controls } : {})
+    ...(controls !== undefined ? { controls } : {}),
+    ...(cursorEffects !== undefined ? { cursorEffects } : {})
   }
 }
 

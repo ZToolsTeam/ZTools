@@ -9,6 +9,7 @@
  */
 
 import crypto from 'node:crypto'
+import { errorCodes, ZToolsError, type ZToolsErrorCode } from '../../contracts/errors.js'
 import { getResolvedLocale } from '../i18n/index.js'
 import {
   OFFLINE_DICTIONARY,
@@ -181,13 +182,39 @@ export interface TranslatorServiceOptions {
   customProviderEngine?: TranslationEngine | undefined
 }
 
-export class TranslatorError extends Error {
-  public readonly code: string
+/** MyMemory 公共接口单次查询上限（字符），超过会被服务端以 QUERY LENGTH LIMIT EXCEEDED 拒绝 */
+export const PUBLIC_ONLINE_MAX_QUERY_CHARS = 500
 
-  constructor(code: string, message: string) {
-    super(message)
+/** 翻译细分错误码 → 宿主标准错误码：IPC 出口据此返回明确错误，而不是一律变成“宿主内部错误” */
+const TRANSLATOR_HOST_ERROR_CODES: Readonly<Record<string, ZToolsErrorCode>> = {
+  TRANSLATOR_ABORTED: errorCodes.cancelled,
+  TRANSLATOR_EMPTY_INPUT: errorCodes.invalidRequest,
+  TRANSLATOR_NO_SELECTED_TEXT: errorCodes.invalidRequest,
+  TRANSLATOR_INVALID_MODE: errorCodes.invalidRequest,
+  TRANSLATOR_AI_INVALID_BASE_URL: errorCodes.invalidRequest,
+  TRANSLATOR_ONLINE_TEXT_TOO_LONG: errorCodes.invalidRequest,
+  TRANSLATOR_OFFLINE_NOT_FOUND: errorCodes.notSupported,
+  TRANSLATOR_AI_NOT_CONFIGURED: errorCodes.serviceUnavailable,
+  TRANSLATOR_NO_AVAILABLE_PROVIDER: errorCodes.serviceUnavailable,
+  TRANSLATOR_FETCH_UNAVAILABLE: errorCodes.serviceUnavailable,
+  TRANSLATOR_AI_TIMEOUT: errorCodes.requestTimeout,
+  TRANSLATOR_ONLINE_TIMEOUT: errorCodes.requestTimeout
+}
+
+/**
+ * 翻译服务业务错误：继承宿主 ZToolsError，code 为宿主标准错误码，translatorCode 为细分原因；
+ * 细分码同时作为 details.hostCode 与 details.public.hostCode 交给插件，消息本身已按当前语言生成。
+ */
+export class TranslatorError extends ZToolsError {
+  public readonly translatorCode: string
+
+  constructor(translatorCode: string, message: string) {
+    super(TRANSLATOR_HOST_ERROR_CODES[translatorCode] ?? errorCodes.networkError, message, {
+      hostCode: translatorCode,
+      public: { hostCode: translatorCode }
+    })
     this.name = 'TranslatorError'
-    this.code = code
+    this.translatorCode = translatorCode
   }
 }
 
@@ -307,8 +334,8 @@ export class OfflineTranslationProvider implements TranslationProvider {
     throw new TranslatorError(
       'TRANSLATOR_OFFLINE_NOT_FOUND',
       _translatorText(
-        `离线词典未收录该词条 (${normSource} -> ${normTarget}): ${trimmed}`,
-        `Offline dictionary entry not found (${normSource} -> ${normTarget}): ${trimmed}`
+        `离线词库未收录该内容（${normSource} → ${normTarget}），可切换到在线或 AI 引擎后重试`,
+        `Offline dictionary has no entry for this text (${normSource} → ${normTarget}); switch to the online or AI engine and retry`
       )
     )
   }
@@ -472,17 +499,24 @@ export class AiOpenAICompatibleProvider implements TranslationProvider {
       })
 
       if (!response.ok) {
+        // 服务商原始响应体可能含账号、组织或密钥提示：只写主进程日志，经 IPC 返回给插件的消息只带状态码
         let detail = ''
         try {
           detail = (await response.text()).trim().slice(0, 300)
         } catch (readErr) {
           detail = response.statusText || (readErr instanceof Error ? readErr.message : '')
         }
+        console.warn('[TranslatorService] AI provider HTTP error', { status: response.status, detail })
+        const hint = response.status === 401 || response.status === 403
+          ? _translatorText('，请检查 API Key 与接口地址', '; check the API key and endpoint')
+          : response.status === 429
+            ? _translatorText('，请求过于频繁或额度不足，请稍后重试', '; rate limited or quota exceeded, retry later')
+            : ''
         throw new TranslatorError(
           'TRANSLATOR_AI_HTTP_ERROR',
           _translatorText(
-            `AI 翻译请求失败（HTTP ${response.status}）${detail ? `: ${detail}` : ''}`,
-            `AI translation request failed (HTTP ${response.status})${detail ? `: ${detail}` : ''}`
+            `AI 翻译请求失败（HTTP ${response.status}）${hint}`,
+            `AI translation request failed (HTTP ${response.status})${hint}`
           )
         )
       }
@@ -518,6 +552,16 @@ export class AiOpenAICompatibleProvider implements TranslationProvider {
       abortCtx.cleanup()
     }
   }
+}
+
+function onlineTextTooLongError(): TranslatorError {
+  return new TranslatorError(
+    'TRANSLATOR_ONLINE_TEXT_TOO_LONG',
+    _translatorText(
+      `在线翻译单次最多 ${PUBLIC_ONLINE_MAX_QUERY_CHARS} 字，请分段翻译，或配置 AI 翻译模型后重试`,
+      `Online translation accepts at most ${PUBLIC_ONLINE_MAX_QUERY_CHARS} characters per request; split the text or configure an AI model and retry`
+    )
+  )
 }
 
 /**
@@ -562,6 +606,10 @@ export class PublicOnlineTranslationProvider implements TranslationProvider {
     const effectiveSource = sourceLang === 'auto' ? detectLanguage(text) : sourceLang
     const endpoint = this.resolveEndpoint()
     const url = new URL(endpoint)
+    // 默认公共接口单次最多 500 字符：提前给出可操作提示，避免请求后只拿到 403 英文原文（自定义端点不受此限）
+    if (url.hostname === new URL(DEFAULT_ONLINE_ENDPOINT).hostname && [...text].length > PUBLIC_ONLINE_MAX_QUERY_CHARS) {
+      throw onlineTextTooLongError()
+    }
     url.searchParams.set('q', text)
     url.searchParams.set('langpair', `${effectiveSource}|${targetLang}`)
 
@@ -601,6 +649,7 @@ export class PublicOnlineTranslationProvider implements TranslationProvider {
 
       if (record.responseStatus !== undefined && Number(record.responseStatus) !== 200) {
         const detail = typeof record.responseDetails === 'string' ? record.responseDetails.trim() : ''
+        if (/QUERY LENGTH LIMIT EXCEEDED/i.test(detail)) throw onlineTextTooLongError()
         throw new TranslatorError(
           'TRANSLATOR_ONLINE_API_ERROR',
           _translatorText(
@@ -619,6 +668,7 @@ export class PublicOnlineTranslationProvider implements TranslationProvider {
       }
 
       const cleaned = rawTranslated.trim()
+      if (/^QUERY LENGTH LIMIT EXCEEDED/i.test(cleaned)) throw onlineTextTooLongError()
       if (/^(MYMEMORY WARNING:|INVALID LANGUAGE PAIR|PLEASE SELECT TWO DISTINCT LANGUAGES|QUERY LENGTH LIMIT EXCEEDED)/i.test(cleaned)) {
         throw new TranslatorError(
           'TRANSLATOR_ONLINE_QUOTA_OR_PAIR_ERROR',
@@ -914,8 +964,8 @@ export class TranslatorService {
         throw new TranslatorError(
           'TRANSLATOR_AI_NOT_CONFIGURED',
           _translatorText(
-            '当前处于 AI 翻译模式，但尚未配置 AI 模型（请设置 baseUrl 与 model，支持 DeepSeek / OpenAI / SiliconFlow / 本机 Ollama）。',
-            'Translator is in AI mode but no AI model is configured (please set baseUrl and model for DeepSeek / OpenAI / SiliconFlow / local Ollama).'
+            '尚未配置 AI 翻译模型：请在翻译设置中填写接口地址（baseUrl）与模型名称（model）（支持 DeepSeek / OpenAI / SiliconFlow / 本机 Ollama），或切换到在线/离线引擎。',
+            'No AI translation model is configured: set the endpoint (baseUrl) and model name in translator settings (DeepSeek / OpenAI / SiliconFlow / local Ollama), or switch to the online/offline engine.'
           )
         )
       }
@@ -971,12 +1021,13 @@ export class TranslatorService {
       }
     } catch (offlineErr) {
       // 离线词典未命中属于正常路径，继续流转至 AI / 公共在线引擎
-      if (!(offlineErr instanceof TranslatorError) || offlineErr.code !== 'TRANSLATOR_OFFLINE_NOT_FOUND') {
+      if (!(offlineErr instanceof TranslatorError) || offlineErr.translatorCode !== 'TRANSLATOR_OFFLINE_NOT_FOUND') {
         console.warn('[TranslatorService] Offline lookup error:', offlineErr)
       }
     }
 
     const errors: string[] = []
+    const failures: unknown[] = []
 
     // 4b. 若已配置 AI，优先走 AI 翻译
     if (isAiConfigReady(this.config.ai)) {
@@ -988,9 +1039,10 @@ export class TranslatorService {
           engine: 'ai'
         }
       } catch (aiErr) {
-        if (signal?.aborted || (aiErr instanceof TranslatorError && aiErr.code === 'TRANSLATOR_ABORTED')) {
+        if (signal?.aborted || (aiErr instanceof TranslatorError && aiErr.translatorCode === 'TRANSLATOR_ABORTED')) {
           throw aiErr
         }
+        failures.push(aiErr)
         const msg = aiErr instanceof Error ? aiErr.message : String(aiErr)
         errors.push(_translatorText(`AI 引擎失败：${msg}`, `AI provider failed: ${msg}`))
       }
@@ -1006,14 +1058,19 @@ export class TranslatorService {
           engine: 'web'
         }
       } catch (onlineErr) {
-        if (signal?.aborted || (onlineErr instanceof TranslatorError && onlineErr.code === 'TRANSLATOR_ABORTED')) {
+        if (signal?.aborted || (onlineErr instanceof TranslatorError && onlineErr.translatorCode === 'TRANSLATOR_ABORTED')) {
           throw onlineErr
         }
+        failures.push(onlineErr)
         const msg = onlineErr instanceof Error ? onlineErr.message : String(onlineErr)
         errors.push(_translatorText(`公共在线引擎失败：${msg}`, `Public online provider failed: ${msg}`))
       }
     }
 
+    // 只尝试了一个引擎时直接返回它的具体原因（如超长、限流），比“全部失败”更可操作
+    if (failures.length === 1 && failures[0] instanceof TranslatorError) {
+      throw failures[0]
+    }
     if (errors.length > 0) {
       const joinedErrors = errors.join('; ')
       throw new TranslatorError(

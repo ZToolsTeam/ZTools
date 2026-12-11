@@ -7,7 +7,7 @@
     aria-valuemin="0"
     aria-valuemax="100"
   >
-    <div class="decl-acc-progress-fill" :style="{ width: `${Math.max(6, progressValue)}%`, backgroundColor: 'var(--rc-text-muted)' }" />
+    <div class="decl-acc-progress-fill" :style="{ width: `${progressValue <= 0 ? 0 : Math.max(6, progressValue)}%`, backgroundColor: 'var(--rc-text-muted)' }" />
   </div>
   <span v-else-if="hasTag" class="decl-acc decl-acc-tag" :style="tagStyle" :title="displayText(tagText)">{{ displayText(tagText) }}</span>
   <span v-else-if="hasText" class="decl-acc decl-acc-text" :title="displayText(textValue)">{{ displayText(textValue) }}</span>
@@ -30,7 +30,9 @@ const progressValue = computed(() => {
   const raw = props.accessory.progress;
   const n = Number(typeof raw === "object" && raw !== null ? raw.value : raw);
   if (!Number.isFinite(n)) return 0;
-  return Math.min(100, Math.max(0, n));
+  // 兼容 0~1 小数比例（严格小数）与标准 0~100 百分比
+  const normalized = n > 0 && n < 1 ? n * 100 : n;
+  return Math.min(100, Math.max(0, normalized));
 });
 
 const hasTag = computed(() => Boolean(props.accessory.tag));
@@ -51,9 +53,17 @@ const tagStyle = computed(() => {
   const rawColor = typeof tag === "object" && typeof tag?.color === "string" ? tag.color.toLowerCase() : "";
   const isDanger = resolveThemeColor(rawColor) === "var(--rc-error)" || rawColor.includes("danger") || rawColor.includes("ef4444");
   if (isDanger) {
-    return { backgroundColor: "var(--rc-error-subtle)", borderColor: "var(--rc-error-subtle)", color: "var(--rc-error)" };
+    return {
+      backgroundColor: "var(--rc-btn-danger-bg)",
+      borderColor: "var(--rc-btn-danger-border)",
+      color: "var(--rc-error)"
+    };
   }
-  return { backgroundColor: "var(--rc-surface-hover)", borderColor: "var(--rc-border)", color: "var(--rc-text-secondary)" };
+  return {
+    backgroundColor: "var(--rc-state-hover-bg)",
+    borderColor: "var(--rc-card-border)",
+    color: "var(--rc-text-secondary)"
+  };
 });
 </script>
 
@@ -88,6 +98,7 @@ const tagStyle = computed(() => {
 .decl-acc-progress {
   width: 56px;
   height: 6px;
+  border: 1px solid var(--rc-card-border);
   border-radius: var(--rc-radius-full);
   overflow: hidden;
   flex-shrink: 0;

@@ -182,6 +182,24 @@ export interface MediaCaptureRegion {
   readonly scaleFactor?: number
 }
 
+/** 录制画面光标特效（仅逐帧合成进视频，不影响操作者屏幕） */
+export interface MediaCaptureCursorEffects {
+  /** 默认态：跟随光标的柔光圈 */
+  readonly highlight: boolean
+  /** 点击态：单击 / 双击 / 右键 / 按住拖拽的差异化特效 */
+  readonly clicks: boolean
+}
+
+/** 光标特效未生效时的稳定错误码（插件按 locale 查表展示） */
+export type MediaCaptureCursorEffectsErrorCode =
+  | 'CURSOR_FX_HELPER_MISSING'
+  | 'CURSOR_FX_TRACKER_FAILED'
+  | 'CURSOR_FX_TRACKER_EXITED'
+  | 'CURSOR_FX_COMPOSITOR_UNSUPPORTED'
+
+/** media.capture 声明支持光标特效的可选扩展名 */
+export const MEDIA_CAPTURE_CURSOR_EFFECTS_EXTENSION = 'cursor-effects'
+
 export interface MediaCaptureStartRequest {
   readonly taskId?: ToolTaskId
   /** 非 interactive 模式必填；interactive 下 fullscreen 可选（默认光标屏）、region 可省略、window 必填 */
@@ -196,6 +214,8 @@ export interface MediaCaptureStartRequest {
   readonly showCursor?: boolean
   readonly region?: MediaCaptureRegion
   readonly controls?: MediaCaptureControls
+  /** 需宿主声明 `cursor-effects` 可选扩展；两项均为 false 视为未开启 */
+  readonly cursorEffects?: MediaCaptureCursorEffects
 }
 
 export interface MediaCaptureStartResponse {
@@ -239,6 +259,10 @@ export interface MediaCaptureSessionStatusItem {
   readonly outputPath?: string
   readonly includeSystemAudio?: boolean
   readonly includeMicrophone?: boolean
+  /** 仅在请求开启光标特效时出现：特效是否实际生效 */
+  readonly cursorEffectsActive?: boolean
+  /** 特效未生效的原因错误码 */
+  readonly cursorEffectsError?: MediaCaptureCursorEffectsErrorCode
   readonly errorMessage?: string
 }
 

@@ -119,6 +119,7 @@
               <RcSquircle
                 v-else
                 class="launcher-pinned-icon"
+                :plugin-id="pinItem.pluginId || pinItem.id || ''"
                 :glyph="resolveItemGlyph(pinItem)"
                 :fallback-glyph="resolveKeywordGlyph(pinItem.name || pinItem.title)"
                 :src="!usesNativeTileIcon(pinItem) && isTileImageIcon(pinItem.icon) ? pinItem.icon : ''"
@@ -1998,22 +1999,29 @@ watch(
   gap: 4px;
   padding: 6px 4px 5px;
   border-radius: var(--rc-radius-md);
-  border: 1px solid var(--rc-border);
-  background: var(--rc-surface-hover);
+  border: 1px solid var(--rc-card-border);
+  background: var(--rc-surface-subtle);
+  box-shadow: var(--rc-card-shadow);
   cursor: pointer;
   transition: background-color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease, box-shadow var(--rc-dur-fast) ease;
 }
 
 .launcher-pinned-tile:hover {
-  border-color: var(--rc-border-highlight);
-  background: var(--rc-surface-active);
+  border-color: var(--rc-card-hover-border);
+  background: var(--rc-state-hover-bg);
 }
 
-.launcher-pinned-tile.is-focused {
+.launcher-pinned-tile.is-focused,
+.launcher-pinned-tile.is-focused:hover {
   outline: none;
-  border-color: var(--rc-accent);
-  background: var(--rc-surface-active);
+  border-color: var(--rc-state-selected-border);
+  background: var(--rc-state-selected-bg);
   box-shadow: var(--rc-focus-ring);
+}
+
+.launcher-pinned-tile.is-focused .launcher-pinned-name {
+  color: var(--rc-state-selected-text);
+  font-weight: 600;
 }
 
 .launcher-pinned-tile.is-unavailable {

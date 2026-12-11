@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { errorCodes, ZToolsError } from '../../src/contracts/errors.js'
+import { toLocalizedPublicError } from '../../src/main/ipc/error-localizer.js'
 import {
   AiOpenAICompatibleProvider,
   OfflineTranslationProvider,
@@ -38,7 +40,7 @@ test('OfflineTranslationProvider: 命中基础与扩展高频开发词条并准�
   const directOffline = new OfflineTranslationProvider()
   await assert.rejects(
     () => directOffline.translate('nonexistent-complex-paragraph-xyz', 'en', 'zh-CN'),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_OFFLINE_NOT_FOUND'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_OFFLINE_NOT_FOUND'
   )
 })
 
@@ -244,7 +246,7 @@ test('破坏性异常断言: mode=ai 未配置模型时抛明确错误码与中�
     () => service.translate('some complex text'),
     (err: unknown) => {
       assert.ok(err instanceof TranslatorError)
-      assert.equal(err.code, 'TRANSLATOR_AI_NOT_CONFIGURED')
+      assert.equal(err.translatorCode, 'TRANSLATOR_AI_NOT_CONFIGURED')
       assert.match(err.message, /AI/)
       assert.match(err.message, /baseUrl/)
       return true
@@ -262,7 +264,7 @@ test('破坏性异常断言: AI 引擎 HTTP 500、空译文与超时均显式抛
   })
   await assert.rejects(
     () => provider500.translate('test', 'en', 'zh-CN'),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_AI_HTTP_ERROR'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_AI_HTTP_ERROR'
   )
 
   // 空译文
@@ -273,7 +275,7 @@ test('破坏性异常断言: AI 引擎 HTTP 500、空译文与超时均显式抛
   })
   await assert.rejects(
     () => providerEmpty.translate('test', 'en', 'zh-CN'),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_AI_EMPTY_TRANSLATION'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_AI_EMPTY_TRANSLATION'
   )
 
   // 超时中止
@@ -288,7 +290,7 @@ test('破坏性异常断言: AI 引擎 HTTP 500、空译文与超时均显式抛
   })
   await assert.rejects(
     () => providerTimeout.translate('slow text', 'en', 'zh-CN'),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_AI_TIMEOUT'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_AI_TIMEOUT'
   )
 })
 
@@ -298,7 +300,7 @@ test('破坏性异常断言: PublicOnlineTranslationProvider 遇到非200、配�
   })
   await assert.rejects(
     () => providerHttpErr.translate('hello world xyz', 'en', 'zh-CN'),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_ONLINE_HTTP_ERROR'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_ONLINE_HTTP_ERROR'
   )
 
   const providerApiErr = new PublicOnlineTranslationProvider({
@@ -311,7 +313,7 @@ test('破坏性异常断言: PublicOnlineTranslationProvider 遇到非200、配�
   })
   await assert.rejects(
     () => providerApiErr.translate('hello world xyz', 'en', 'zh-CN'),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_ONLINE_API_ERROR'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_ONLINE_API_ERROR'
   )
 
   const providerWarning = new PublicOnlineTranslationProvider({
@@ -325,7 +327,7 @@ test('破坏性异常断言: PublicOnlineTranslationProvider 遇到非200、配�
   })
   await assert.rejects(
     () => providerWarning.translate('hello world xyz', 'en', 'zh-CN'),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_ONLINE_QUOTA_OR_PAIR_ERROR'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_ONLINE_QUOTA_OR_PAIR_ERROR'
   )
 
   const providerUntranslated = new PublicOnlineTranslationProvider({
@@ -340,7 +342,7 @@ test('破坏性异常断言: PublicOnlineTranslationProvider 遇到非200、配�
   })
   await assert.rejects(
     () => providerUntranslated.translate('hello world xyz', 'en', 'zh-CN'),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_ONLINE_UNTRANSLATED'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_ONLINE_UNTRANSLATED'
   )
 })
 
@@ -351,7 +353,7 @@ test('破坏性异常断言: auto 模式下离线未命中且无可用在线/AI 
   })
   await assert.rejects(
     () => disabledService.translate('unrecorded long sentence for failure test'),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_NO_AVAILABLE_PROVIDER'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_NO_AVAILABLE_PROVIDER'
   )
 
   // 2) AI 和在线全部失败
@@ -376,7 +378,7 @@ test('破坏性异常断言: auto 模式下离线未命中且无可用在线/AI 
     () => allFailService.translate('unrecorded long sentence for failure test'),
     (err: unknown) => {
       assert.ok(err instanceof TranslatorError)
-      assert.equal(err.code, 'TRANSLATOR_ALL_PROVIDERS_FAILED')
+      assert.equal(err.translatorCode, 'TRANSLATOR_ALL_PROVIDERS_FAILED')
       assert.match(err.message, /Ollama connection refused/)
       assert.match(err.message, /DNS lookup failed/)
       return true
@@ -386,19 +388,79 @@ test('破坏性异常断言: auto 模式下离线未命中且无可用在线/AI 
   // 3) 空输入与已取消 AbortSignal
   await assert.rejects(
     () => disabledService.translate('   '),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_EMPTY_INPUT'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_EMPTY_INPUT'
   )
 
   const abortedController = new AbortController()
   abortedController.abort()
   await assert.rejects(
     () => disabledService.translate('hello', { signal: abortedController.signal }),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_ABORTED'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_ABORTED'
   )
 
   // 4) 非法模式校验
   assert.throws(
     () => disabledService.setConfig({ mode: 'invalid' as unknown as 'auto' }),
-    (err: unknown) => err instanceof TranslatorError && err.code === 'TRANSLATOR_INVALID_MODE'
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_INVALID_MODE'
+  )
+})
+
+test('宿主错误映射: TranslatorError 是带标准码的 ZToolsError，经 IPC 出口保留具体原因而不是“宿主内部错误”', async () => {
+  const offline = new TranslatorService({ initialConfig: { mode: 'offline' } })
+  const offlineErr = await offline.translate('computer-not-in-dictionary').then(() => null, (e: unknown) => e)
+  assert.ok(offlineErr instanceof ZToolsError)
+  assert.equal(offlineErr.code, errorCodes.notSupported)
+  // 消息在抛出时已按当前语言生成：当前语言下原样交给插件；任何语言下都保留错误码与细分原因
+  assert.equal(toLocalizedPublicError(offlineErr).message, offlineErr.message)
+  assert.doesNotMatch(offlineErr.message, /computer-not-in-dictionary/, '错误消息不回显用户原文')
+  for (const locale of ['zh-CN', 'en-US'] as const) {
+    const exposed = toLocalizedPublicError(offlineErr, locale)
+    assert.equal(exposed.code, errorCodes.notSupported)
+    assert.deepEqual(exposed.details, { hostCode: 'TRANSLATOR_OFFLINE_NOT_FOUND' })
+    assert.ok(exposed.message.trim().length > 0)
+  }
+
+  const ai = new TranslatorService({ initialConfig: { mode: 'ai' } })
+  const aiErr = await ai.translate('anything').then(() => null, (e: unknown) => e)
+  assert.ok(aiErr instanceof TranslatorError)
+  const aiPublic = toLocalizedPublicError(aiErr, 'zh-CN')
+  assert.equal(aiPublic.code, errorCodes.serviceUnavailable)
+  assert.deepEqual(aiPublic.details, { hostCode: 'TRANSLATOR_AI_NOT_CONFIGURED' })
+
+  const aborted = new AbortController(); aborted.abort()
+  const abortErr = await ai.translate('x', { signal: aborted.signal }).then(() => null, (e: unknown) => e)
+  assert.ok(abortErr instanceof TranslatorError)
+  assert.equal(abortErr.code, errorCodes.cancelled)
+})
+
+test('超长文本: 默认公共接口超过 500 字前置拒绝且不发请求；恰好 500 字放行；服务端长度拒绝同样映射；auto 单引擎失败返回具体原因', async () => {
+  let calls = 0
+  const fetcher = (async () => { calls += 1; return createJsonResponse({ responseStatus: 200, responseData: { translatedText: '好' } }) }) as typeof fetch
+  const provider = new PublicOnlineTranslationProvider({ fetcher })
+  await assert.rejects(
+    () => provider.translate('字'.repeat(501), 'zh-CN', 'en'),
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_ONLINE_TEXT_TOO_LONG' && /500/.test(err.message)
+  )
+  assert.equal(calls, 0, '超长时不得请求在线接口')
+  assert.equal((await provider.translate('字'.repeat(500), 'zh-CN', 'en')).translatedText, '好')
+  assert.equal(calls, 1)
+
+  // 自定义端点不受默认接口 500 字限制
+  const custom = new PublicOnlineTranslationProvider({ endpoint: 'https://translate.example.test/get', fetcher })
+  assert.equal((await custom.translate('字'.repeat(800), 'zh-CN', 'en')).translatedText, '好')
+
+  const rejected = new PublicOnlineTranslationProvider({
+    endpoint: 'https://translate.example.test/get',
+    fetcher: (async () => createJsonResponse({ responseStatus: 403, responseDetails: 'QUERY LENGTH LIMIT EXCEEDED. MAX ALLOWED QUERY : 500 CHARS' })) as typeof fetch
+  })
+  await assert.rejects(
+    () => rejected.translate('long text', 'en', 'zh-CN'),
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_ONLINE_TEXT_TOO_LONG'
+  )
+
+  const auto = new TranslatorService({ initialConfig: { mode: 'auto', enableOnline: true }, fetcher })
+  await assert.rejects(
+    () => auto.translate('今天天气很好。'.repeat(80)),
+    (err: unknown) => err instanceof TranslatorError && err.translatorCode === 'TRANSLATOR_ONLINE_TEXT_TOO_LONG'
   )
 })

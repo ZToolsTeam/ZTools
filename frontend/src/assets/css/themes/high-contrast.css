@@ -1,0 +1,850 @@
+/**
+ * 高对比度方案（High Contrast）：专为浅色与深色双形态独立精调的高辨识度 UI 体系。
+ * 核心特征：
+ * 1. 背景与表面色系完整纳入配色方案：6 款主题色在浅/深双态下各自拥有同色温协调的
+ *    画布 / 侧栏 / 顶栏 / 卡片 / 边框 / 悬浮层阶梯（告别冷硬原底与鲜亮色块割裂感）；
+ * 2. 按钮采用高饱和鲜明渐变、内高光与柔和彩影，次/幽灵/危险按钮轮廓锐利清晰；
+ * 3. 非选中 / 悬浮 / 选中三态通过协调染底、克制高亮描边、左侧高亮条与粗体字强区分；
+ * 4. 18 档高对比鲜亮双色渐变插件图标色板（黑白双形态分别精调亮度与柔和光晕）。
+ */
+
+/* ===== 高对比度 · 浅色形态（默认余烬橙：温润暖砂雾 × 暖瓷白浮卡） ===== */
+[data-scheme='high-contrast'],
+[data-scheme='high-contrast'][data-theme='light'],
+[data-scheme='high-contrast'] [data-theme='light']:not([data-scheme]) {
+  color-scheme: light;
+  --rc-icon-stroke-width: 2.05;
+
+  /* 1. 同色温四层协调空间：暖砂画布 -> 浅陶侧栏 -> 暖象牙顶栏 -> 暖瓷白浮卡 */
+  --rc-canvas: #f1ece6;
+  --rc-canvas-acrylic: rgba(241, 236, 230, 0.92);
+  --rc-side: #e8e0d7;
+  --rc-head: #f7f4ef;
+  --rc-surface: #fffdfb;
+  --rc-surface-subtle: #f4efe9;
+  --rc-surface-translucent: rgba(247, 244, 239, 0.94);
+  --rc-surface-hover: #e7dfd5;
+  --rc-surface-active: #ded3c6;
+
+  /* 2. 温润清晰轮廓边框 */
+  --rc-border: #d8cec3;
+  --rc-border-subtle: #e5ddd3;
+  --rc-border-highlight: #b7a898;
+
+  /* 3. WCAG AAA 级高对比暖墨文字 */
+  --rc-text-primary: #1c1714;
+  --rc-text-secondary: #3f352e;
+  --rc-text-muted: #665a50;
+  --rc-text-faint: #7d7065;
+  --rc-text-inverse: #fffdfb;
+  --rc-text-on-color: #ffffff;
+
+  /* 4. 高饱和品牌色（默认余烬橙） */
+  --rc-accent: #e84d1a;
+  --rc-accent-rgb: 232, 77, 26;
+  --rc-accent-hover: #cf3d0e;
+  --rc-accent-text: #b83208;
+  --rc-accent-subtle: rgba(232, 77, 26, 0.14);
+  --rc-accent-fill: #e34c1c;
+  --rc-accent-fill-top: #ff6e3a;
+  --rc-accent-fill-hover: #ce3d10;
+  --rc-accent-fill-hover-top: #f25b26;
+  --rc-accent-fill-border: #c2370b;
+  --rc-accent-contrast: #ffffff;
+  --rc-focus-ring: 0 0 0 2px rgba(232, 77, 26, 0.56), 0 0 0 4px rgba(232, 77, 26, 0.14);
+
+  --rc-mark-ink: #1c1714;
+  --rc-mark-glow-soft: 0.36;
+  --rc-mark-glow-core: 0.48;
+  --rc-marker-glow: 0 0 7px rgba(232, 77, 26, 0.48);
+
+  /* 5. 键帽与滚动条 */
+  --rc-kbd-bg: #ebe3da;
+  --rc-kbd-border: #bfb1a2;
+  --rc-kbd-text: #3a3028;
+  --rc-scrollbar-thumb: rgba(48, 36, 26, 0.2);
+  --rc-scrollbar-thumb-hover: rgba(48, 36, 26, 0.36);
+
+  /* 6. 高辨识度语义状态色 */
+  --rc-success: #047857;
+  --rc-success-subtle: rgba(4, 120, 87, 0.14);
+  --rc-warning: #c2410c;
+  --rc-warning-subtle: rgba(194, 65, 12, 0.14);
+  --rc-error: #dc2626;
+  --rc-error-subtle: rgba(220, 38, 38, 0.13);
+
+  /* 7. 温润暖灰阴影 */
+  --rc-shadow-sm: 0 1px 3px rgba(40, 28, 18, 0.09), 0 1px 2px rgba(40, 28, 18, 0.05);
+  --rc-shadow-md: 0 6px 18px -2px rgba(40, 28, 18, 0.12), 0 2px 6px -1px rgba(40, 28, 18, 0.06);
+  --rc-shadow-lg: 0 22px 56px rgba(36, 24, 14, 0.2);
+  --rc-scrim: rgba(28, 22, 18, 0.34);
+
+  /* 8. 语义交互三态强区分 Token（鲜明但与背景温润融合） */
+  --rc-state-hover-bg: var(--rc-surface-hover);
+  --rc-state-hover-border: var(--rc-border-highlight);
+  --rc-state-selected-bg: color-mix(in srgb, var(--rc-accent) 11%, var(--rc-surface));
+  --rc-state-selected-border: color-mix(in srgb, var(--rc-accent) 44%, var(--rc-border));
+  --rc-state-selected-text: var(--rc-accent-text);
+  --rc-state-selected-shadow: 0 2px 6px color-mix(in srgb, var(--rc-accent) 12%, transparent);
+  --rc-state-selected-bar: var(--rc-accent);
+  --rc-state-dim-bg: var(--rc-surface-hover);
+  --rc-state-dim-border: var(--rc-border);
+
+  /* 9. 突出按钮配色体系（随主题表面变量动态联动，换色自动融合） */
+  --rc-btn-primary-bg: linear-gradient(180deg, var(--rc-accent-fill-top), var(--rc-accent-fill));
+  --rc-btn-primary-bg-hover: linear-gradient(180deg, var(--rc-accent-fill-hover-top), var(--rc-accent-fill-hover));
+  --rc-btn-primary-text: var(--rc-accent-contrast);
+  --rc-btn-primary-border: var(--rc-accent-fill-border);
+  --rc-btn-primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 2px 7px rgba(var(--rc-accent-rgb), 0.28);
+  --rc-btn-primary-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 4px 11px rgba(var(--rc-accent-rgb), 0.38);
+
+  --rc-btn-soft-bg: color-mix(in srgb, var(--rc-accent) 13%, var(--rc-surface));
+  --rc-btn-soft-bg-hover: color-mix(in srgb, var(--rc-accent) 22%, var(--rc-surface));
+  --rc-btn-soft-text: var(--rc-accent-text);
+  --rc-btn-soft-border: color-mix(in srgb, var(--rc-accent) 38%, var(--rc-border));
+  --rc-btn-soft-border-hover: var(--rc-accent);
+
+  --rc-btn-secondary-bg: var(--rc-surface);
+  --rc-btn-secondary-bg-hover: var(--rc-surface-hover);
+  --rc-btn-secondary-text: var(--rc-text-primary);
+  --rc-btn-secondary-border: var(--rc-border-highlight);
+  --rc-btn-secondary-border-hover: var(--rc-text-muted);
+  --rc-btn-secondary-shadow: 0 1px 2px rgba(40, 28, 18, 0.07);
+
+  --rc-btn-ghost-bg: var(--rc-surface-subtle);
+  --rc-btn-ghost-bg-hover: var(--rc-surface-hover);
+  --rc-btn-ghost-text: var(--rc-text-primary);
+  --rc-btn-ghost-border: var(--rc-border);
+  --rc-btn-ghost-border-hover: var(--rc-border-highlight);
+
+  --rc-btn-danger-bg: rgba(220, 38, 38, 0.12);
+  --rc-btn-danger-bg-hover: #dc2626;
+  --rc-btn-danger-text: #b91c1c;
+  --rc-btn-danger-text-hover: #ffffff;
+  --rc-btn-danger-border: rgba(220, 38, 38, 0.42);
+  --rc-btn-danger-border-hover: #b91c1c;
+
+  /* 10. 卡片容器层次 */
+  --rc-card-border: var(--rc-border);
+  --rc-card-shadow: 0 1px 3px rgba(40, 28, 18, 0.06);
+  --rc-card-hover-bg: var(--rc-surface);
+  --rc-card-hover-border: color-mix(in srgb, var(--rc-accent) 55%, var(--rc-border-highlight));
+  --rc-card-hover-shadow: 0 6px 16px rgba(40, 28, 18, 0.11), 0 0 0 1px color-mix(in srgb, var(--rc-accent) 18%, transparent);
+
+  /* 11. 18 档鲜亮双色渐变插件图标色板（浅色形态：鲜亮立体 + 柔和彩影不突兀） */
+  --rc-vivid-img-bg: var(--rc-surface);
+  --rc-vivid-img-border: var(--rc-border-highlight);
+  --rc-vivid-img-shadow: 0 2px 5px rgba(40, 28, 18, 0.09);
+
+  --rc-v-flame-bg: linear-gradient(135deg, #ff6b2b, #e33d19);
+  --rc-v-flame-fg: #ffffff;
+  --rc-v-flame-border: rgba(255, 255, 255, 0.28);
+  --rc-v-flame-shadow: 0 2px 7px rgba(227, 61, 25, 0.24);
+
+  --rc-v-sunset-bg: linear-gradient(135deg, #ff922b, #eb5d12);
+  --rc-v-sunset-fg: #ffffff;
+  --rc-v-sunset-border: rgba(255, 255, 255, 0.28);
+  --rc-v-sunset-shadow: 0 2px 7px rgba(235, 93, 18, 0.22);
+
+  --rc-v-amber-bg: linear-gradient(135deg, #f2b40a, #d47506);
+  --rc-v-amber-fg: #ffffff;
+  --rc-v-amber-border: rgba(255, 255, 255, 0.28);
+  --rc-v-amber-shadow: 0 2px 7px rgba(212, 117, 6, 0.22);
+
+  --rc-v-coral-bg: linear-gradient(135deg, #ff6b6b, #db3333);
+  --rc-v-coral-fg: #ffffff;
+  --rc-v-coral-border: rgba(255, 255, 255, 0.28);
+  --rc-v-coral-shadow: 0 2px 7px rgba(219, 51, 51, 0.22);
+
+  --rc-v-crimson-bg: linear-gradient(135deg, #f24160, #bd153d);
+  --rc-v-crimson-fg: #ffffff;
+  --rc-v-crimson-border: rgba(255, 255, 255, 0.28);
+  --rc-v-crimson-shadow: 0 2px 7px rgba(189, 21, 61, 0.24);
+
+  --rc-v-rose-bg: linear-gradient(135deg, #ea4c99, #bc1a5e);
+  --rc-v-rose-fg: #ffffff;
+  --rc-v-rose-border: rgba(255, 255, 255, 0.28);
+  --rc-v-rose-shadow: 0 2px 7px rgba(188, 26, 94, 0.22);
+
+  --rc-v-cobalt-bg: linear-gradient(135deg, #3b82f6, #1d4ed8);
+  --rc-v-cobalt-fg: #ffffff;
+  --rc-v-cobalt-border: rgba(255, 255, 255, 0.28);
+  --rc-v-cobalt-shadow: 0 2px 7px rgba(29, 78, 216, 0.24);
+
+  --rc-v-azure-bg: linear-gradient(135deg, #0ea5e9, #0369a1);
+  --rc-v-azure-fg: #ffffff;
+  --rc-v-azure-border: rgba(255, 255, 255, 0.28);
+  --rc-v-azure-shadow: 0 2px 7px rgba(3, 105, 161, 0.22);
+
+  --rc-v-cyan-bg: linear-gradient(135deg, #06b6d4, #0e7490);
+  --rc-v-cyan-fg: #ffffff;
+  --rc-v-cyan-border: rgba(255, 255, 255, 0.28);
+  --rc-v-cyan-shadow: 0 2px 7px rgba(14, 116, 144, 0.22);
+
+  --rc-v-teal-bg: linear-gradient(135deg, #14b8a6, #0f766e);
+  --rc-v-teal-fg: #ffffff;
+  --rc-v-teal-border: rgba(255, 255, 255, 0.28);
+  --rc-v-teal-shadow: 0 2px 7px rgba(15, 118, 110, 0.22);
+
+  --rc-v-indigo-bg: linear-gradient(135deg, #6366f1, #4338ca);
+  --rc-v-indigo-fg: #ffffff;
+  --rc-v-indigo-border: rgba(255, 255, 255, 0.28);
+  --rc-v-indigo-shadow: 0 2px 7px rgba(67, 56, 202, 0.24);
+
+  --rc-v-sky-bg: linear-gradient(135deg, #38bdf8, #2563eb);
+  --rc-v-sky-fg: #ffffff;
+  --rc-v-sky-border: rgba(255, 255, 255, 0.28);
+  --rc-v-sky-shadow: 0 2px 7px rgba(37, 99, 235, 0.22);
+
+  --rc-v-emerald-bg: linear-gradient(135deg, #10b981, #047857);
+  --rc-v-emerald-fg: #ffffff;
+  --rc-v-emerald-border: rgba(255, 255, 255, 0.28);
+  --rc-v-emerald-shadow: 0 2px 7px rgba(4, 120, 87, 0.22);
+
+  --rc-v-lime-bg: linear-gradient(135deg, #65a30d, #3f6212);
+  --rc-v-lime-fg: #ffffff;
+  --rc-v-lime-border: rgba(255, 255, 255, 0.28);
+  --rc-v-lime-shadow: 0 2px 7px rgba(63, 98, 18, 0.22);
+
+  --rc-v-violet-bg: linear-gradient(135deg, #8b5cf6, #6d28d9);
+  --rc-v-violet-fg: #ffffff;
+  --rc-v-violet-border: rgba(255, 255, 255, 0.28);
+  --rc-v-violet-shadow: 0 2px 7px rgba(109, 40, 217, 0.24);
+
+  --rc-v-magenta-bg: linear-gradient(135deg, #d946ef, #a21caf);
+  --rc-v-magenta-fg: #ffffff;
+  --rc-v-magenta-border: rgba(255, 255, 255, 0.28);
+  --rc-v-magenta-shadow: 0 2px 7px rgba(162, 28, 175, 0.22);
+
+  --rc-v-plum-bg: linear-gradient(135deg, #a855f7, #7e22ce);
+  --rc-v-plum-fg: #ffffff;
+  --rc-v-plum-border: rgba(255, 255, 255, 0.28);
+  --rc-v-plum-shadow: 0 2px 7px rgba(126, 34, 206, 0.22);
+
+  --rc-v-graphite-bg: linear-gradient(135deg, #525d70, #293242);
+  --rc-v-graphite-fg: #ffffff;
+  --rc-v-graphite-border: rgba(255, 255, 255, 0.24);
+  --rc-v-graphite-shadow: 0 2px 7px rgba(41, 50, 66, 0.24);
+}
+
+/* ===== 高对比度 · 深色形态（默认余烬橙：温润暖炭黑 × 深胡桃浮卡） ===== */
+[data-scheme='high-contrast'].dark,
+.dark [data-scheme='high-contrast']:not([data-theme]),
+[data-scheme='high-contrast'][data-theme='dark'],
+[data-scheme='high-contrast'] [data-theme='dark']:not([data-scheme]) {
+  color-scheme: dark;
+  --rc-icon-stroke-width: 2.05;
+
+  /* 1. 温润暖炭黑阶梯：不再死黑也不偏冷钢蓝，与暖橙与鲜亮图标自然融合 */
+  --rc-canvas: #141210;
+  --rc-canvas-acrylic: rgba(20, 18, 16, 0.9);
+  --rc-side: #1a1715;
+  --rc-head: #1c1916;
+  --rc-surface: #23201d;
+  --rc-surface-subtle: #2b2723;
+  --rc-surface-translucent: rgba(28, 25, 22, 0.92);
+  --rc-surface-hover: #332e29;
+  --rc-surface-active: #3c3630;
+
+  /* 2. 清晰克制暖灰边框 */
+  --rc-border: #38322d;
+  --rc-border-subtle: #2d2824;
+  --rc-border-highlight: #554c44;
+
+  /* 3. 柔和暖白高可读文字 */
+  --rc-text-primary: #f8f5f1;
+  --rc-text-secondary: #dcd4cc;
+  --rc-text-muted: #a3988e;
+  --rc-text-faint: #847970;
+  --rc-text-inverse: #141210;
+  --rc-text-on-color: #ffffff;
+
+  /* 4. 高亮饱和品牌色（默认余烬橙） */
+  --rc-accent: #ff6c38;
+  --rc-accent-rgb: 255, 108, 56;
+  --rc-accent-hover: #ff875c;
+  --rc-accent-text: #ff9e78;
+  --rc-accent-subtle: rgba(255, 108, 56, 0.2);
+  --rc-accent-fill: #f05421;
+  --rc-accent-fill-top: #ff7a48;
+  --rc-accent-fill-hover: #ff6532;
+  --rc-accent-fill-hover-top: #ff8e5f;
+  --rc-accent-fill-border: #ff8d61;
+  --rc-accent-contrast: #ffffff;
+  --rc-focus-ring: 0 0 0 2px rgba(255, 108, 56, 0.72), 0 0 16px rgba(255, 108, 56, 0.28);
+
+  --rc-mark-ink: #f8f5f1;
+  --rc-mark-glow-soft: 0.78;
+  --rc-mark-glow-core: 0.94;
+  --rc-marker-glow: 0 0 10px rgba(255, 108, 56, 0.78);
+
+  /* 5. 键帽与滚动条 */
+  --rc-kbd-bg: #2e2925;
+  --rc-kbd-border: #554c44;
+  --rc-kbd-text: #e6dfd7;
+  --rc-scrollbar-thumb: rgba(214, 200, 186, 0.24);
+  --rc-scrollbar-thumb-hover: rgba(214, 200, 186, 0.42);
+
+  /* 6. 清晰语义状态色 */
+  --rc-success: #22c55e;
+  --rc-success-subtle: rgba(34, 197, 94, 0.18);
+  --rc-warning: #f59e0b;
+  --rc-warning-subtle: rgba(245, 158, 11, 0.18);
+  --rc-error: #ff5763;
+  --rc-error-subtle: rgba(255, 87, 99, 0.18);
+
+  /* 7. 暗色深度投影 */
+  --rc-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.4);
+  --rc-shadow-md: 0 8px 22px rgba(0, 0, 0, 0.54);
+  --rc-shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.72);
+  --rc-scrim: rgba(8, 6, 5, 0.68);
+
+  /* 8. 语义交互三态强区分 Token（随主题表面变量动态融合） */
+  --rc-state-hover-bg: var(--rc-surface-hover);
+  --rc-state-hover-border: var(--rc-border-highlight);
+  --rc-state-selected-bg: color-mix(in srgb, var(--rc-accent) 18%, var(--rc-surface));
+  --rc-state-selected-border: color-mix(in srgb, var(--rc-accent) 56%, var(--rc-border-highlight));
+  --rc-state-selected-text: var(--rc-text-primary);
+  --rc-state-selected-shadow: 0 2px 10px rgba(var(--rc-accent-rgb), 0.2);
+  --rc-state-selected-bar: var(--rc-accent);
+  --rc-state-dim-bg: var(--rc-surface-subtle);
+  --rc-state-dim-border: var(--rc-border);
+
+  /* 9. 突出按钮配色体系（随主题表面变量动态融合） */
+  --rc-btn-primary-bg: linear-gradient(180deg, var(--rc-accent-fill-top), var(--rc-accent-fill));
+  --rc-btn-primary-bg-hover: linear-gradient(180deg, var(--rc-accent-fill-hover-top), var(--rc-accent-fill-hover));
+  --rc-btn-primary-text: var(--rc-accent-contrast);
+  --rc-btn-primary-border: var(--rc-accent-fill-border);
+  --rc-btn-primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 10px rgba(var(--rc-accent-rgb), 0.34);
+  --rc-btn-primary-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 14px rgba(var(--rc-accent-rgb), 0.46);
+
+  --rc-btn-soft-bg: color-mix(in srgb, var(--rc-accent) 20%, var(--rc-surface));
+  --rc-btn-soft-bg-hover: color-mix(in srgb, var(--rc-accent) 30%, var(--rc-surface));
+  --rc-btn-soft-text: var(--rc-accent-text);
+  --rc-btn-soft-border: color-mix(in srgb, var(--rc-accent) 48%, var(--rc-border));
+  --rc-btn-soft-border-hover: var(--rc-accent);
+
+  --rc-btn-secondary-bg: var(--rc-surface-subtle);
+  --rc-btn-secondary-bg-hover: var(--rc-surface-hover);
+  --rc-btn-secondary-text: var(--rc-text-primary);
+  --rc-btn-secondary-border: var(--rc-border-highlight);
+  --rc-btn-secondary-border-hover: var(--rc-text-muted);
+  --rc-btn-secondary-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+
+  --rc-btn-ghost-bg: color-mix(in srgb, var(--rc-surface-subtle) 78%, transparent);
+  --rc-btn-ghost-bg-hover: var(--rc-surface-hover);
+  --rc-btn-ghost-text: var(--rc-text-primary);
+  --rc-btn-ghost-border: var(--rc-border);
+  --rc-btn-ghost-border-hover: var(--rc-border-highlight);
+
+  --rc-btn-danger-bg: rgba(255, 87, 99, 0.18);
+  --rc-btn-danger-bg-hover: #ef4444;
+  --rc-btn-danger-text: #ff858e;
+  --rc-btn-danger-text-hover: #ffffff;
+  --rc-btn-danger-border: rgba(255, 87, 99, 0.5);
+  --rc-btn-danger-border-hover: #ff6b76;
+
+  /* 10. 卡片容器层次 */
+  --rc-card-border: var(--rc-border);
+  --rc-card-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --rc-card-hover-bg: var(--rc-surface-subtle);
+  --rc-card-hover-border: color-mix(in srgb, var(--rc-accent) 58%, var(--rc-border-highlight));
+  --rc-card-hover-shadow: 0 8px 20px rgba(0, 0, 0, 0.44), 0 0 0 1px color-mix(in srgb, var(--rc-accent) 28%, transparent);
+
+  /* 11. 18 档鲜亮双色渐变插件图标色板（暗色形态：饱满鲜亮 + 克制柔边柔影，自然融入暗底） */
+  --rc-vivid-img-bg: var(--rc-surface-subtle);
+  --rc-vivid-img-border: var(--rc-border-highlight);
+  --rc-vivid-img-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
+
+  --rc-v-flame-bg: linear-gradient(135deg, #f56834, #cc3714);
+  --rc-v-flame-fg: #ffffff;
+  --rc-v-flame-border: rgba(255, 178, 145, 0.36);
+  --rc-v-flame-shadow: 0 2px 9px rgba(245, 92, 43, 0.28);
+
+  --rc-v-sunset-bg: linear-gradient(135deg, #f59238, #d4520c);
+  --rc-v-sunset-fg: #ffffff;
+  --rc-v-sunset-border: rgba(255, 204, 145, 0.36);
+  --rc-v-sunset-shadow: 0 2px 9px rgba(245, 132, 43, 0.26);
+
+  --rc-v-amber-bg: linear-gradient(135deg, #ebb416, #c26a02);
+  --rc-v-amber-fg: #ffffff;
+  --rc-v-amber-border: rgba(253, 224, 130, 0.36);
+  --rc-v-amber-shadow: 0 2px 9px rgba(235, 168, 11, 0.26);
+
+  --rc-v-coral-bg: linear-gradient(135deg, #f26464, #bf2a2a);
+  --rc-v-coral-fg: #ffffff;
+  --rc-v-coral-border: rgba(255, 178, 178, 0.36);
+  --rc-v-coral-shadow: 0 2px 9px rgba(242, 82, 82, 0.28);
+
+  --rc-v-crimson-bg: linear-gradient(135deg, #ea3f5e, #b01237);
+  --rc-v-crimson-fg: #ffffff;
+  --rc-v-crimson-border: rgba(253, 174, 185, 0.36);
+  --rc-v-crimson-shadow: 0 2px 9px rgba(234, 63, 94, 0.28);
+
+  --rc-v-rose-bg: linear-gradient(135deg, #e84e9f, #b5185a);
+  --rc-v-rose-fg: #ffffff;
+  --rc-v-rose-border: rgba(249, 178, 218, 0.36);
+  --rc-v-rose-shadow: 0 2px 9px rgba(232, 72, 153, 0.28);
+
+  --rc-v-cobalt-bg: linear-gradient(135deg, #4788f5, #1e4ed2);
+  --rc-v-cobalt-fg: #ffffff;
+  --rc-v-cobalt-border: rgba(157, 202, 253, 0.38);
+  --rc-v-cobalt-shadow: 0 2px 9px rgba(59, 130, 246, 0.28);
+
+  --rc-v-azure-bg: linear-gradient(135deg, #22aaeb, #04689c);
+  --rc-v-azure-fg: #ffffff;
+  --rc-v-azure-border: rgba(135, 214, 252, 0.38);
+  --rc-v-azure-shadow: 0 2px 9px rgba(14, 165, 233, 0.26);
+
+  --rc-v-cyan-bg: linear-gradient(135deg, #16bdd8, #0e728c);
+  --rc-v-cyan-fg: #ffffff;
+  --rc-v-cyan-border: rgba(113, 232, 249, 0.38);
+  --rc-v-cyan-shadow: 0 2px 9px rgba(6, 182, 212, 0.26);
+
+  --rc-v-teal-bg: linear-gradient(135deg, #20bda9, #0f726a);
+  --rc-v-teal-fg: #ffffff;
+  --rc-v-teal-border: rgba(104, 234, 214, 0.36);
+  --rc-v-teal-shadow: 0 2px 9px rgba(20, 184, 166, 0.26);
+
+  --rc-v-indigo-bg: linear-gradient(135deg, #6e72f5, #4137c4);
+  --rc-v-indigo-fg: #ffffff;
+  --rc-v-indigo-border: rgba(175, 188, 252, 0.38);
+  --rc-v-indigo-shadow: 0 2px 9px rgba(99, 102, 241, 0.28);
+
+  --rc-v-sky-bg: linear-gradient(135deg, #3ebdf5, #2561e3);
+  --rc-v-sky-fg: #ffffff;
+  --rc-v-sky-border: rgba(157, 202, 253, 0.38);
+  --rc-v-sky-shadow: 0 2px 9px rgba(56, 189, 248, 0.26);
+
+  --rc-v-emerald-bg: linear-gradient(135deg, #20bd85, #057454);
+  --rc-v-emerald-fg: #ffffff;
+  --rc-v-emerald-border: rgba(120, 231, 188, 0.36);
+  --rc-v-emerald-shadow: 0 2px 9px rgba(16, 185, 129, 0.26);
+
+  --rc-v-lime-bg: linear-gradient(135deg, #7ec216, #3d5f12);
+  --rc-v-lime-fg: #ffffff;
+  --rc-v-lime-border: rgba(196, 242, 114, 0.36);
+  --rc-v-lime-shadow: 0 2px 9px rgba(126, 194, 22, 0.24);
+
+  --rc-v-violet-bg: linear-gradient(135deg, #9466f5, #6927d1);
+  --rc-v-violet-fg: #ffffff;
+  --rc-v-violet-border: rgba(202, 188, 253, 0.38);
+  --rc-v-violet-shadow: 0 2px 9px rgba(139, 92, 246, 0.28);
+
+  --rc-v-magenta-bg: linear-gradient(135deg, #dc52eb, #9c1ca8);
+  --rc-v-magenta-fg: #ffffff;
+  --rc-v-magenta-border: rgba(242, 178, 252, 0.38);
+  --rc-v-magenta-shadow: 0 2px 9px rgba(217, 70, 239, 0.28);
+
+  --rc-v-plum-bg: linear-gradient(135deg, #ab62f5, #7922c7);
+  --rc-v-plum-fg: #ffffff;
+  --rc-v-plum-border: rgba(218, 186, 254, 0.36);
+  --rc-v-plum-shadow: 0 2px 9px rgba(168, 85, 247, 0.28);
+
+  --rc-v-graphite-bg: linear-gradient(135deg, #647082, #333c4a);
+  --rc-v-graphite-fg: #ffffff;
+  --rc-v-graphite-border: rgba(158, 172, 192, 0.36);
+  --rc-v-graphite-shadow: 0 2px 9px rgba(71, 85, 105, 0.28);
+}
+
+/* ===== 高对比度 · 6 款固定主题色完整背景色温与强调色联动（浅色/深色双态） ===== */
+
+/* 1. 冰川蓝（Glacier：冰雾蓝 / 深海靛） */
+[data-scheme='high-contrast'][data-accent='glacier'],
+[data-scheme='high-contrast'][data-accent='glacier'] [data-theme='light']:not([data-scheme]),
+[data-accent='glacier'] [data-scheme='high-contrast'][data-theme='light'] {
+  --rc-canvas: #eaf0f8;
+  --rc-canvas-acrylic: rgba(234, 240, 248, 0.92);
+  --rc-side: #dfe8f4;
+  --rc-head: #f4f7fc;
+  --rc-surface: #fcfdff;
+  --rc-surface-subtle: #eff4fa;
+  --rc-surface-translucent: rgba(244, 247, 252, 0.94);
+  --rc-surface-hover: #dce7f5;
+  --rc-surface-active: #cedef2;
+  --rc-border: #c7d6ea;
+  --rc-border-subtle: #d8e3f2;
+  --rc-border-highlight: #99b2d1;
+  --rc-text-primary: #0d1829;
+  --rc-text-secondary: #263854;
+  --rc-text-muted: #4b6182;
+  --rc-text-faint: #677d9e;
+  --rc-kbd-bg: #e2ebf7;
+  --rc-kbd-border: #a5bcd9;
+  --rc-kbd-text: #263854;
+  --rc-accent: #1d4ed8;
+  --rc-accent-rgb: 29, 78, 216;
+  --rc-accent-hover: #1e40af;
+  --rc-accent-text: #1e3a8a;
+  --rc-accent-subtle: rgba(29, 78, 216, 0.14);
+  --rc-accent-fill: #1d4ed8;
+  --rc-accent-fill-top: #3b82f6;
+  --rc-accent-fill-hover: #1e40af;
+  --rc-accent-fill-hover-top: #2563eb;
+  --rc-accent-fill-border: #1e3a8a;
+  --rc-mark-ink: #0d1829;
+  --rc-focus-ring: 0 0 0 2px rgba(29, 78, 216, 0.56), 0 0 0 4px rgba(29, 78, 216, 0.14);
+  --rc-marker-glow: 0 0 7px rgba(29, 78, 216, 0.48);
+}
+
+[data-scheme='high-contrast'][data-accent='glacier'].dark,
+[data-scheme='high-contrast'][data-accent='glacier'] [data-theme='dark']:not([data-scheme]),
+[data-accent='glacier'] [data-scheme='high-contrast'][data-theme='dark'] {
+  --rc-canvas: #0c111a;
+  --rc-canvas-acrylic: rgba(12, 17, 26, 0.9);
+  --rc-side: #111824;
+  --rc-head: #131b29;
+  --rc-surface: #192334;
+  --rc-surface-subtle: #202d42;
+  --rc-surface-translucent: rgba(19, 27, 41, 0.92);
+  --rc-surface-hover: #273752;
+  --rc-surface-active: #2e4161;
+  --rc-border: #2d3f5c;
+  --rc-border-subtle: #223047;
+  --rc-border-highlight: #49628a;
+  --rc-text-primary: #f3f7fc;
+  --rc-text-secondary: #d4e2f5;
+  --rc-text-muted: #93a9c7;
+  --rc-text-faint: #738aad;
+  --rc-kbd-bg: #223047;
+  --rc-kbd-border: #49628a;
+  --rc-kbd-text: #d4e2f5;
+  --rc-accent: #3b82f6;
+  --rc-accent-rgb: 59, 130, 246;
+  --rc-accent-hover: #60a5fa;
+  --rc-accent-text: #7cc0ff;
+  --rc-accent-subtle: rgba(59, 130, 246, 0.2);
+  --rc-accent-fill: #2563eb;
+  --rc-accent-fill-top: #4b91ff;
+  --rc-accent-fill-hover: #3b82f6;
+  --rc-accent-fill-hover-top: #60a5fa;
+  --rc-accent-fill-border: #60a5fa;
+  --rc-mark-ink: #f3f7fc;
+  --rc-focus-ring: 0 0 0 2px rgba(59, 130, 246, 0.72), 0 0 16px rgba(59, 130, 246, 0.28);
+  --rc-marker-glow: 0 0 10px rgba(59, 130, 246, 0.8);
+}
+
+/* 2. 松石翠（Jade：玉雾青 / 深林墨绿） */
+[data-scheme='high-contrast'][data-accent='jade'],
+[data-scheme='high-contrast'][data-accent='jade'] [data-theme='light']:not([data-scheme]),
+[data-accent='jade'] [data-scheme='high-contrast'][data-theme='light'] {
+  --rc-canvas: #eaf2ee;
+  --rc-canvas-acrylic: rgba(234, 242, 238, 0.92);
+  --rc-side: #dfebe5;
+  --rc-head: #f3f8f5;
+  --rc-surface: #fcfffd;
+  --rc-surface-subtle: #eef5f1;
+  --rc-surface-translucent: rgba(243, 248, 245, 0.94);
+  --rc-surface-hover: #dae9e2;
+  --rc-surface-active: #cde0d7;
+  --rc-border: #c5dbd0;
+  --rc-border-subtle: #d6e6de;
+  --rc-border-highlight: #95b8a8;
+  --rc-text-primary: #0c1f18;
+  --rc-text-secondary: #1c4a39;
+  --rc-text-muted: #466b5c;
+  --rc-text-faint: #638779;
+  --rc-kbd-bg: #e0ede7;
+  --rc-kbd-border: #a1c2b3;
+  --rc-kbd-text: #1c4a39;
+  --rc-accent: #047857;
+  --rc-accent-rgb: 4, 120, 87;
+  --rc-accent-hover: #065f46;
+  --rc-accent-text: #065f46;
+  --rc-accent-subtle: rgba(4, 120, 87, 0.14);
+  --rc-accent-fill: #047857;
+  --rc-accent-fill-top: #10b981;
+  --rc-accent-fill-hover: #065f46;
+  --rc-accent-fill-hover-top: #059669;
+  --rc-accent-fill-border: #064e3b;
+  --rc-mark-ink: #0c1f18;
+  --rc-focus-ring: 0 0 0 2px rgba(4, 120, 87, 0.56), 0 0 0 4px rgba(4, 120, 87, 0.14);
+  --rc-marker-glow: 0 0 7px rgba(4, 120, 87, 0.48);
+}
+
+[data-scheme='high-contrast'][data-accent='jade'].dark,
+[data-scheme='high-contrast'][data-accent='jade'] [data-theme='dark']:not([data-scheme]),
+[data-accent='jade'] [data-scheme='high-contrast'][data-theme='dark'] {
+  --rc-canvas: #0c1411;
+  --rc-canvas-acrylic: rgba(12, 20, 17, 0.9);
+  --rc-side: #111c18;
+  --rc-head: #13201b;
+  --rc-surface: #192923;
+  --rc-surface-subtle: #20342d;
+  --rc-surface-translucent: rgba(19, 32, 27, 0.92);
+  --rc-surface-hover: #274037;
+  --rc-surface-active: #2f4d42;
+  --rc-border: #2c493e;
+  --rc-border-subtle: #21382f;
+  --rc-border-highlight: #477363;
+  --rc-text-primary: #f1faf6;
+  --rc-text-secondary: #d2ece0;
+  --rc-text-muted: #8fb8a6;
+  --rc-text-faint: #6f9987;
+  --rc-kbd-bg: #21382f;
+  --rc-kbd-border: #477363;
+  --rc-kbd-text: #d2ece0;
+  --rc-accent: #10b981;
+  --rc-accent-rgb: 16, 185, 129;
+  --rc-accent-hover: #34d399;
+  --rc-accent-text: #5eead4;
+  --rc-accent-subtle: rgba(16, 185, 129, 0.2);
+  --rc-accent-fill: #059669;
+  --rc-accent-fill-top: #22c58b;
+  --rc-accent-fill-hover: #10b981;
+  --rc-accent-fill-hover-top: #34d399;
+  --rc-accent-fill-border: #34d399;
+  --rc-mark-ink: #f1faf6;
+  --rc-focus-ring: 0 0 0 2px rgba(16, 185, 129, 0.72), 0 0 16px rgba(16, 185, 129, 0.28);
+  --rc-marker-glow: 0 0 10px rgba(16, 185, 129, 0.8);
+}
+
+/* 3. 星云紫（Iris：薰衣草雾 / 深星夜） */
+[data-scheme='high-contrast'][data-accent='iris'],
+[data-scheme='high-contrast'][data-accent='iris'] [data-theme='light']:not([data-scheme]),
+[data-accent='iris'] [data-scheme='high-contrast'][data-theme='light'] {
+  --rc-canvas: #efecf8;
+  --rc-canvas-acrylic: rgba(239, 236, 248, 0.92);
+  --rc-side: #e5e0f3;
+  --rc-head: #f6f4fc;
+  --rc-surface: #fdfcff;
+  --rc-surface-subtle: #f2effa;
+  --rc-surface-translucent: rgba(246, 244, 252, 0.94);
+  --rc-surface-hover: #e2dcf4;
+  --rc-surface-active: #d7ceef;
+  --rc-border: #d1c9e8;
+  --rc-border-subtle: #dfd9f0;
+  --rc-border-highlight: #a89bd1;
+  --rc-text-primary: #161029;
+  --rc-text-secondary: #382a63;
+  --rc-text-muted: #5d5082;
+  --rc-text-faint: #786c9c;
+  --rc-kbd-bg: #e7e2f5;
+  --rc-kbd-border: #b3a7d6;
+  --rc-kbd-text: #382a63;
+  --rc-accent: #6d28d9;
+  --rc-accent-rgb: 109, 40, 217;
+  --rc-accent-hover: #5b21b6;
+  --rc-accent-text: #5b21b6;
+  --rc-accent-subtle: rgba(109, 40, 217, 0.14);
+  --rc-accent-fill: #6d28d9;
+  --rc-accent-fill-top: #8b5cf6;
+  --rc-accent-fill-hover: #5b21b6;
+  --rc-accent-fill-hover-top: #7c3aed;
+  --rc-accent-fill-border: #4c1d95;
+  --rc-mark-ink: #161029;
+  --rc-focus-ring: 0 0 0 2px rgba(109, 40, 217, 0.56), 0 0 0 4px rgba(109, 40, 217, 0.14);
+  --rc-marker-glow: 0 0 7px rgba(109, 40, 217, 0.48);
+}
+
+[data-scheme='high-contrast'][data-accent='iris'].dark,
+[data-scheme='high-contrast'][data-accent='iris'] [data-theme='dark']:not([data-scheme]),
+[data-accent='iris'] [data-scheme='high-contrast'][data-theme='dark'] {
+  --rc-canvas: #100e18;
+  --rc-canvas-acrylic: rgba(16, 14, 24, 0.9);
+  --rc-side: #161321;
+  --rc-head: #191626;
+  --rc-surface: #201c31;
+  --rc-surface-subtle: #29243e;
+  --rc-surface-translucent: rgba(25, 22, 38, 0.92);
+  --rc-surface-hover: #322c4d;
+  --rc-surface-active: #3c355c;
+  --rc-border: #393257;
+  --rc-border-subtle: #2c2642;
+  --rc-border-highlight: #594e87;
+  --rc-text-primary: #f5f2fc;
+  --rc-text-secondary: #ddd6f7;
+  --rc-text-muted: #a69cc9;
+  --rc-text-faint: #847aa8;
+  --rc-kbd-bg: #2c2642;
+  --rc-kbd-border: #594e87;
+  --rc-kbd-text: #ddd6f7;
+  --rc-accent: #9b6bff;
+  --rc-accent-rgb: 155, 107, 255;
+  --rc-accent-hover: #b492ff;
+  --rc-accent-text: #c4b5fd;
+  --rc-accent-subtle: rgba(155, 107, 255, 0.2);
+  --rc-accent-fill: #7c3aed;
+  --rc-accent-fill-top: #9b6bff;
+  --rc-accent-fill-hover: #8b5cf6;
+  --rc-accent-fill-hover-top: #a78bfa;
+  --rc-accent-fill-border: #a78bfa;
+  --rc-mark-ink: #f5f2fc;
+  --rc-focus-ring: 0 0 0 2px rgba(155, 107, 255, 0.72), 0 0 16px rgba(155, 107, 255, 0.28);
+  --rc-marker-glow: 0 0 10px rgba(155, 107, 255, 0.8);
+}
+
+/* 4. 绯樱红（Crimson：樱雾粉 / 深绛黑） */
+[data-scheme='high-contrast'][data-accent='crimson'],
+[data-scheme='high-contrast'][data-accent='crimson'] [data-theme='light']:not([data-scheme]),
+[data-accent='crimson'] [data-scheme='high-contrast'][data-theme='light'] {
+  --rc-canvas: #f4ecee;
+  --rc-canvas-acrylic: rgba(244, 236, 238, 0.92);
+  --rc-side: #ece0e4;
+  --rc-head: #faf4f6;
+  --rc-surface: #fffcfd;
+  --rc-surface-subtle: #f7eff1;
+  --rc-surface-translucent: rgba(250, 244, 246, 0.94);
+  --rc-surface-hover: #ebdce1;
+  --rc-surface-active: #e2cfd6;
+  --rc-border: #decad0;
+  --rc-border-subtle: #eadbe0;
+  --rc-border-highlight: #bd9ca6;
+  --rc-text-primary: #211017;
+  --rc-text-secondary: #542435;
+  --rc-text-muted: #754c5b;
+  --rc-text-faint: #8f6876;
+  --rc-kbd-bg: #efe3e7;
+  --rc-kbd-border: #c7a7b1;
+  --rc-kbd-text: #542435;
+  --rc-accent: #be123c;
+  --rc-accent-rgb: 190, 18, 60;
+  --rc-accent-hover: #9f1239;
+  --rc-accent-text: #9f1239;
+  --rc-accent-subtle: rgba(190, 18, 60, 0.14);
+  --rc-accent-fill: #be123c;
+  --rc-accent-fill-top: #f43f5e;
+  --rc-accent-fill-hover: #9f1239;
+  --rc-accent-fill-hover-top: #e11d48;
+  --rc-accent-fill-border: #881337;
+  --rc-mark-ink: #211017;
+  --rc-focus-ring: 0 0 0 2px rgba(190, 18, 60, 0.56), 0 0 0 4px rgba(190, 18, 60, 0.14);
+  --rc-marker-glow: 0 0 7px rgba(190, 18, 60, 0.48);
+}
+
+[data-scheme='high-contrast'][data-accent='crimson'].dark,
+[data-scheme='high-contrast'][data-accent='crimson'] [data-theme='dark']:not([data-scheme]),
+[data-accent='crimson'] [data-scheme='high-contrast'][data-theme='dark'] {
+  --rc-canvas: #150e11;
+  --rc-canvas-acrylic: rgba(21, 14, 17, 0.9);
+  --rc-side: #1d1418;
+  --rc-head: #20161a;
+  --rc-surface: #291c22;
+  --rc-surface-subtle: #33232b;
+  --rc-surface-translucent: rgba(32, 22, 26, 0.92);
+  --rc-surface-hover: #3e2b34;
+  --rc-surface-active: #4a333e;
+  --rc-border: #47313b;
+  --rc-border-subtle: #36252d;
+  --rc-border-highlight: #6e4b5b;
+  --rc-text-primary: #faf2f5;
+  --rc-text-secondary: #f0d4de;
+  --rc-text-muted: #ba95a3;
+  --rc-text-faint: #967380;
+  --rc-kbd-bg: #36252d;
+  --rc-kbd-border: #6e4b5b;
+  --rc-kbd-text: #f0d4de;
+  --rc-accent: #ff4d6d;
+  --rc-accent-rgb: 255, 77, 109;
+  --rc-accent-hover: #ff758f;
+  --rc-accent-text: #fda4af;
+  --rc-accent-subtle: rgba(255, 77, 109, 0.2);
+  --rc-accent-fill: #e11d48;
+  --rc-accent-fill-top: #ff4d6d;
+  --rc-accent-fill-hover: #f43f5e;
+  --rc-accent-fill-hover-top: #ff6b84;
+  --rc-accent-fill-border: #fb7185;
+  --rc-mark-ink: #faf2f5;
+  --rc-focus-ring: 0 0 0 2px rgba(255, 77, 109, 0.72), 0 0 16px rgba(255, 77, 109, 0.28);
+  --rc-marker-glow: 0 0 10px rgba(255, 77, 109, 0.8);
+}
+
+/* 5. 钛金灰（Monochrome：云岩灰 / 纯墨石，无色偏极简高对比） */
+[data-scheme='high-contrast'][data-accent='mono'],
+[data-scheme='high-contrast'][data-accent='mono'] [data-theme='light']:not([data-scheme]),
+[data-accent='mono'] [data-scheme='high-contrast'][data-theme='light'] {
+  --rc-canvas: #eceef1;
+  --rc-canvas-acrylic: rgba(236, 238, 241, 0.92);
+  --rc-side: #e2e5ea;
+  --rc-head: #f5f6f8;
+  --rc-surface: #ffffff;
+  --rc-surface-subtle: #f1f3f6;
+  --rc-surface-translucent: rgba(245, 246, 248, 0.94);
+  --rc-surface-hover: #dfe3ea;
+  --rc-surface-active: #d4d9e2;
+  --rc-border: #cdd3dc;
+  --rc-border-subtle: #dde2e9;
+  --rc-border-highlight: #9fa8b7;
+  --rc-text-primary: #09090b;
+  --rc-text-secondary: #27272a;
+  --rc-text-muted: #52525b;
+  --rc-text-faint: #71717a;
+  --rc-kbd-bg: #e5e7eb;
+  --rc-kbd-border: #a1a8b5;
+  --rc-kbd-text: #27272a;
+  --rc-accent: #18181b;
+  --rc-accent-rgb: 24, 24, 27;
+  --rc-accent-hover: #27272a;
+  --rc-accent-text: #09090b;
+  --rc-accent-subtle: rgba(24, 24, 27, 0.11);
+  --rc-accent-fill: #18181b;
+  --rc-accent-fill-top: #323238;
+  --rc-accent-fill-hover: #09090b;
+  --rc-accent-fill-hover-top: #27272a;
+  --rc-accent-fill-border: #09090b;
+  --rc-accent-contrast: #ffffff;
+  --rc-mark-ink: #09090b;
+  --rc-focus-ring: 0 0 0 2px rgba(24, 24, 27, 0.64), 0 0 0 4px rgba(24, 24, 27, 0.12);
+  --rc-marker-glow: 0 0 5px rgba(24, 24, 27, 0.3);
+}
+
+[data-scheme='high-contrast'][data-accent='mono'].dark,
+[data-scheme='high-contrast'][data-accent='mono'] [data-theme='dark']:not([data-scheme]),
+[data-accent='mono'] [data-scheme='high-contrast'][data-theme='dark'] {
+  --rc-canvas: #0d0e11;
+  --rc-canvas-acrylic: rgba(13, 14, 17, 0.9);
+  --rc-side: #131519;
+  --rc-head: #15171c;
+  --rc-surface: #1c1f26;
+  --rc-surface-subtle: #242831;
+  --rc-surface-translucent: rgba(21, 23, 28, 0.92);
+  --rc-surface-hover: #2c313d;
+  --rc-surface-active: #353b4a;
+  --rc-border: #343a47;
+  --rc-border-subtle: #272c36;
+  --rc-border-highlight: #525a6c;
+  --rc-text-primary: #f8fafc;
+  --rc-text-secondary: #e4e4e7;
+  --rc-text-muted: #a1a1aa;
+  --rc-text-faint: #7f8594;
+  --rc-kbd-bg: #272c36;
+  --rc-kbd-border: #525a6c;
+  --rc-kbd-text: #e4e4e7;
+  --rc-accent: #f8fafc;
+  --rc-accent-rgb: 248, 250, 252;
+  --rc-accent-hover: #e4e4e7;
+  --rc-accent-text: #ffffff;
+  --rc-accent-subtle: rgba(248, 250, 252, 0.16);
+  --rc-accent-fill: #e4e4e7;
+  --rc-accent-fill-top: #ffffff;
+  --rc-accent-fill-hover: #f4f4f5;
+  --rc-accent-fill-hover-top: #ffffff;
+  --rc-accent-fill-border: #ffffff;
+  --rc-accent-contrast: #09090b;
+  --rc-mark-ink: #f8fafc;
+  --rc-btn-primary-shadow: 0 2px 10px rgba(255, 255, 255, 0.2);
+  --rc-btn-primary-shadow-hover: 0 4px 14px rgba(255, 255, 255, 0.3);
+  --rc-focus-ring: 0 0 0 2px rgba(248, 250, 252, 0.78), 0 0 16px rgba(248, 250, 252, 0.24);
+  --rc-marker-glow: 0 0 9px rgba(248, 250, 252, 0.72);
+}
+
+/* ===== 高对比度下 Ant Design 组件视觉强化 ===== */
+[data-scheme='high-contrast'] .ant-switch:not(.ant-switch-checked) {
+  border: 1px solid var(--rc-border-highlight);
+}
+
+[data-scheme='high-contrast'] .ant-pagination-item-active {
+  background: var(--rc-state-selected-bg) !important;
+  border-color: var(--rc-state-selected-border) !important;
+}
+
+[data-scheme='high-contrast'] .ant-pagination-item-active a {
+  color: var(--rc-state-selected-text) !important;
+  font-weight: 700;
+}
+
+[data-scheme='high-contrast'] .ant-dropdown-menu,
+[data-scheme='high-contrast'] .ant-modal-content {
+  border: 1px solid var(--rc-border-highlight) !important;
+  box-shadow: var(--rc-shadow-lg) !important;
+}

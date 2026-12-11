@@ -335,3 +335,45 @@ test('已取消的 AbortSignal 立即拒绝查询', async () => {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('macOS 上 Chrome 被 TCC 拒绝同样返回完全磁盘访问指引；Windows 权限被拒保持通用 PERMISSION_DENIED；其他来源不受影响', async () => {
+  for (const platform of ['darwin', 'win32'] as const) {
+    const root = makeTempRoot(`ztools-hist-chrome-perm-${platform}-`)
+    const tempDir = path.join(root, 'tmp')
+    const home = path.join(root, 'home')
+    const local = path.join(root, 'Local')
+    fs.mkdirSync(tempDir, { recursive: true })
+    const chromeRoot = platform === 'darwin'
+      ? path.join(home, 'Library', 'Application Support', 'Google', 'Chrome')
+      : path.join(local, 'Google', 'Chrome', 'User Data')
+    const chromeDb = path.join(chromeRoot, 'Default', 'History')
+    fs.mkdirSync(path.dirname(chromeDb), { recursive: true })
+    fs.writeFileSync(chromeDb, 'placeholder', 'utf8')
+    const origCopyFileSync = fs.copyFileSync
+    const env: BrowserHistoryEnvironment = { platform, home, localAppData: local, appData: path.join(root, 'Roaming'), tempDir }
+    try {
+      ;(fs as { copyFileSync: typeof fs.copyFileSync }).copyFileSync = ((src: fs.PathLike, dest: fs.PathLike) => {
+        if (String(src).endsWith(path.join('Chrome', 'Default', 'History')) || String(src).endsWith(path.join('User Data', 'Default', 'History'))) {
+          throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' })
+        }
+        return origCopyFileSync(src, dest)
+      }) as typeof fs.copyFileSync
+      const service = new BrowserHistoryService({ environment: env })
+      const result = await service.query({ browser: 'all', timeRange: 'all' }, CALLER, new AbortController().signal)
+      const chromeWarn = result.permissionWarnings.find(w => w.browser === 'chrome')
+      assert.ok(chromeWarn, `${platform}: Chrome 被拒必须返回结构化告警`)
+      if (platform === 'darwin') {
+        assert.equal(chromeWarn.code, 'FULL_DISK_ACCESS_REQUIRED')
+        assert.match(chromeWarn.guidance ?? '', /Full Disk Access/)
+        assert.doesNotMatch(chromeWarn.guidance ?? '', /Safari/, '指引不能只针对 Safari')
+      } else {
+        assert.equal(chromeWarn.code, 'PERMISSION_DENIED')
+        assert.equal(chromeWarn.guidance, undefined)
+      }
+      assert.deepEqual(fs.readdirSync(tempDir), [])
+    } finally {
+      ;(fs as { copyFileSync: typeof fs.copyFileSync }).copyFileSync = origCopyFileSync
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+})

@@ -152,6 +152,7 @@ defineExpose({
         <div class="bundled-main">
           <div class="bundled-icon" :class="{ 'is-muted': isHidden(item.pluginId) }">
             <RcSquircle
+              :plugin-id="item.pluginId"
               :glyph="resolvePluginGlyph(item)"
               :fallback-glyph="resolveKeywordGlyph(item.name)"
               :size="32"

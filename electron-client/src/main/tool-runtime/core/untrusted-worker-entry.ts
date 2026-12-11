@@ -377,6 +377,7 @@ async function handleArchiveZipExtract(
       : DEFAULT_MAX_COMPRESSION_RATIO
 
   await fs.mkdir(outputDir, { recursive: true })
+  await fs.mkdir(outputDir, { recursive: true })
   const canonicalOutDir = await fs.realpath(outputDir)
   const zipfile = await openYauzlFile(archivePath)
 

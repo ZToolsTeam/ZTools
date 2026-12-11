@@ -22,6 +22,7 @@ import {
   mergePluginI18n
 } from './pluginI18n'
 import { getCurrentLocale, t } from '@/i18n'
+import { comparePluginsByPriority } from './pluginPrioritySort'
 /**
  * storeCatalogManager.js
  * ZTools 对齐 Raycast 标杆体系的 Local-First 扩展商店数据管理器
@@ -34,6 +35,8 @@ import { getCurrentLocale, t } from '@/i18n'
  */
 
 const DEFAULT_TTL_MS = 5 * 60 * 1000 // 5 分钟短缓存
+// 远程失败降级到本地快照/内置清单时的重试冷却期：避免一次冷启动超时把残缺目录锁死 5 分钟，同时防止离线高频重试风暴
+const FALLBACK_TTL_MS = 15 * 1000
 // 远程清单请求的最长等待时间；超时按失败处理，走本地快照 / 内置清单，市场不会一直空着
 export const REMOTE_FETCH_TIMEOUT_MS = 8000
 
@@ -196,23 +199,27 @@ export class StoreCatalogManager {
     this.getOfficialList = options.getOfficialList || (() => [])
     this.isPlatformSupported = options.isPlatformSupported || (() => true)
     this.ttlMs = options.ttlMs || DEFAULT_TTL_MS
+    this.fallbackTtlMs = options.fallbackTtlMs || FALLBACK_TTL_MS
     this.remoteTimeoutMs = options.remoteTimeoutMs || REMOTE_FETCH_TIMEOUT_MS
 
     this._catalog = [] // 内存中全量有效插件条目
     this._catalogById = new Map() // pluginId(小写) -> 插件条目，O(1) 查找索引
     this._catalogIndexSource = this._catalog
     this._lastSyncTime = 0
+    this._lastFallback = false
     this.lastSource = '' // 最近一次目录数据的来源，见 _doSync
     this._revokedMap = {} // { [pluginId]: { revoked: true, reason: string } }
     this._inFlightPromise = null
   }
 
   /**
-   * 内存目录是否已加载且仍在 TTL 有效期内
+   * 内存目录是否已加载且仍在 TTL 有效期内（降级态使用更短重试冷却期）
    * @returns {boolean}
    */
   hasFreshCatalog() {
-    return this._catalog.length > 0 && Date.now() - this._lastSyncTime < this.ttlMs
+    if (this._catalog.length === 0) return false
+    const activeTtlMs = this._lastFallback ? Math.min(this.ttlMs, this.fallbackTtlMs) : this.ttlMs
+    return Date.now() - this._lastSyncTime < activeTtlMs
   }
 
   /**
@@ -221,9 +228,8 @@ export class StoreCatalogManager {
    * @returns {Promise<{ catalog: Array, isFallback: boolean, source: 'memory'|'remote'|'decentralized_static'|'local_snapshot'|'official_builtin' }>}
    */
   async ensureCatalog(forceRefresh = false) {
-    const now = Date.now()
-    if (!forceRefresh && this._catalog.length > 0 && now - this._lastSyncTime < this.ttlMs) {
-      return { catalog: this._catalog, isFallback: false, source: 'memory' }
+    if (!forceRefresh && this.hasFreshCatalog()) {
+      return { catalog: this._catalog, isFallback: this._lastFallback, source: 'memory' }
     }
 
     if (this._inFlightPromise) {
@@ -501,6 +507,7 @@ export class StoreCatalogManager {
     this._catalogIndexSource = mergedList
     this._revokedMap = newRevokedMap
     this._lastSyncTime = Date.now()
+    this._lastFallback = Boolean(isFallback)
     // 最近一次目录数据的来源（remote / local_snapshot / decentralized_static / official_builtin），内存缓存命中时沿用
     this.lastSource = source
 
@@ -606,9 +613,12 @@ export class StoreCatalogManager {
       return true
     })
 
-    // 2. 本地排序：有搜索词时匹配程度高的在前；同档官方插件置顶，再按排序字段
+    // 2. 本地排序：有搜索词时匹配程度高的在前；再按收藏/安装优先级（已安装且收藏 > 未安装且收藏 > 已安装 > 未安装 > 已下架），同档按官方/排序字段
     // 预提取 locale、官方标记与本地化名称，避免在 O(N log N) 比较器内重复求值
     const currentLocale = getCurrentLocale()
+    const priorityContext = params.priorityContext
+      ? { ...params.priorityContext, locale: currentLocale, sortInstalledByName: !relevance }
+      : null
     let localizedNames = null
     if (sortField === 'name') {
       localizedNames = new WeakMap()
@@ -620,6 +630,10 @@ export class StoreCatalogManager {
       if (relevance) {
         const byRelevance = compareMatches(relevance.get(a), relevance.get(b))
         if (byRelevance !== 0) return byRelevance
+      }
+      if (priorityContext) {
+        const byPriority = comparePluginsByPriority(a, b, priorityContext)
+        if (byPriority !== 0) return byPriority
       }
       const aOfficial = officialFlags.get(a) ? 1 : 0
       const bOfficial = officialFlags.get(b) ? 1 : 0
@@ -731,7 +745,7 @@ export class StoreCatalogManager {
    * @param {number} [perCategoryLimit=8]
    * @returns {Promise<{ groups: Array<object>, total: number }>}
    */
-  async queryCategoryOverview(categories = [], perCategoryLimit = 8) {
+  async queryCategoryOverview(categories = [], perCategoryLimit = 8, priorityContext = null) {
     const { catalog } = await this.ensureCatalog()
     const total = catalog.length
     const rawLimit = Number(perCategoryLimit)
@@ -783,7 +797,15 @@ export class StoreCatalogManager {
       }
     }
 
+    const currentLocale = getCurrentLocale()
+    const resolvedPriorityCtx = priorityContext
+      ? { ...priorityContext, locale: currentLocale, sortInstalledByName: true }
+      : null
     const compareDefault = (a, b) => {
+      if (resolvedPriorityCtx) {
+        const byPriority = comparePluginsByPriority(a, b, resolvedPriorityCtx)
+        if (byPriority !== 0) return byPriority
+      }
       const aOfficial = officialFlags.get(a) ? 1 : 0
       const bOfficial = officialFlags.get(b) ? 1 : 0
       if (aOfficial !== bOfficial) return bOfficial - aOfficial

@@ -37,18 +37,18 @@ const sizeClasses = computed(() => {
 const variantClasses = computed(() => {
   switch (props.variant) {
     case 'primary':
-      return 'bg-[var(--rc-accent-fill)] text-[var(--rc-accent-contrast)] hover:bg-[var(--rc-accent-fill-hover)] border-transparent shadow-sm'
-    // 淡强调：浅橙底 + 橙字，用于需要醒目但不必用实心橙的入口（登录、插件底栏主动作）
+      return 'rc-btn-primary'
+    // 淡强调：浅底强调色，用于需要醒目但不必用实心主按钮的入口（登录、插件底栏主动作）
     case 'soft':
-      return 'rc-btn-soft bg-[var(--rc-accent-subtle)] text-[var(--rc-accent-text)] border-[var(--rc-border-highlight)]'
+      return 'rc-btn-soft'
     case 'danger':
-      return 'rc-btn-danger bg-[var(--rc-error-subtle)] text-[var(--rc-error)] border-transparent'
+      return 'rc-btn-danger'
     // 次按钮：描边比卡片深一档，放在卡片、灰色面板或暗色底上都有清晰轮廓
     case 'secondary':
-      return 'bg-[var(--rc-surface)] text-[var(--rc-text-primary)] border-[var(--rc-border-highlight)] hover:bg-[var(--rc-surface-active)]'
+      return 'rc-btn-secondary'
     case 'ghost':
     default:
-      return 'rc-btn-ghost text-[var(--rc-text-primary)]'
+      return 'rc-btn-ghost'
   }
 })
 
@@ -68,7 +68,7 @@ const handleClick = (e) => {
 <template>
   <button
     type="button"
-    class="inline-flex items-center justify-center select-none border transition-all duration-150 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+    class="rc-btn inline-flex items-center justify-center select-none border transition-all duration-150 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
     :class="[sizeClasses, variantClasses]"
     :disabled="disabled || loading"
     @click="handleClick"
@@ -81,28 +81,76 @@ const handleClick = (e) => {
 </template>
 
 <style scoped>
+/* 主按钮 */
+.rc-btn-primary {
+  background: var(--rc-btn-primary-bg);
+  color: var(--rc-btn-primary-text);
+  border-color: var(--rc-btn-primary-border);
+  box-shadow: var(--rc-btn-primary-shadow);
+}
+
+.rc-btn-primary:hover:not(:disabled) {
+  background: var(--rc-btn-primary-bg-hover);
+  box-shadow: var(--rc-btn-primary-shadow-hover);
+}
+
+/* 淡强调按钮 */
+.rc-btn-soft {
+  background: var(--rc-btn-soft-bg);
+  color: var(--rc-btn-soft-text);
+  border-color: var(--rc-btn-soft-border);
+}
+
+.rc-btn-soft:hover:not(:disabled) {
+  background: var(--rc-btn-soft-bg-hover);
+  border-color: var(--rc-btn-soft-border-hover);
+}
+
+/* 次按钮 */
+.rc-btn-secondary {
+  background: var(--rc-btn-secondary-bg);
+  color: var(--rc-btn-secondary-text);
+  border-color: var(--rc-btn-secondary-border);
+  box-shadow: var(--rc-btn-secondary-shadow);
+}
+
+.rc-btn-secondary:hover:not(:disabled) {
+  background: var(--rc-btn-secondary-bg-hover);
+  border-color: var(--rc-btn-secondary-border-hover);
+}
+
+/* 幽灵按钮 */
 .rc-btn-ghost {
-  background: var(--rc-surface-subtle);
-  border-color: var(--rc-border);
+  background: var(--rc-btn-ghost-bg);
+  color: var(--rc-btn-ghost-text);
+  border-color: var(--rc-btn-ghost-border);
 }
 
 .rc-btn-ghost:hover:not(:disabled) {
-  background: var(--rc-surface-hover);
-  border-color: var(--rc-border-highlight);
+  background: var(--rc-btn-ghost-bg-hover);
+  border-color: var(--rc-btn-ghost-border-hover);
 }
 
-/* 淡强调：悬停加深一档 */
-.rc-btn-soft:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--rc-accent) 18%, transparent);
+/* 危险按钮 */
+.rc-btn-danger {
+  background: var(--rc-btn-danger-bg);
+  color: var(--rc-btn-danger-text);
+  border-color: var(--rc-btn-danger-border);
 }
 
-/* 危险操作：浅红底，悬停时加深一档（用 color-mix，CSS 变量不能直接用 Tailwind 的 /80 透明度写法） */
 .rc-btn-danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--rc-error) 16%, transparent);
+  background: var(--rc-btn-danger-bg-hover);
+  color: var(--rc-btn-danger-text-hover);
+  border-color: var(--rc-btn-danger-border-hover);
+}
+
+/* 轻微按压反馈 */
+.rc-btn:active:not(:disabled) {
+  transform: translateY(0.5px);
 }
 
 /* 键盘聚焦可见 */
-button:focus-visible {
+.rc-btn:focus-visible {
   outline: none;
   box-shadow: var(--rc-focus-ring);
 }

@@ -165,6 +165,7 @@ const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed, showImgOverlay, 
         <!-- 左侧图标：官方插件用品牌线性图形，第三方插件放进中性底块 -->
         <div class="card-icon-wrap">
           <RcSquircle
+            :plugin-id="plugin.pluginId || plugin.id || ''"
             :glyph="pluginGlyph"
             :fallback-glyph="fallbackGlyph"
             :src="displayIconUrl && !iconFailed ? displayIconUrl : ''"
@@ -172,44 +173,60 @@ const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed, showImgOverlay, 
           />
         </div>
 
-        <!-- 中间信息 -->
+        <!-- 中间信息：收藏星标放在标题行右侧上方，右侧主按钮保持垂直居中 -->
         <div
           class="flex-1 min-w-0"
           style="gap: var(--spacing-xs); display: flex; flex-direction: column"
         >
-          <div class="flex items-center min-w-0" style="gap: var(--spacing-xs)">
-            <span class="card-title" :title="pluginName">{{ pluginName }}</span>
-            <!-- 支持的平台跟在名称后面，图标角上只保留官方标记 -->
-            <PlatformLogos v-if="hasPlatforms" :plugin="plugin" class="card-platforms" />
-            <span
-              v-if="ratingText"
-              class="card-rating"
-              :title="t('market.card.ratingTooltip', { score: ratingText, count: ratingSummary.count }, ratingSummary.count)"
-              :aria-label="t('market.card.ratingAria', { score: ratingText })"
+          <div class="card-title-row">
+            <div class="flex items-center min-w-0" style="gap: var(--spacing-xs)">
+              <span class="card-title" :title="pluginName">{{ pluginName }}</span>
+              <!-- 支持的平台跟在名称后面，图标角上只保留官方标记 -->
+              <PlatformLogos v-if="hasPlatforms" :plugin="plugin" class="card-platforms" />
+              <span
+                v-if="ratingText"
+                class="card-rating"
+                :title="t('market.card.ratingTooltip', { score: ratingText, count: ratingSummary.count }, ratingSummary.count)"
+                :aria-label="t('market.card.ratingAria', { score: ratingText })"
+              >
+                <StarFilledIcon class="card-rating-star" aria-hidden="true" />{{ ratingText }}
+              </span>
+              <span
+                v-if="isRevoked"
+                class="card-mark-status is-revoked"
+                :title="revokedReason"
+                :aria-label="revokedLabel"
+              >
+                <BanIcon  aria-hidden="true" />
+              </span>
+              <span
+                v-else-if="isIncompatible"
+                class="card-mark-status is-incompat"
+                :title="incompatReason || t('market.card.upgradeRequired')"
+                :aria-label="t('market.card.upgradeRequired')"
+              >
+                <TriangleAlertIcon  aria-hidden="true" />
+              </span>
+            </div>
+
+            <button
+              v-if="showFavorite"
+              type="button"
+              :tabindex="actionTabindex"
+              class="card-fav-btn"
+              :class="{ 'is-active': isFavorite }"
+              :title="isFavorite ? t('common.unfavorite') : t('market.card.addFavorite')"
+              :aria-label="isFavorite ? t('common.unfavorite') : t('market.card.addFavorite')"
+              :aria-pressed="isFavorite"
+              @click.stop="handleToggleFavorite"
             >
-              <StarFilledIcon class="card-rating-star" aria-hidden="true" />{{ ratingText }}
-            </span>
-            <span
-              v-if="isRevoked"
-              class="card-mark-status is-revoked"
-              :title="revokedReason"
-              :aria-label="revokedLabel"
-            >
-              <BanIcon  aria-hidden="true" />
-            </span>
-            <span
-              v-else-if="isIncompatible"
-              class="card-mark-status is-incompat"
-              :title="incompatReason || t('market.card.upgradeRequired')"
-              :aria-label="t('market.card.upgradeRequired')"
-            >
-              <TriangleAlertIcon  aria-hidden="true" />
-            </span>
+              <component :is="isFavorite ? StarFilledIcon : StarIcon" class="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
           </div>
           <p class="card-desc">{{ pluginDesc }}</p>
         </div>
 
-        <!-- 右侧操作 -->
+        <!-- 右侧操作：保持垂直居中 -->
         <div
           class="flex items-center flex-shrink-0"
           style="gap: var(--spacing-xs)"
@@ -226,17 +243,6 @@ const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed, showImgOverlay, 
           >
             <GithubLogo  />
           </a>
-
-          <button
-            :tabindex="actionTabindex"
-            v-if="showFavorite"
-            class="card-icon-btn"
-            :class="{ 'is-active': isFavorite }"
-            :title="isFavorite ? t('common.unfavorite') : t('market.card.addFavorite')"
-            @click.stop="handleToggleFavorite"
-          >
-            <component :is="isFavorite ? StarFilledIcon : StarIcon" aria-hidden="true" />
-          </button>
 
           <button
             :tabindex="actionTabindex"
@@ -356,14 +362,83 @@ const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed, showImgOverlay, 
 /* 紧凑卡片 */
 .card-compact {
   background: var(--rc-surface);
-  border: 1px solid var(--rc-border);
+  border: 1px solid var(--rc-card-border);
   border-radius: var(--rc-radius-lg);
   padding: 12px 14px;
-  transition: border-color var(--rc-dur) ease, background-color var(--rc-dur) ease;
+  box-shadow: var(--rc-card-shadow);
+  transition:
+    border-color var(--rc-dur) ease,
+    background-color var(--rc-dur) ease,
+    box-shadow var(--rc-dur) ease;
+}
+
+.card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-xs);
+  min-width: 0;
+}
+
+.card-fav-btn {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  margin-top: -2px;
+  padding: 0;
+  border-radius: var(--rc-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--rc-text-faint);
+  opacity: 0.72;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    opacity var(--rc-dur) ease,
+    color var(--rc-dur) ease,
+    background-color var(--rc-dur) ease,
+    border-color var(--rc-dur) ease;
+}
+
+.card-compact:hover .card-fav-btn,
+.card-fav-btn:focus-visible {
+  opacity: 1;
+}
+
+.card-fav-btn:hover {
+  background: var(--rc-surface-hover);
+  border-color: var(--rc-border);
+  color: var(--rc-warning);
+}
+
+.card-fav-btn.is-active {
+  color: var(--rc-warning);
+  opacity: 1;
+}
+
+.card-fav-btn.is-active:hover {
+  color: var(--rc-warning);
+}
+
+.card-fav-btn:focus-visible {
+  outline: none;
+  border-color: var(--rc-accent);
 }
 
 .card-compact:hover {
-  border-color: var(--rc-border-highlight);
+  background: var(--rc-card-hover-bg);
+  border-color: var(--rc-card-hover-border);
+  box-shadow: var(--rc-card-hover-shadow);
+}
+
+.card-compact:focus-visible,
+.card-compact.is-focused {
+  outline: none;
+  background: var(--rc-state-selected-bg);
+  border-color: var(--rc-state-selected-border);
+  box-shadow: var(--rc-focus-ring);
 }
 
 /* 标题：固定单行显示，超出宽度省略 */
@@ -460,9 +535,9 @@ const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed, showImgOverlay, 
 }
 
 .card-icon-btn:hover {
-  background: var(--rc-surface-hover);
+  background: var(--rc-state-hover-bg);
   color: var(--rc-text-primary);
-  border-color: var(--rc-border);
+  border-color: var(--rc-state-hover-border);
 }
 
 .card-icon-btn.is-active {

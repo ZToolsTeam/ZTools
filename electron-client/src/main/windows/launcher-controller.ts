@@ -7,10 +7,16 @@ import {
 import type { CallerIdentity } from '../../contracts/capabilities.js'
 import { isHostCaller } from '../ipc/plugin-principal.js'
 import {
+  type AccentTheme,
+  DEFAULT_ACCENT_THEME,
+  DEFAULT_THEME_SCHEME,
   getWindowBackgroundColor,
   isWindows11OrLater,
+  normalizeAccentTheme,
+  normalizeThemeScheme,
   secureWebPreferences,
-  suppressWindowsSystemMenu
+  suppressWindowsSystemMenu,
+  type ThemeScheme
 } from './main-window.js'
 import type { WindowRegistry } from './window-registry.js'
 import { calculateCenteredBounds, calculateCursorRelativeBounds } from './display-bounds.js'
@@ -63,6 +69,10 @@ export interface LauncherControllerOptions {
   onBlurHide?(): void
   /** 让主窗口跳到指定页面（hash 路由，如 /details/foo） */
   navigateMainWindow?(route: string): void
+  /** 初始亮暗模式、主题色与主题方案（用于 Win11 非透明原生圆角窗口首帧底色对齐） */
+  darkMode?: boolean
+  accent?: AccentTheme
+  scheme?: ThemeScheme
   panelBridge?: LauncherPanelBridge
   sidecars?: {
     trimProcessMemory(pid?: number): Promise<{ success: boolean; pid: number; trimmed: boolean }>
@@ -163,8 +173,48 @@ export class LauncherController {
   #frameSyncManager: FrameSyncManager | null = null
   #registered = false
   #screenListenerAttached = false
+  #nativeCorners = false
+  #isDark: boolean
+  #accent: AccentTheme
+  #scheme: ThemeScheme
 
-  constructor(private readonly options: LauncherControllerOptions) {}
+  constructor(private readonly options: LauncherControllerOptions) {
+    this.#isDark = typeof options.darkMode === 'boolean'
+      ? options.darkMode
+      : (nativeTheme?.shouldUseDarkColors ?? false)
+    this.#accent = normalizeAccentTheme(options.accent ?? DEFAULT_ACCENT_THEME)
+    this.#scheme = normalizeThemeScheme(options.scheme ?? DEFAULT_THEME_SCHEME)
+  }
+
+  /**
+   * 同步极客悬浮窗的亮暗模式、主题色与主题方案；
+   * 在 Windows 11 原生圆角（非透明）模式下实时更新窗口底层背景色，避免与渲染层出现边缘色差。
+   */
+  updateTheme(theme: { isDark?: boolean; accent?: unknown; scheme?: unknown }): void {
+    if (typeof theme?.isDark === 'boolean') {
+      this.#isDark = theme.isDark
+    } else if (typeof nativeTheme?.shouldUseDarkColors === 'boolean') {
+      this.#isDark = nativeTheme.shouldUseDarkColors
+    }
+    if (theme && 'accent' in theme && theme.accent !== undefined) {
+      this.#accent = normalizeAccentTheme(theme.accent)
+    }
+    if (theme && 'scheme' in theme && theme.scheme !== undefined) {
+      this.#scheme = normalizeThemeScheme(theme.scheme)
+    }
+    if (
+      this.#window &&
+      !this.#window.isDestroyed() &&
+      this.#nativeCorners &&
+      typeof this.#window.setBackgroundColor === 'function'
+    ) {
+      try {
+        this.#window.setBackgroundColor(getWindowBackgroundColor(this.#isDark, this.#accent, this.#scheme))
+      } catch (error) {
+        console.warn('更新极客悬浮窗背景色失败:', error)
+      }
+    }
+  }
 
   get webContentsId(): number | undefined {
     return this.#window && !this.#window.isDestroyed() ? this.#window.webContents.id : undefined
@@ -351,6 +401,11 @@ export class LauncherController {
 
     // Windows 11 由系统统一裁切圆角和绘制边框，避免矩形描边露出页面的透明圆角。
     const nativeCorners = isWindows11OrLater()
+    this.#nativeCorners = nativeCorners
+    const isDark = typeof nativeTheme?.shouldUseDarkColors === 'boolean'
+      ? nativeTheme.shouldUseDarkColors
+      : this.#isDark
+    this.#isDark = isDark
     const window = new BrowserWindow({
       icon: this.options.icon,
       ...LAUNCHER_SIZE,
@@ -366,7 +421,9 @@ export class LauncherController {
       ...(process.platform === 'darwin'
         ? { type: 'panel', fullscreenable: false, hasShadow: false }
         : {}),
-      backgroundColor: nativeCorners ? getWindowBackgroundColor(nativeTheme.shouldUseDarkColors) : '#00000000',
+      backgroundColor: nativeCorners
+        ? getWindowBackgroundColor(isDark, this.#accent, this.#scheme)
+        : '#00000000',
       autoHideMenuBar: true,
       webPreferences: {
         ...secureWebPreferences(),
@@ -405,6 +462,7 @@ export class LauncherController {
       }
       if (this.#window === window) {
         this.#window = null
+        this.#nativeCorners = false
       }
       this.#detachScreenListeners()
     })

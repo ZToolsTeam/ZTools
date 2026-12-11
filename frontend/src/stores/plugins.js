@@ -28,6 +28,7 @@ import {
 import { fetchVersions, checkCompat } from '@/composables/useVersionCompat'
 import { loadV2StaticCatalogList } from '@/api/pluginCatalog'
 import { formatLogArg } from '@/utils/logFormat'
+import { comparePluginsByPriority } from '@/utils/pluginPrioritySort'
 import {
   isPluginSupportedOnCurrentPlatform,
   getPluginPlatforms,
@@ -42,6 +43,7 @@ import {
 } from '@/utils/storeCatalogManager'
 import {
   clearDeclarativePluginCache,
+  executeDeclarativeNoViewCommand,
   loadInstalledDeclarativePlugin
 } from '@/utils/declarativePluginLoader'
 import {
@@ -447,6 +449,8 @@ export const usePluginsStore = defineStore('plugins', {
     category: '',
     sourceFilter: 'all', // 'all' | 'official' (官方) | 'community' (社区)
     favorites: new Set(),
+    // 收藏时间：{ [pluginId]: 毫秒时间戳 }，用于按最新收藏排序（本地持久化）
+    favoriteAddedAt: {},
     recents: [],
     // 最近使用时间：{ [pluginId]: 毫秒时间戳 }，与 recents 一起只存本地
     recentUsedAt: {},
@@ -665,6 +669,12 @@ export const usePluginsStore = defineStore('plugins', {
               'user_settings.json'
             )
           }
+          const favAtStr = await window.ztools.config.get(
+            'plugins.favorites_at',
+            '{}',
+            'user_settings.json'
+          )
+
           const recStr = await window.ztools.config.get(
             'plugins.recents',
             '[]',
@@ -679,7 +689,9 @@ export const usePluginsStore = defineStore('plugins', {
 
           const parsedFavorites = parseConfigList(favStr)
           const parsedRecents = parseConfigList(recStr)
-          this.favorites = new Set(normalizeIdList(parsedFavorites))
+          const normalizedFavorites = normalizeIdList(parsedFavorites)
+          this.favorites = new Set(normalizedFavorites)
+          this.favoriteAddedAt = sanitizeRecentUsedAt(favAtStr, normalizedFavorites)
           this.recents = normalizeIdList(parsedRecents)
           this.recentUsedAt = sanitizeRecentUsedAt(recAtStr, this.recents)
 
@@ -693,6 +705,7 @@ export const usePluginsStore = defineStore('plugins', {
       } catch (err) {
         console.warn('[plugins] 读取收藏与最近使用配置失败:', err)
         this.favorites = new Set()
+        this.favoriteAddedAt = {}
         this.recents = []
         this.recentUsedAt = {}
       }
@@ -901,6 +914,15 @@ export const usePluginsStore = defineStore('plugins', {
       }
     },
 
+    _buildPriorityContext() {
+      return {
+        installedSet: this.installedSet,
+        favoritesSet: this.favorites,
+        favoriteAddedAt: this.favoriteAddedAt,
+        isRevoked: (pid) => this.isRevoked(pid)
+      }
+    },
+
     /**
      * Local-First 本地优先插件列表加载（SLA < 10ms）
      * @param {Object} params - { category, sourceType, page, per_page, keyword, ids, sort, direction }
@@ -915,6 +937,7 @@ export const usePluginsStore = defineStore('plugins', {
 
       const queryParams = {
         sourceType: this.sourceFilter,
+        priorityContext: this._buildPriorityContext(),
         ...params
       }
 
@@ -933,7 +956,11 @@ export const usePluginsStore = defineStore('plugins', {
      */
     async loadCategoryOverview(categories = [], limit = 8) {
       const manager = this._getCatalogManager()
-      const result = await manager.queryCategoryOverview(categories, limit)
+      const result = await manager.queryCategoryOverview(
+        categories,
+        limit,
+        this._buildPriorityContext()
+      )
       this._syncCatalogDerivedState(manager._catalog)
       return result
     },
@@ -1092,12 +1119,24 @@ export const usePluginsStore = defineStore('plugins', {
           per_page: ids.length,
           page: 1
         })
-        this.favoritePluginsList = list || []
+        const remoteList = Array.isArray(list) ? list : []
+        const seen = new Set(
+          remoteList.map((p) => normalizePluginId(p.pluginId || p.id)).filter(Boolean)
+        )
+        const localFallback = (this.installedPlugins || []).filter((p) => {
+          const pid = normalizePluginId(p.pluginId || p.id)
+          return pid && ids.includes(pid) && !seen.has(pid)
+        })
+        const priorityCtx = this._buildPriorityContext()
+        this.favoritePluginsList = [...remoteList, ...localFallback].sort((a, b) =>
+          comparePluginsByPriority(a, b, priorityCtx)
+        )
       } catch (err) {
         console.warn('[plugins] 加载收藏插件失败，尝试从本地已安装插件回填:', err)
-        const localMatches = (this.installedPlugins || []).filter((p) =>
-          ids.includes(normalizePluginId(p.pluginId || p.id))
-        )
+        const priorityCtx = this._buildPriorityContext()
+        const localMatches = (this.installedPlugins || [])
+          .filter((p) => ids.includes(normalizePluginId(p.pluginId || p.id)))
+          .sort((a, b) => comparePluginsByPriority(a, b, priorityCtx))
         this.favoritePluginsList = localMatches
       } finally {
         this.favoritePluginsLoaded = true
@@ -1111,12 +1150,17 @@ export const usePluginsStore = defineStore('plugins', {
       }
 
       const wasFavorite = this.favorites.has(normalizedId)
+      const prevFavoriteAddedAt = { ...this.favoriteAddedAt }
+      const nextFavoriteAddedAt = { ...this.favoriteAddedAt }
 
       if (wasFavorite) {
         this.favorites.delete(normalizedId)
+        delete nextFavoriteAddedAt[normalizedId]
       } else {
         this.favorites.add(normalizedId)
+        nextFavoriteAddedAt[normalizedId] = Date.now()
       }
+      this.favoriteAddedAt = nextFavoriteAddedAt
 
       const isFavorite = !wasFavorite
 
@@ -1124,7 +1168,7 @@ export const usePluginsStore = defineStore('plugins', {
         const favData = JSON.stringify(Array.from(this.favorites))
 
         if (window.ztools && window.ztools.config) {
-          // 本地配置持久化：保存 favorite_plugins 与 plugins.favorites
+          // 本地配置持久化：保存 favorite_plugins、plugins.favorites 与收藏时间戳
           await window.ztools.config.set(
             'favorite_plugins',
             favData,
@@ -1134,6 +1178,12 @@ export const usePluginsStore = defineStore('plugins', {
           await window.ztools.config.set(
             'plugins.favorites',
             favData,
+            false,
+            'user_settings.json'
+          )
+          await window.ztools.config.set(
+            'plugins.favorites_at',
+            JSON.stringify(this.favoriteAddedAt),
             false,
             'user_settings.json'
           )
@@ -1160,6 +1210,7 @@ export const usePluginsStore = defineStore('plugins', {
         } else {
           this.favorites.delete(normalizedId)
         }
+        this.favoriteAddedAt = prevFavoriteAddedAt
         throw err
       }
     },
@@ -2028,10 +2079,44 @@ export const usePluginsStore = defineStore('plugins', {
           }
 
           // 路由切换前先将声明式插件预热进内存缓存，确保进入 DeclarativePage 首帧同步直出无闪烁
+          let prewarmedPlugin = null
           if (!getOfficialPlugin(normalizedId)) {
-            await loadInstalledDeclarativePlugin(normalizedId, { featureCode }).catch((prewarmErr) => {
+            prewarmedPlugin = await loadInstalledDeclarativePlugin(normalizedId, { featureCode }).catch((prewarmErr) => {
               console.debug('[plugins.openPlugin] 预热声明式插件未命中，交由页面视图处理:', formatLogArg(prewarmErr))
+              return null
             })
+          }
+
+          // 无界面子命令（no-view / none）直接走无视图执行器，严禁路由到 DeclarativePage 渲染空白或触发异步挂载异常
+          const metaFeatures =
+            prewarmedPlugin?.features ||
+            (isPlainRecord(targetPlugin) && Array.isArray(targetPlugin.features) ? targetPlugin.features : null) ||
+            getBundledPluginEntry(normalizedId)?.features ||
+            []
+          const isNoViewFeature = Boolean(
+            prewarmedPlugin?.mode === 'no-view' ||
+              prewarmedPlugin?.mode === 'none' ||
+              (featureCode &&
+                metaFeatures.some(
+                  (f) =>
+                    String(f?.code || '').trim() === featureCode &&
+                    (f?.mode === 'no-view' || f?.mode === 'none')
+                ))
+          )
+          if (isNoViewFeature) {
+            const noViewRes = await executeDeclarativeNoViewCommand(normalizedId, {
+              featureCode,
+              source: options?.source || 'workbench'
+            })
+            return {
+              success: true,
+              isDeclarative: true,
+              mode: 'no-view',
+              pluginId: normalizedId,
+              featureCode,
+              message: noViewRes?.message || '',
+              result: noViewRes?.result
+            }
           }
 
           // 正常工作台模式直接路由到声明式应用页

@@ -603,6 +603,20 @@
     },
     "appearance": {
       "title": "Appearance",
+      "schemeLabel": "Interface Scheme",
+      "schemeDesc": "Choose visual hierarchy, button depth, and icon style across light and dark modes",
+      "schemeAriaLabel": "Interface scheme",
+      "schemeSaveFailed": "Failed to save interface scheme: {reason}",
+      "schemes": {
+        "solid": {
+          "name": "Solid",
+          "desc": "Restrained neutral grays and earth-toned linear icons for distraction-free focus"
+        },
+        "high-contrast": {
+          "name": "High Contrast",
+          "desc": "Crisp surface hierarchy, tactile primary buttons, and vivid gradient plugin badges"
+        }
+      },
       "themeAriaLabel": "Interface theme",
       "theme": {
         "system": "System",
@@ -614,6 +628,7 @@
       "accentDesc": "Used for the logo, active indicators, primary buttons, and search focus ring",
       "accentAriaLabel": "Accent color",
       "accentSaveFailed": "Failed to save accent color: {reason}",
+      "accentLockedHint": "This interface scheme uses a locked color palette; accent selection is unavailable",
       "accents": {
         "ember": "Ember",
         "glacier": "Glacier",
@@ -856,6 +871,7 @@
     "toast": {
       "copied": "Copied to clipboard",
       "pasteSent": "Paste request sent",
+      "charCount": "{count} character | {count} characters",
       "shownInFileManager": "Shown in {fileManager}",
       "pasteFailed": "Paste failed",
       "actionFailed": "Action failed",
@@ -1176,7 +1192,9 @@
     "unsupportedMode": "Unsupported theme mode",
     "themeNotSaved": "Failed to save theme preference",
     "unsupportedAccent": "Unsupported accent theme",
-    "accentNotSaved": "Failed to save accent preference"
+    "accentNotSaved": "Failed to save accent preference",
+    "unsupportedScheme": "Unsupported interface scheme",
+    "schemeNotSaved": "Failed to save interface scheme"
   },
   "categoriesStore": {
     "loadFailed": "Failed to load categories"

@@ -1208,7 +1208,8 @@ async function executeAction(action) {
         throw Object.assign(new Error(t("declarative.toast.clipboardWriteUnsupported")), { code: "NOT_SUPPORTED" });
       }
       props?.onCopy?.(content);
-      showToast?.({ title: t("declarative.toast.copied"), message: content.slice(0, 64), style: "SUCCESS" });
+      // 不回显被复制的内容：插件常用复制动作输出密码、令牌等敏感值，只显示字符数
+      showToast?.({ title: t("declarative.toast.copied"), message: t("declarative.toast.charCount", { count: Array.from(content).length }, Array.from(content).length), style: "SUCCESS" });
     } else if (type === "Action.Paste") {
       const content = assertClipboardText(props?.content);
       if (electronMethods?.clipboard_hide_and_paste_text) {
@@ -1217,7 +1218,7 @@ async function executeAction(action) {
         throw Object.assign(new Error(t("declarative.toast.pasteUnsupported")), { code: "NOT_SUPPORTED" });
       }
       props?.onPaste?.(content);
-      showToast?.({ title: t("declarative.toast.pasteSent"), message: content.slice(0, 64), style: "SUCCESS" });
+      showToast?.({ title: t("declarative.toast.pasteSent"), message: t("declarative.toast.charCount", { count: Array.from(content).length }, Array.from(content).length), style: "SUCCESS" });
     } else if (type === "Action.OpenInBrowser") {
       if (props?.url) {
         if (electronMethods?.shell_open_external) {
@@ -1439,9 +1440,13 @@ useKeymap(KEYMAP_SCOPES.DECLARATIVE, {
     }
     return false;
   },
-  'Escape': () => {
+  'Escape': (e) => {
     if (actionPanelVisible.value) {
       closeActionPanel();
+      return true;
+    }
+    if (isFocusInWorkbenchField(e)) {
+      e?.target?.blur?.();
       return true;
     }
     if (listRendererRef.value?.hasSearchText?.()) {
@@ -1540,6 +1545,9 @@ useKeymap(KEYMAP_SCOPES.DECLARATIVE, {
   'Enter': (e) => {
     if (actionPanelVisible.value || !isEventForThisView(e)) return false;
     if (e.target && e.target.tagName === "TEXTAREA") {
+      return false;
+    }
+    if (isFocusInWorkbenchField(e)) {
       return false;
     }
     if (isInteractiveControlTarget(e.target, rootRef.value)) {

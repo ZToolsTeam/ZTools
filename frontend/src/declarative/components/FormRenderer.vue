@@ -133,13 +133,13 @@
         />
         <div
           v-else-if="field.type === 'Form.Description'"
-          class="px-3 py-2.5 rounded-[var(--rc-radius-md)] bg-[var(--rc-surface-subtle)] border border-[var(--rc-border)] text-xs text-[var(--rc-text-secondary)] leading-relaxed whitespace-pre-wrap break-words select-text"
+          class="decl-form-description px-3 py-2.5 rounded-[var(--rc-radius-md)] text-xs leading-relaxed whitespace-pre-wrap break-words select-text"
         >
           {{ field.props?.text }}
         </div>
 
         <!-- 6. Form.Separator 分割线 -->
-        <hr v-else-if="field.type === 'Form.Separator'" class="border-[var(--rc-border)] my-3" />
+        <hr v-else-if="field.type === 'Form.Separator'" class="border-[var(--rc-card-border)] my-3" />
 
         <!-- 字段说明（info）：输入框下方的辅助文字；有错误时让位给错误提示 -->
         <p
@@ -379,19 +379,29 @@ defineExpose({
 </script>
 
 <style scoped>
+.decl-form-description {
+  background: var(--rc-surface-subtle);
+  border: 1px solid var(--rc-card-border);
+  box-shadow: var(--rc-card-shadow);
+  color: var(--rc-text-secondary);
+}
+
 .decl-reveal-btn {
   height: 24px;
   padding: 0 8px;
   border-radius: var(--rc-radius-sm);
-  border: 1px solid var(--rc-border);
-  background: var(--rc-surface-subtle);
-  color: var(--rc-text-muted);
+  border: 1px solid var(--rc-btn-ghost-border);
+  background: var(--rc-btn-ghost-bg);
+  color: var(--rc-btn-ghost-text);
   font-size: var(--rc-fs-small);
   cursor: pointer;
+  transition: background-color var(--rc-dur-fast) ease, color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease;
 }
 
 .decl-reveal-btn:hover {
-  color: var(--rc-text-primary);
+  background: var(--rc-btn-ghost-bg-hover);
+  border-color: var(--rc-btn-ghost-border-hover);
+  color: var(--rc-btn-ghost-text);
 }
 
 .decl-form-field-action-btn {
@@ -402,26 +412,27 @@ defineExpose({
   height: 32px;
   padding: 0 12px;
   border-radius: var(--rc-radius-md);
-  border: 1px solid var(--rc-border);
-  background: var(--rc-surface-subtle);
-  color: var(--rc-text-secondary);
+  border: 1px solid var(--rc-btn-secondary-border);
+  background: var(--rc-btn-secondary-bg);
+  color: var(--rc-btn-secondary-text);
+  box-shadow: var(--rc-btn-secondary-shadow);
   font-size: var(--rc-fs-body);
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color var(--rc-dur-fast) ease, color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease;
+  transition: background-color var(--rc-dur-fast) ease, color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease, box-shadow var(--rc-dur-fast) ease;
 }
 
 .decl-form-field-action-btn:hover:not(:disabled) {
-  background: var(--rc-surface-hover);
-  color: var(--rc-text-primary);
-  border-color: var(--rc-border-highlight);
+  background: var(--rc-btn-secondary-bg-hover);
+  color: var(--rc-btn-secondary-text);
+  border-color: var(--rc-btn-secondary-border-hover);
 }
 
 .decl-form-field-action-btn:focus-visible {
-  outline: 1px solid var(--rc-accent);
-  outline-offset: 1px;
+  outline: none;
+  box-shadow: var(--rc-focus-ring);
 }
 
 .decl-form-field-action-btn:disabled {

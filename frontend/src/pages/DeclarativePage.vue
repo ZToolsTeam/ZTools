@@ -34,7 +34,12 @@
           aria-hidden="true"
         >/</span>
         <div v-if="headerPluginMeta" class="flex items-center gap-2 min-w-0">
-          <RcSquircle :glyph="resolvePluginGlyph(headerPluginMeta.pluginId || headerPluginMeta.id || targetPluginId)" :fallback-glyph="resolveKeywordGlyph(getLocalizedPluginName(headerPluginMeta))" :size="22" />
+          <RcSquircle
+            :plugin-id="headerPluginMeta.pluginId || headerPluginMeta.id || targetPluginId"
+            :glyph="resolvePluginGlyph(headerPluginMeta.pluginId || headerPluginMeta.id || targetPluginId)"
+            :fallback-glyph="resolveKeywordGlyph(getLocalizedPluginName(headerPluginMeta))"
+            :size="22"
+          />
           <span class="text-sm font-semibold text-[var(--rc-text-primary)] truncate" :title="headerPluginMeta.featureExplain || getLocalizedPluginName(headerPluginMeta)">{{ getLocalizedPluginName(headerPluginMeta) }}</span>
         </div>
         <template v-if="viewTitle">

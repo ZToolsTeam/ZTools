@@ -8,6 +8,35 @@ import type { ReferenceFileResources } from '../protocol/reference-file-resource
 import { ensureBoundsVisible } from './display-bounds.js'
 import { doubleModifierOf } from '../../contracts/hotkey-rules.js'
 import { getResolvedLocale } from '../i18n/index.js'
+import {
+  DEFAULT_ACCENT_THEME,
+  DEFAULT_THEME_SCHEME,
+  getWindowThemePalette,
+  isAccentTheme,
+  isThemeScheme,
+  normalizeAccentTheme,
+  normalizeThemeScheme,
+  WINDOW_SCHEME_PALETTES,
+  type AccentTheme,
+  type AccentThemePaletteMap,
+  type ThemeScheme,
+  type WindowThemePaletteEntry
+} from './window-theme-palettes.js'
+
+export {
+  DEFAULT_ACCENT_THEME,
+  DEFAULT_THEME_SCHEME,
+  getWindowThemePalette,
+  isAccentTheme,
+  isThemeScheme,
+  normalizeAccentTheme,
+  normalizeThemeScheme,
+  WINDOW_SCHEME_PALETTES,
+  type AccentTheme,
+  type AccentThemePaletteMap,
+  type ThemeScheme,
+  type WindowThemePaletteEntry
+}
 
 export function isWindows11OrLater(): boolean {
   if (process.platform !== 'win32') return false
@@ -60,64 +89,13 @@ export function suppressWindowsSystemMenu(
 /** Windows 原生标题栏控制按钮覆盖层全透明底色：透出渲染层标题栏背景、底部分割线与全屏弹窗遮罩 */
 export const TRANSPARENT_TITLE_BAR_OVERLAY_COLOR = '#00000000'
 
-export type AccentTheme = 'ember' | 'glacier' | 'jade' | 'iris' | 'crimson' | 'mono'
-
-const WINDOW_THEME_PALETTES: Record<AccentTheme, {
-  lightCanvas: string
-  darkCanvas: string
-  lightSymbol: string
-  darkSymbol: string
-}> = {
-  ember: {
-    lightCanvas: '#f4f3f0',
-    darkCanvas: '#0b0b0c',
-    lightSymbol: '#55555c',
-    darkSymbol: '#a0a0a8'
-  },
-  glacier: {
-    lightCanvas: '#f2f5f8',
-    darkCanvas: '#0a0d12',
-    lightSymbol: '#475569',
-    darkSymbol: '#94a3b8'
-  },
-  jade: {
-    lightCanvas: '#f1f5f3',
-    darkCanvas: '#090e0c',
-    lightSymbol: '#495a52',
-    darkSymbol: '#9ab0a5'
-  },
-  iris: {
-    lightCanvas: '#f4f3f8',
-    darkCanvas: '#0b0a10',
-    lightSymbol: '#534d69',
-    darkSymbol: '#a59fbd'
-  },
-  crimson: {
-    lightCanvas: '#f5f3f4',
-    darkCanvas: '#0c0a0b',
-    lightSymbol: '#574f53',
-    darkSymbol: '#aba0a5'
-  },
-  mono: {
-    lightCanvas: '#f4f4f5',
-    darkCanvas: '#09090b',
-    lightSymbol: '#52525b',
-    darkSymbol: '#a1a1aa'
-  }
-}
-
-export function isAccentTheme(value: unknown): value is AccentTheme {
-  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(WINDOW_THEME_PALETTES, value)
-}
-
-export function normalizeAccentTheme(value: unknown): AccentTheme {
-  return isAccentTheme(value) ? value : 'ember'
-}
-
-/** 窗口首帧底色（与 theme.css 的 --rc-canvas 一致，避免打开时闪出旧配色） */
-export function getWindowBackgroundColor(isDark: boolean, accent: AccentTheme = 'ember'): string {
-  const palette = WINDOW_THEME_PALETTES[normalizeAccentTheme(accent)]
-  return isDark ? palette.darkCanvas : palette.lightCanvas
+/** 窗口首帧底色（与当前 scheme + accent 的 --rc-canvas 一致，避免打开时闪出旧配色） */
+export function getWindowBackgroundColor(
+  isDark: boolean,
+  accent: AccentTheme = DEFAULT_ACCENT_THEME,
+  scheme: ThemeScheme = DEFAULT_THEME_SCHEME
+): string {
+  return getWindowThemePalette(isDark, accent, scheme).canvas
 }
 
 /** macOS 红绿灯（12px 高）垂直居中到自定义标题栏 */
@@ -128,9 +106,10 @@ export function getTrafficLightPosition(titleBarHeight: number): Electron.Point 
 export function getTitleBarOverlayOptions(
   isDark: boolean,
   height: number = MAIN_TITLE_BAR_HEIGHT,
-  accent: AccentTheme = 'ember'
+  accent: AccentTheme = DEFAULT_ACCENT_THEME,
+  scheme: ThemeScheme = DEFAULT_THEME_SCHEME
 ): Electron.TitleBarOverlayOptions {
-  const palette = WINDOW_THEME_PALETTES[normalizeAccentTheme(accent)]
+  const palette = getWindowThemePalette(isDark, accent, scheme)
   const resolvedHeight =
     typeof height === 'number' && Number.isFinite(height) && height > 0
       ? Math.round(height)
@@ -138,7 +117,7 @@ export function getTitleBarOverlayOptions(
   return {
     // 使用全透明底色透出 WebContents 标题栏、1px 分割线与弹窗半透明遮罩，避免右上角出现突兀色块
     color: TRANSPARENT_TITLE_BAR_OVERLAY_COLOR,
-    symbolColor: isDark ? palette.darkSymbol : palette.lightSymbol,
+    symbolColor: palette.symbol,
     height: resolvedHeight
   }
 }
@@ -152,21 +131,25 @@ export interface ThemeControllableWindow {
 export function updateWindowTheme(
   window: ThemeControllableWindow,
   isDark: boolean,
-  accent: AccentTheme = 'ember',
+  accent: AccentTheme = DEFAULT_ACCENT_THEME,
   titleBarHeight: number = MAIN_TITLE_BAR_HEIGHT,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  scheme: ThemeScheme = DEFAULT_THEME_SCHEME
 ): void {
   if (!window || window.isDestroyed()) return
-  const normalized = normalizeAccentTheme(accent)
+  const normalizedAccent = normalizeAccentTheme(accent)
+  const normalizedScheme = normalizeThemeScheme(scheme)
   if (platform === 'win32' && typeof window.setTitleBarOverlay === 'function') {
     try {
-      window.setTitleBarOverlay(getTitleBarOverlayOptions(isDark, titleBarHeight, normalized))
+      window.setTitleBarOverlay(
+        getTitleBarOverlayOptions(isDark, titleBarHeight, normalizedAccent, normalizedScheme)
+      )
     } catch (error) {
       console.warn('更新窗口标题栏覆盖层主题失败:', error)
     }
   }
   try {
-    window.setBackgroundColor(getWindowBackgroundColor(isDark, normalized))
+    window.setBackgroundColor(getWindowBackgroundColor(isDark, normalizedAccent, normalizedScheme))
   } catch (error) {
     console.warn('更新窗口背景色失败:', error)
   }
@@ -175,10 +158,11 @@ export function updateWindowTheme(
 export function updateMainWindowTheme(
   window: ThemeControllableWindow,
   isDark: boolean,
-  accent: AccentTheme = 'ember',
-  platform: NodeJS.Platform = process.platform
+  accent: AccentTheme = DEFAULT_ACCENT_THEME,
+  platform: NodeJS.Platform = process.platform,
+  scheme: ThemeScheme = DEFAULT_THEME_SCHEME
 ): void {
-  updateWindowTheme(window, isDark, accent, MAIN_TITLE_BAR_HEIGHT, platform)
+  updateWindowTheme(window, isDark, accent, MAIN_TITLE_BAR_HEIGHT, platform, scheme)
 }
 
 export interface MainWindowOptions {
@@ -190,6 +174,7 @@ export interface MainWindowOptions {
   showOnReady?: boolean
   darkMode?: boolean
   accent?: AccentTheme
+  scheme?: ThemeScheme
   initialSize?: { width: number; height: number }
   persistNormalBounds?: (bounds: Electron.Rectangle) => void
   onToggleLauncher?: (() => void) | undefined
@@ -458,6 +443,7 @@ export function createMainWindow(options: MainWindowOptions): BrowserWindow {
   const height = Math.min(maxHeight, Math.max(minHeight, Math.min(8192, options.initialSize?.height ?? 680)))
   const isDark = options.darkMode === true
   const accent = normalizeAccentTheme(options.accent)
+  const scheme = normalizeThemeScheme(options.scheme)
   const isWin = process.platform === 'win32'
   const isMac = process.platform === 'darwin'
   const hasMica = isWindows11OrLater()
@@ -470,12 +456,12 @@ export function createMainWindow(options: MainWindowOptions): BrowserWindow {
     minWidth,
     minHeight,
     show: false,
-    backgroundColor: getWindowBackgroundColor(isDark, accent),
+    backgroundColor: getWindowBackgroundColor(isDark, accent, scheme),
     autoHideMenuBar: true,
     titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
     ...(isMac ? { trafficLightPosition: getTrafficLightPosition(MAIN_TITLE_BAR_HEIGHT) } : {}),
     ...(isWin ? {
-      titleBarOverlay: getTitleBarOverlayOptions(isDark, MAIN_TITLE_BAR_HEIGHT, accent)
+      titleBarOverlay: getTitleBarOverlayOptions(isDark, MAIN_TITLE_BAR_HEIGHT, accent, scheme)
     } : {}),
     ...(hasMica ? {
       backgroundMaterial: 'mica'

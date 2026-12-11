@@ -6,6 +6,7 @@ import path from 'node:path'
 import {
   resolveNpmRunner,
   ensureSubprojectDependencies,
+  findMissingDirectDependencies,
   startCrossPlatformDev,
   getLatestSourceMtimeMs,
   shouldRebuildProject,
@@ -393,5 +394,129 @@ describe('dev-bootstrap.mjs 跨平台零门槛安装与启动引导集成与异�
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
   })
-})
 
+  describe('依赖增量补装（拉取代码后新增依赖）', () => {
+    function writeManifest(dir, manifest) {
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(manifest))
+    }
+    function installPackage(dir, name) {
+      const pkgDir = path.join(dir, 'node_modules', ...name.split('/'))
+      fs.mkdirSync(pkgDir, { recursive: true })
+      fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name }))
+    }
+
+    it('找出已声明但未安装的直接依赖（含 scope 包），忽略 optionalDependencies', () => {
+      const tmpRoot = createFakeWorkspace()
+      const dir = path.join(tmpRoot, 'electron-client')
+      try {
+        writeManifest(dir, {
+          dependencies: { '@napi-rs/canvas': '1.2.1', lodash: '4' },
+          devDependencies: { typescript: '5' },
+          optionalDependencies: { fsevents: '2' }
+        })
+        installPackage(dir, 'lodash')
+        installPackage(dir, 'typescript')
+        assert.deepEqual(findMissingDirectDependencies(dir), ['@napi-rs/canvas'])
+        installPackage(dir, '@napi-rs/canvas')
+        assert.deepEqual(findMissingDirectDependencies(dir), [])
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true })
+      }
+    })
+
+    it('没有任何依赖字段时返回空数组；package.json 损坏时返回 null 而不是抛错', () => {
+      const tmpRoot = createFakeWorkspace()
+      const dir = path.join(tmpRoot, 'frontend')
+      const originalWarn = console.warn
+      try {
+        assert.deepEqual(findMissingDirectDependencies(dir), [])
+        fs.writeFileSync(path.join(dir, 'package.json'), '{ broken')
+        const warnings = []
+        console.warn = (msg) => warnings.push(msg)
+        assert.equal(findMissingDirectDependencies(dir), null)
+        assert.equal(warnings.length, 1)
+      } finally {
+        console.warn = originalWarn
+        fs.rmSync(tmpRoot, { recursive: true, force: true })
+      }
+    })
+
+    it('已安装过但缺新依赖时只对该子工程补装一次，不删除 package-lock.json', () => {
+      const tmpRoot = createFakeWorkspace()
+      populateInstalledProbes(tmpRoot)
+      const clientDir = path.join(tmpRoot, 'electron-client')
+      writeManifest(clientDir, { dependencies: { '@napi-rs/canvas': '1.2.1' } })
+      fs.writeFileSync(path.join(clientDir, 'package-lock.json'), '{"lockfileVersion":3}')
+      const calls = []
+      try {
+        const res = ensureSubprojectDependencies({
+          rootDir: tmpRoot,
+          platform: 'darwin',
+          env: {},
+          log: () => {},
+          runner: (cmd, args, opts) => {
+            calls.push({ args, cwd: opts.cwd })
+            return { status: 0 }
+          }
+        })
+        assert.deepEqual(res.installed, ['electron-client'])
+        const installCalls = calls.filter((c) => c.args.includes('install'))
+        assert.equal(installCalls.length, 1)
+        assert.equal(installCalls[0].cwd, clientDir)
+        assert.ok(fs.existsSync(path.join(clientDir, 'package-lock.json')))
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true })
+      }
+    })
+
+    it('依赖齐全时不触发任何 npm install', () => {
+      const tmpRoot = createFakeWorkspace()
+      populateInstalledProbes(tmpRoot)
+      const clientDir = path.join(tmpRoot, 'electron-client')
+      writeManifest(clientDir, { devDependencies: { typescript: '5' } })
+      installPackage(clientDir, 'typescript')
+      const calls = []
+      try {
+        const res = ensureSubprojectDependencies({
+          rootDir: tmpRoot,
+          platform: 'darwin',
+          env: {},
+          log: () => {},
+          runner: (cmd, args) => {
+            calls.push(args)
+            return { status: 0 }
+          }
+        })
+        assert.deepEqual(res.installed, [])
+        assert.equal(calls.filter((a) => a.includes('install')).length, 0)
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true })
+      }
+    })
+
+    it('补装失败时明确抛错并列出缺失依赖，且不清理 package-lock.json 或 node_modules', () => {
+      const tmpRoot = createFakeWorkspace()
+      populateInstalledProbes(tmpRoot)
+      const clientDir = path.join(tmpRoot, 'electron-client')
+      writeManifest(clientDir, { dependencies: { '@napi-rs/canvas': '1.2.1' } })
+      fs.writeFileSync(path.join(clientDir, 'package-lock.json'), '{"lockfileVersion":3}')
+      try {
+        assert.throws(
+          () =>
+            ensureSubprojectDependencies({
+              rootDir: tmpRoot,
+              platform: 'darwin',
+              env: {},
+              log: () => {},
+              runner: () => ({ status: 1 })
+            }),
+          /electron-client 补装依赖失败（退出码 1），缺少：@napi-rs\/canvas/
+        )
+        assert.ok(fs.existsSync(path.join(clientDir, 'package-lock.json')))
+        assert.ok(fs.existsSync(path.join(clientDir, 'node_modules', 'typescript', 'bin', 'tsc')))
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true })
+      }
+    })
+  })
+})

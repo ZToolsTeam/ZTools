@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { listSystemVolumes, type VolumeDependencies } from '../../src/main/services/volume-service.js'
+import { listSystemVolumes, parseMacNobrowseMounts, parseMacVolumes, type VolumeDependencies } from '../../src/main/services/volume-service.js'
 
 function macDeps(failing = ''): VolumeDependencies {
   return {
@@ -27,6 +27,72 @@ test('挂载卷：macOS过滤 /System/Volumes/* 与快照，保留真实用户�
   assert.equal(result.volumes.find(v => v.path === '/Volumes/工作盘')?.capacityGroup, 'disk3')
   assert.equal(result.volumes.find(v => v.path === '/Volumes/外置盘')?.capacityGroup, 'disk7')
   assert.equal(result.volumes[0]?.totalBytes, 102400)
+})
+// 取自真机 diskutil list -plist 的结构：/Volumes/Recovery 与系统盘同容器、OSInternal=false，只能靠 nobrowse 或卷名识别
+const realMacDiskList = { AllDisksAndPartitions: [
+  { Content: 'Apple_APFS_Container', DeviceIdentifier: 'disk1', OSInternal: true, APFSVolumes: [
+    { MountPoint: '/System/Volumes/iSCPreboot', VolumeName: 'iSCPreboot', OSInternal: true }
+  ] },
+  { Content: 'Apple_APFS_Container', DeviceIdentifier: 'disk3', OSInternal: false, APFSVolumes: [
+    { VolumeName: 'Macintosh HD', OSInternal: false, MountedSnapshots: [{ SnapshotMountPoint: '/' }] },
+    { MountPoint: '/System/Volumes/Preboot', VolumeName: 'Preboot', OSInternal: false },
+    { MountPoint: '/Volumes/Recovery', VolumeName: 'Recovery', OSInternal: false },
+    { MountPoint: '/System/Volumes/Data', VolumeName: 'Data', OSInternal: false }
+  ] },
+  { Content: 'Apple_APFS_Container', DeviceIdentifier: 'disk9', APFSVolumes: [
+    { MountPoint: '/Volumes/Backup (2024) on disk', VolumeName: 'Backup (2024) on disk' },
+    { MountPoint: '/Volumes/Hidden Helper', VolumeName: 'Hidden Helper' },
+    { MountPoint: '/Volumes/Internal', VolumeName: 'Internal', OSInternal: true }
+  ] }
+] }
+const realMountTable = [
+  '/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)',
+  'devfs on /dev (devfs, local, nobrowse)',
+  '/dev/disk3s2 on /System/Volumes/Preboot (apfs, local, journaled, nobrowse)',
+  '/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)',
+  '/dev/disk3s3 on /Volumes/Recovery (apfs, local, journaled, nobrowse)',
+  '/dev/disk9s1 on /Volumes/Backup (2024) on disk (apfs, local, nodev, nosuid, journaled, noowners)',
+  '/dev/disk9s2 on /Volumes/Hidden Helper (hfs, local, nobrowse)',
+  ''
+].join('\n')
+test('挂载卷：macOS 按 nobrowse 标志排除 /Volumes/Recovery 等系统卷，保留含空格括号的用户卷', async () => {
+  const hidden = parseMacNobrowseMounts(realMountTable)
+  assert.equal(hidden.has('/Volumes/Recovery'), true)
+  assert.equal(hidden.has('/Volumes/Hidden Helper'), true)
+  assert.equal(hidden.has('/Volumes/Backup (2024) on disk'), false)
+  assert.equal(hidden.has('/'), false)
+  const calls: string[] = []
+  const result = await listSystemVolumes('darwin', {
+    async run(file) {
+      calls.push(file)
+      if (file.endsWith('diskutil')) return 'plist'
+      if (file === '/sbin/mount') return realMountTable
+      return JSON.stringify(realMacDiskList)
+    },
+    async statfs() { return { blocks: 100, bsize: 1024, bfree: 40, bavail: 35 } }
+  })
+  assert.ok(calls.includes('/sbin/mount'))
+  assert.deepEqual(result.volumes.map(v => v.path), ['/', '/Volumes/Backup (2024) on disk'])
+})
+test('挂载卷：mount 不可用或输出损坏时按系统卷名兜底，恢复卷仍不会被列为用户分区', async () => {
+  for (const mountOutput of [() => { throw new Error('spawn EPERM') }, () => '', () => 'garbage output without flags']) {
+    const result = await listSystemVolumes('darwin', {
+      async run(file) {
+        if (file.endsWith('diskutil')) return 'plist'
+        if (file === '/sbin/mount') return mountOutput()
+        return JSON.stringify(realMacDiskList)
+      },
+      async statfs() { return { blocks: 100, bsize: 1024, bfree: 40, bavail: 35 } }
+    })
+    // 名单兜底只排除系统角色卷名，用户自建的 Hidden Helper 无标志可判时如实保留
+    assert.deepEqual(result.volumes.map(v => v.path), ['/', '/Volumes/Backup (2024) on disk', '/Volumes/Hidden Helper'])
+  }
+  assert.throws(() => parseMacNobrowseMounts(''), /Invalid mount table format/)
+  assert.throws(() => parseMacNobrowseMounts('no mount rows here'), /Invalid mount table format/)
+  // 根卷即使出现在隐藏集合中也必须保留；OSInternal 卷一律排除
+  const parsed = parseMacVolumes(realMacDiskList, { hiddenMounts: new Set(['/']) })
+  assert.deepEqual(parsed.map(v => v.path).sort(), ['/', '/Volumes/Backup (2024) on disk', '/Volumes/Hidden Helper', '/Volumes/Recovery'])
+  assert.throws(() => parseMacVolumes({}), /Invalid mounted volume list format/)
 })
 test('挂载卷：Windows包含Z盘和目录挂载点，过滤未挂载的 EFI/恢复分区 Volume GUID', async () => {
   const result = await listSystemVolumes('win32', { ...macDeps(), run: async () => JSON.stringify([

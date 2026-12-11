@@ -327,6 +327,15 @@ import {
 } from '../services/trigger-service.js'
 import { AutostartService, initializeDefaultAutostart } from '../services/autostart-service.js'
 import { WindowService } from '../services/window-service.js'
+import {
+  DEFAULT_ACCENT_THEME,
+  DEFAULT_THEME_SCHEME,
+  isAccentTheme,
+  isThemeScheme,
+  normalizeThemeScheme,
+  type AccentTheme,
+  type ThemeScheme
+} from '../windows/main-window.js'
 import type { WindowRegistry } from '../windows/window-registry.js'
 import { PluginWindowManager } from '../windows/plugin-window-manager.js'
 import { constructWithRouterRollback, type RouterConstructionScope } from './router-construction.js'
@@ -853,7 +862,8 @@ export interface IpcRouterOptions {
   reloadMainWindow?: () => Promise<void>
   pluginState?: PluginStateService
   onDarkModeChanged?: (enabled: boolean) => void
-  onAccentChanged?: (accent: 'ember' | 'glacier' | 'jade' | 'iris' | 'crimson' | 'mono') => void
+  onAccentChanged?: (accent: AccentTheme) => void
+  onSchemeChanged?: (scheme: ThemeScheme) => void
   onLocaleChanged?: (locale: SupportedLocale) => void
   onTrayStatePossiblyChanged?: () => void
   /** 宿主关键子进程 pid（Electron 子进程、侧车、Native Host），结束进程时受保护；缺省按 app.getAppMetrics 等组装 */
@@ -892,6 +902,41 @@ export function isMissingDatabaseKeyError(
   return error instanceof ZToolsError &&
     error.code === errorCodes.databaseKeyNotFound &&
     (request?.method === 'db_get' || request?.method === 'db_get_secure')
+}
+
+export type ScreenMediaAccessStatus = ReturnType<typeof systemPreferences.getMediaAccessStatus>
+export const SCREEN_RECORDING_PERMISSION_HOST_CODE = 'SCREEN_RECORDING_PERMISSION_DENIED'
+
+/** macOS 屏幕录制权限被拒的统一错误：PERMISSION_DENIED + 细分 hostCode（插件据此展示授权引导） */
+export function screenRecordingPermissionError(): ZToolsError {
+  return new ZToolsError(errorCodes.permissionDenied, t('screenCapture.error.permissionDenied'), {
+    hostCode: SCREEN_RECORDING_PERMISSION_HOST_CODE,
+    i18nKey: 'screenCapture.error.permissionDenied',
+    public: { hostCode: SCREEN_RECORDING_PERMISSION_HOST_CODE }
+  })
+}
+
+/**
+ * 屏幕取色前的权限预检（与 screen-capture-overlay 一致）：macOS 已明确拒绝/受限时直接返回权限错误，
+ * 不再进入取色流程后被底层 “Failed to get sources.” 吞成宿主内部错误；not-determined 放行，让系统弹出授权请求。
+ */
+export function assertScreenPickPermission(platform: string, getStatus: () => ScreenMediaAccessStatus): void {
+  if (platform !== 'darwin') return
+  const status = getStatus()
+  if (status === 'denied' || status === 'restricted') throw screenRecordingPermissionError()
+}
+
+/** 取色底层抛出的非宿主错误：macOS 未授权且为捕获阶段失败时归为权限错误，否则归为屏幕捕获失败（SCREEN_ERROR），不再显示“宿主内部错误” */
+export function toScreenPickFailure(error: unknown, platform: string, getStatus: () => ScreenMediaAccessStatus): ZToolsError {
+  if (error instanceof ZToolsError) return error
+  // 只有捕获阶段的失败（desktopCapturer 取不到画面源）才可能是权限问题；其他异常（如取色窗口加载失败）保留为捕获失败并记录原因
+  const message = error instanceof Error ? error.message : String(error)
+  if (platform === 'darwin' && /failed to get sources|capture/i.test(message) && getStatus() !== 'granted') return screenRecordingPermissionError()
+  console.warn('[ScreenPick] 屏幕取色失败', error)
+  return new ZToolsError(errorCodes.screenError, t('colorPicker.error.captureFailed'), {
+    i18nKey: 'colorPicker.error.captureFailed',
+    hostCode: 'SCREEN_PICK_CAPTURE_FAILED'
+  })
 }
 
 /**
@@ -1332,9 +1377,15 @@ export class IpcRouter {
     this.#events.publishHost('system.DarkModeChange', { isDark: enabled, mode: nativeTheme.themeSource })
   }
 
-  publishAccentColorChange(accent: 'ember' | 'glacier' | 'jade' | 'iris' | 'crimson' | 'mono'): void {
+  publishAccentColorChange(accent: AccentTheme): void {
     this.#windows.updateTheme({ accent })
     this.#events.publishHost('system.AccentColorChange', { accent })
+  }
+
+  publishThemeSchemeChange(scheme: ThemeScheme): void {
+    const normalized = normalizeThemeScheme(scheme)
+    this.#windows.updateTheme({ scheme: normalized })
+    this.#events.publishHost('system.ThemeSchemeChange', { scheme: normalized })
   }
 
   publishShellShortcutsChange(rawValue: unknown): void {
@@ -1406,10 +1457,12 @@ export class IpcRouter {
       console.warn('初始化全局触发器状态失败', error)
     }
     try {
-      const persistedAccent = await services.config.get('user_settings.json', 'ui.accent', 'ember')
+      const persistedAccent = await services.config.get('user_settings.json', 'ui.accent', DEFAULT_ACCENT_THEME)
+      const persistedScheme = await services.config.get('user_settings.json', 'ui.scheme', DEFAULT_THEME_SCHEME)
       router.#windows.updateTheme({
         isDark: nativeTheme?.shouldUseDarkColors ?? false,
-        accent: persistedAccent
+        accent: persistedAccent,
+        scheme: persistedScheme
       })
     } catch (error) {
       console.warn('初始化独立窗口主题配置失败', error)
@@ -2496,15 +2549,18 @@ export class IpcRouter {
         if (
           input.file === 'user_settings.json' &&
           input.path === 'ui.accent' &&
-          (input.value === 'ember' ||
-            input.value === 'glacier' ||
-            input.value === 'jade' ||
-            input.value === 'iris' ||
-            input.value === 'crimson' ||
-            input.value === 'mono')
+          isAccentTheme(input.value)
         ) {
           options.onAccentChanged?.(input.value)
           this.publishAccentColorChange(input.value)
+        }
+        if (
+          input.file === 'user_settings.json' &&
+          input.path === 'ui.scheme' &&
+          isThemeScheme(input.value)
+        ) {
+          options.onSchemeChanged?.(input.value)
+          this.publishThemeSchemeChange(input.value)
         }
         if (input.file === 'user_settings.json' && input.path === 'hotkey.shell') {
           this.publishShellShortcutsChange(input.value)
@@ -3485,6 +3541,8 @@ export class IpcRouter {
         if (!sharedColorPicker) {
           throw new ZToolsError(errorCodes.notSupported, t('colorPicker.error.unsupported'))
         }
+        const screenPermission = () => systemPreferences.getMediaAccessStatus('screen')
+        assertScreenPickPermission(process.platform, screenPermission)
         const input = (params || {}) as { restoreWindow?: boolean }
         const restoreWindow = input.restoreWindow !== false
         const restore = hideOverlayCallerWindow(caller)
@@ -3492,7 +3550,9 @@ export class IpcRouter {
           await new Promise(resolve => setTimeout(resolve, 160))
         }
         try {
-          const picked = await sharedColorPicker.pick(signal)
+          const picked = await sharedColorPicker.pick(signal).catch((error: unknown) => {
+            throw toScreenPickFailure(error, process.platform, screenPermission)
+          })
           if (!picked) {
             return { ok: false, canceled: true }
           }

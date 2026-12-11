@@ -115,6 +115,10 @@ export interface ToolProgressEvent {
   readonly includeSystemAudio?: boolean
   /** 录制会话当前生效的麦克风开关 */
   readonly includeMicrophone?: boolean
+  /** 仅在请求开启光标特效时出现：特效是否实际生效 */
+  readonly cursorEffectsActive?: boolean
+  /** 光标特效未生效时的稳定错误码 */
+  readonly cursorEffectsError?: string
   readonly timestamp: number
 }
 

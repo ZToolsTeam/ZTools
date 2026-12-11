@@ -96,15 +96,16 @@ function onInput(e) {
   height: 32px;
   padding: 0 10px;
   border-radius: var(--rc-radius-md);
-  border: 1px solid var(--rc-border);
-  /* 与 RcSelect 选择框同规格：同底色、同边框、圆角 md、聚焦 --rc-focus-ring */
+  border: 1px solid var(--rc-border-highlight);
+  /* 与 RcSelect 选择框同规格：圆角 md、聚焦 --rc-focus-ring，高对比度下轮廓鲜明 */
   background: var(--rc-surface);
   color: var(--rc-text-primary);
+  box-shadow: var(--rc-card-shadow);
   font-family: var(--rc-font-sans);
   font-size: var(--rc-fs-body);
   line-height: 20px;
   outline: none;
-  transition: border-color var(--rc-dur-fast) ease, box-shadow var(--rc-dur-fast) ease;
+  transition: border-color var(--rc-dur-fast) ease, box-shadow var(--rc-dur-fast) ease, background-color var(--rc-dur-fast) ease;
 }
 
 .decl-input-wrap.has-trailing .decl-input {
@@ -116,7 +117,7 @@ function onInput(e) {
 }
 
 .decl-input:hover {
-  border-color: var(--rc-border-highlight);
+  border-color: var(--rc-btn-secondary-border-hover);
 }
 
 .decl-input:focus {

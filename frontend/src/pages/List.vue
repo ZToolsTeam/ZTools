@@ -430,7 +430,8 @@ const toggleFavorite = async (pluginId) => {
     const wasFavorite = pluginsStore.isFavorite(id)
     await pluginsStore.toggleFavorite(id)
     toastSuccess(wasFavorite ? t('market.favoriteRemoved') : t('market.favoriteAdded'))
-    if (category.value === 'favorites') await load()
+    // 收藏变化后立即按统一优先级重排当前列表（内存查询 < 10ms，无需等待）
+    await load()
   } catch (e) {
     if (!onAuthRequired(e)) {
       console.error('toggleFavorite error:', e)

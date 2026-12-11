@@ -86,7 +86,7 @@ import { useAppI18n, getCurrentLocale } from '@/i18n'
 import { getLocalizedPluginName, getLocalizedCategoryNames, getLocalizedPluginField } from '@/utils/pluginI18n'
 
 const { t } = useAppI18n()
-const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed } = usePluginIcon(() => props.plugin)
+const { pluginId, pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed } = usePluginIcon(() => props.plugin)
 const pluginName = computed(() => getLocalizedPluginName(props.plugin))
 const resolvedRevokedReason = computed(() => props.revokedReason || getLocalizedPluginField(props.plugin, 'revokedReason') || '')
 
@@ -144,6 +144,7 @@ const rating = computed(() => {
     <div class="header-top">
       <!-- 插件图标：官方插件用品牌线性图形，第三方插件用自带图标 -->
       <RcSquircle
+        :plugin-id="pluginId"
         :glyph="pluginGlyph"
         :fallback-glyph="fallbackGlyph"
         :src="displayIconUrl && !iconFailed ? displayIconUrl : ''"

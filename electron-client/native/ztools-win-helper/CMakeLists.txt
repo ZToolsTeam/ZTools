@@ -17,6 +17,8 @@ add_executable(ztools-win-helper
   icon_handler.hpp
   window_target_handler.hpp
   screen_capture_handler.hpp
+  mouse_click_counter.hpp
+  mouse_track_handler.hpp
 )
 
 target_include_directories(ztools-win-helper PRIVATE
@@ -57,4 +59,11 @@ if(MSVC)
   set_target_properties(ztools-win-helper PROPERTIES
     LINK_FLAGS_RELEASE "/LTCG /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /guard:cf /DEBUG:NONE"
   )
+endif()
+
+# 可选单测（默认关闭，不影响正式构建）：cmake -DZTOOLS_WIN_HELPER_BUILD_TESTS=ON
+option(ZTOOLS_WIN_HELPER_BUILD_TESTS "Build ztools-win-helper unit tests" OFF)
+if(ZTOOLS_WIN_HELPER_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
 endif()

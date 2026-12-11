@@ -68,7 +68,36 @@ export function runNpm(args, cwd, { env = process.env, platform = process.platfo
 }
 
 /**
- * 检查子目录依赖是否已安装，若缺失则自动执行 npm install
+ * 列出 package.json 中声明、但 node_modules 里没有安装的直接依赖（dependencies + devDependencies）。
+ * 用于发现「拉取代码后新增了依赖」的情况；optionalDependencies 允许按平台缺失，不参与判断。
+ * package.json 无法解析时返回 null，由调用方按原有逻辑处理。
+ */
+export function findMissingDirectDependencies(projectDir) {
+  let manifest
+  try {
+    manifest = JSON.parse(fs.readFileSync(path.join(projectDir, 'package.json'), 'utf8'))
+  } catch (error) {
+    console.warn(`[bootstrap] 无法解析 ${path.join(projectDir, 'package.json')}：${error.message}`)
+    return null
+  }
+  const optional = new Set(Object.keys(manifest?.optionalDependencies ?? {}))
+  const declared = new Set([
+    ...Object.keys(manifest?.dependencies ?? {}),
+    ...Object.keys(manifest?.devDependencies ?? {})
+  ])
+  const missing = []
+  for (const name of declared) {
+    if (optional.has(name)) continue
+    if (!fs.existsSync(path.join(projectDir, 'node_modules', ...name.split('/'), 'package.json'))) {
+      missing.push(name)
+    }
+  }
+  return missing.sort()
+}
+
+/**
+ * 检查子目录依赖是否已安装，若缺失则自动执行 npm install；
+ * 已安装过但缺少新增的直接依赖时（例如拉取代码后 package.json 新增了依赖）自动补装。
  */
 export function ensureSubprojectDependencies({
   rootDir = ROOT_DIR,
@@ -93,7 +122,21 @@ export function ensureSubprojectDependencies({
   const installed = []
   for (const sub of subprojects) {
     if (!fs.existsSync(path.join(sub.dir, 'package.json'))) continue
-    if (!fs.existsSync(sub.probe)) {
+    if (fs.existsSync(sub.probe)) {
+      const missing = findMissingDirectDependencies(sub.dir)
+      if (missing && missing.length > 0) {
+        log(`📦 [bootstrap] ${sub.name} 缺少依赖 ${missing.join(', ')}，正在执行 npm install 补齐...`)
+        const code = runNpm(
+          ['install', '--legacy-peer-deps', '--no-audit', '--no-fund', '--workspaces=false'],
+          sub.dir,
+          { env, platform, runner }
+        )
+        if (code !== 0) {
+          throw new Error(`${sub.name} 补装依赖失败（退出码 ${code}），缺少：${missing.join(', ')}`)
+        }
+        installed.push(sub.name)
+      }
+    } else {
       log(`📦 [bootstrap] 检测到 ${sub.name} 尚未安装依赖，正在自动执行 npm install...`)
       let code = runNpm(
         ['install', '--legacy-peer-deps', '--no-audit', '--no-fund', '--workspaces=false'],

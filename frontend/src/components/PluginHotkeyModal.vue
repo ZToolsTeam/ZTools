@@ -532,6 +532,7 @@ defineExpose({ show, hide, updateMap, configuredCount })
         <!-- 与主页卡片同一套图标：官方插件用品牌图形，其它插件用自带图标，都没有时按名称挑同风格图形 -->
         <div class="plugin-icon-wrap">
           <RcSquircle
+            :plugin-id="target.pluginId || target.id"
             :glyph="resolvePluginGlyph(target.id)"
             :fallback-glyph="resolveKeywordGlyph(target.name)"
             :src="getPluginIcon(target)"

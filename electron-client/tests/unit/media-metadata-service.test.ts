@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { crc32 } from 'node:zlib'
 import { mediaFixtures } from '../helpers/media-fixtures.js'
 import { MediaMetadataService } from '../../src/main/services/media-metadata-service.js'
-import { readMediaTags, runExifTool, tagValue } from '../../src/main/services/media-metadata-engine.js'
+import { exifToolFatalLines, readMediaTags, runExifTool, tagValue } from '../../src/main/services/media-metadata-engine.js'
 import { validateMediaMetadataParams } from '../../src/contracts/media-metadata.js'
 import { validateOfficeParams } from '../../src/contracts/office-document.js'
 import type { CallerIdentity } from '../../src/contracts/capabilities.js'
@@ -138,5 +138,43 @@ test('JPEG 的 Adobe RGB 和互操作色彩声明不能被当作隐私删除', a
     const f = fixture(); f.setBytes(await fs.readFile(file)); await f.clean('metadata')
     const after = await tagsFor(f.output()); assert.equal(tagValue(after, 'ColorSpace'), 2); assert.equal(tagValue(after, 'InteropIndex'), 'R03')
     assert.equal(tagValue(after, 'Make'), undefined); assert.equal(tagValue(after, 'GPSLatitude'), undefined)
+  } finally { await fs.rm(root, { recursive: true, force: true }) }
+})
+
+test('EXIF/XMP/IPTC 模式：无 Orientation 的 JPEG 与无任何元数据的 PNG/截图均能正常清理，不新增方向', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-media-noorient-'))
+  try {
+    const jpg = path.join(root, 'no-orientation.jpg'); await fs.writeFile(jpg, Buffer.from(mediaFixtures.jpg, 'base64'))
+    await runExifTool(['-overwrite_original', '-Orientation=', jpg], signal())
+    const png = path.join(root, 'plain.png'); await fs.writeFile(png, Buffer.from(mediaFixtures.png, 'base64'))
+    await runExifTool(['-overwrite_original', '-all=', png], signal())
+    for (const [ext, file] of [['jpg', jpg], ['png', png]] as const) {
+      const bytes = await fs.readFile(file), before = await tagsFor(bytes)
+      assert.equal(tagValue(before, 'Orientation'), undefined)
+      for (const mode of ['metadata', 'location'] as const) {
+        const f = fixture(ext); f.setBytes(bytes)
+        assert.equal((await f.clean(mode)).status, 'committed'); assert.equal(f.writes(), 1)
+        const after = await tagsFor(f.output())
+        assert.equal(tagValue(after, 'Orientation'), undefined)
+        assert.equal(tagValue(after, 'ImageDataHash'), tagValue(before, 'ImageDataHash'))
+        assert.equal(tagValue(after, 'Make'), mode === 'location' ? tagValue(before, 'Make') : undefined); assert.equal(tagValue(after, 'GPSLatitude'), undefined)
+      }
+    }
+  } finally { await fs.rm(root, { recursive: true, force: true }) }
+})
+test('ExifTool 警告与错误区分：仅警告且退出码 0 的写入放行，Error 行与非零退出码仍失败', async () => {
+  assert.deepEqual(exifToolFatalLines('Warning: No writable tags set from /a.png\n'), [])
+  assert.deepEqual(exifToolFatalLines('Warning: x\r\nError: File not found - /a.png'), ['Error: File not found - /a.png'])
+  assert.deepEqual(exifToolFatalLines('   \n'), [])
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-media-warn-'))
+  try {
+    const png = path.join(root, 'plain.png'); await fs.writeFile(png, Buffer.from(mediaFixtures.png, 'base64'))
+    await runExifTool(['-overwrite_original', '-all=', png], signal())
+    // 默认严格：只有警告也拒绝（读取等未做二次校验的调用保持原语义）
+    const warnArgs = ['-overwrite_original', '-tagsFromFile', '@', '-Orientation', png]
+    await assert.rejects(runExifTool(warnArgs, signal()), /No writable tags set/)
+    await runExifTool(warnArgs, signal(), { allowWarnings: true })
+    // 文件不存在：退出码非零，放行警告也必须失败
+    await assert.rejects(runExifTool(['-overwrite_original', '-EXIF:all=', path.join(root, 'missing.png')], signal(), { allowWarnings: true }), /not found|Command failed/i)
   } finally { await fs.rm(root, { recursive: true, force: true }) }
 })

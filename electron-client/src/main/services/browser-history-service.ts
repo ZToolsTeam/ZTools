@@ -55,9 +55,9 @@ const DEFAULT_MAX_DATABASE_BYTES = 1024 * 1024 * 1024
 const DEFAULT_PER_SOURCE_ROW_LIMIT = 4000
 /** 最大允许发现的 Profile 数量 */
 const MAX_PROFILES = 256
-/** Safari 完全磁盘访问指引文案 */
-export const MACOS_SAFARI_FDA_GUIDANCE =
-  'System Settings > Privacy & Security > Full Disk Access: enable ZTools and reopen the app to read Safari history.'
+/** macOS 完全磁盘访问指引文案（Safari 与受“App 数据”保护的 Chrome 等浏览器目录都需要） */
+export const MACOS_FDA_GUIDANCE =
+  'System Settings > Privacy & Security > Full Disk Access: enable ZTools and reopen the app to read browser history.'
 
 export function defaultBrowserHistoryEnvironment(): BrowserHistoryEnvironment {
   const home = os.homedir()
@@ -127,11 +127,14 @@ function classifyHistoryError(
   const lowerMsg = rawMessage.toLowerCase()
 
   if (errCode === 'EACCES' || errCode === 'EPERM' || lowerMsg.includes('operation not permitted') || lowerMsg.includes('permission denied')) {
-    if (browser === 'safari' && platform === 'darwin') {
+    // macOS 上 Safari 目录与其他 App 的数据目录（Chrome、Edge 等）都受 TCC 保护，被拒时同样需要完全磁盘访问权限
+    if (platform === 'darwin') {
       return {
         code: 'FULL_DISK_ACCESS_REQUIRED',
-        message: 'Safari history requires Full Disk Access permission on macOS.',
-        guidance: MACOS_SAFARI_FDA_GUIDANCE
+        message: browser === 'safari'
+          ? 'Safari history requires Full Disk Access permission on macOS.'
+          : 'Reading this browser history requires Full Disk Access permission on macOS.',
+        guidance: MACOS_FDA_GUIDANCE
       }
     }
     return {

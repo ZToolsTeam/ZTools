@@ -1,6 +1,7 @@
 import type { CallerIdentity } from '../../../../contracts/capabilities.js'
 import { TOOL_RUNTIME_ERROR_CODES } from '../../../../contracts/tool-runtime/common.js'
 import {
+  MEDIA_CAPTURE_CURSOR_EFFECTS_EXTENSION,
   MEDIA_DOMAIN_ID,
   MEDIA_PRIMITIVE_IDS,
   type MediaCapturePauseResumeResponse,
@@ -233,7 +234,8 @@ export function createMediaDomainRegistration(
         includeMicrophone: validated.includeMicrophone === true,
         showCursor: validated.showCursor !== false,
         ...(validated.region !== undefined ? { region: validated.region } : {}),
-        ...(validated.controls !== undefined ? { controls: validated.controls } : {})
+        ...(validated.controls !== undefined ? { controls: validated.controls } : {}),
+        ...(validated.cursorEffects !== undefined ? { cursorEffects: validated.cursorEffects } : {})
       },
       caller,
       auth,
@@ -321,7 +323,12 @@ export function createMediaDomainRegistration(
     getOptionalExtensions: (primitiveId) => {
       const prim = assertMediaPrimitive(primitiveId)
       if (prim === MEDIA_PRIMITIVE_IDS.capture) {
-        return isDesktopSupported ? ['interactive', 'pause'] : []
+        if (!isDesktopSupported) return []
+        const extensions = ['interactive', 'pause']
+        if (captureManager.supportsCursorEffects()) {
+          extensions.push(MEDIA_CAPTURE_CURSOR_EFFECTS_EXTENSION)
+        }
+        return extensions
       }
       return driver.getOptionalExtensions?.(prim) ?? []
     },

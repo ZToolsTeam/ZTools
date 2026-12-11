@@ -35,10 +35,14 @@ import {
   acceleratorToRecorderKeyPayload,
   configureSessionSecurity,
   createMainWindow,
+  DEFAULT_ACCENT_THEME,
+  DEFAULT_THEME_SCHEME,
   dispatchRecorderKeyToWebContents,
   normalizeAccentTheme,
+  normalizeThemeScheme,
   updateMainWindowTheme,
-  type AccentTheme
+  type AccentTheme,
+  type ThemeScheme
 } from './windows/main-window.js'
 import { loadApplicationIcon, loadTrayIcon } from './windows/application-icon.js'
 import {
@@ -307,12 +311,14 @@ function activeWebRoot(): string {
   return webResources?.root ?? webRoot
 }
 
-let currentAccent: AccentTheme = 'ember'
+let currentAccent: AccentTheme = DEFAULT_ACCENT_THEME
+let currentScheme: ThemeScheme = DEFAULT_THEME_SCHEME
 
 function applyDarkMode(enabled: boolean): void {
+  launcher?.updateTheme({ isDark: enabled, accent: currentAccent, scheme: currentScheme })
   const window = mainWindow
   if (!window || window.isDestroyed()) return
-  updateMainWindowTheme(window, enabled, currentAccent)
+  updateMainWindowTheme(window, enabled, currentAccent, process.platform, currentScheme)
   void window.webContents.executeJavaScript(
     `document.documentElement.classList.toggle('dark', ${enabled ? 'true' : 'false'})`
   ).catch(() => undefined)
@@ -320,11 +326,23 @@ function applyDarkMode(enabled: boolean): void {
 
 function applyAccentTheme(accent: AccentTheme): void {
   currentAccent = normalizeAccentTheme(accent)
+  launcher?.updateTheme({ isDark: nativeTheme.shouldUseDarkColors, accent: currentAccent, scheme: currentScheme })
   const window = mainWindow
   if (!window || window.isDestroyed()) return
-  updateMainWindowTheme(window, nativeTheme.shouldUseDarkColors, currentAccent)
+  updateMainWindowTheme(window, nativeTheme.shouldUseDarkColors, currentAccent, process.platform, currentScheme)
   void window.webContents.executeJavaScript(
     `document.documentElement.dataset.accent = ${JSON.stringify(currentAccent)}`
+  ).catch(() => undefined)
+}
+
+function applyThemeScheme(scheme: ThemeScheme): void {
+  currentScheme = normalizeThemeScheme(scheme)
+  launcher?.updateTheme({ isDark: nativeTheme.shouldUseDarkColors, accent: currentAccent, scheme: currentScheme })
+  const window = mainWindow
+  if (!window || window.isDestroyed()) return
+  updateMainWindowTheme(window, nativeTheme.shouldUseDarkColors, currentAccent, process.platform, currentScheme)
+  void window.webContents.executeJavaScript(
+    `document.documentElement.dataset.scheme = ${JSON.stringify(currentScheme)}`
   ).catch(() => undefined)
 }
 
@@ -738,7 +756,7 @@ function createMainWindowInstance(): BrowserWindow {
     icon: mainApplicationIcon, webRoot: activeWebRoot(), registry,
     ...(devRuntimeOptions.isDevIsolated ? { title: 'ZTools [DEV]' } : {}),
     // 冷启动由就绪后的唤醒目标决定显示；重开窗口才使用自动显示。
-    showOnReady: launchIntentReady, darkMode: nativeTheme.shouldUseDarkColors, accent: currentAccent,
+    showOnReady: launchIntentReady, darkMode: nativeTheme.shouldUseDarkColors, accent: currentAccent, scheme: currentScheme,
     ...(initialMainWindowSize ? { initialSize: initialMainWindowSize } : {}),
     persistNormalBounds: bounds => { void services?.config.setMainWindowSize(bounds.width, bounds.height).catch(error => console.warn('保存主窗口尺寸失败', error)) },
     isRecorderCaptureActive: () => router?.isRecorderCaptureActive() ?? false,
@@ -751,10 +769,10 @@ function createMainWindowInstance(): BrowserWindow {
     }
   })
   mainWindow = window
-  updateMainWindowTheme(window, nativeTheme.shouldUseDarkColors, currentAccent)
+  updateMainWindowTheme(window, nativeTheme.shouldUseDarkColors, currentAccent, process.platform, currentScheme)
   window.once('ready-to-show', () => {
     if (!window.isDestroyed()) {
-      updateMainWindowTheme(window, nativeTheme.shouldUseDarkColors, currentAccent)
+      updateMainWindowTheme(window, nativeTheme.shouldUseDarkColors, currentAccent, process.platform, currentScheme)
     }
   })
   window.webContents.on('did-finish-load', () => {
@@ -1295,15 +1313,18 @@ if (!app.requestSingleInstanceLock()) {
       console.warn('[Bootstrap] SidecarManager startAll error:', err)
     })
     let persistedTheme = ''
-    let persistedAccent: unknown = 'ember'
+    let persistedAccent: unknown = DEFAULT_ACCENT_THEME
+    let persistedScheme: unknown = DEFAULT_THEME_SCHEME
     try {
       persistedTheme = await createdServices.config.get('user_settings.json', 'ui.theme', '')
-      persistedAccent = await createdServices.config.get('user_settings.json', 'ui.accent', 'ember')
+      persistedAccent = await createdServices.config.get('user_settings.json', 'ui.accent', DEFAULT_ACCENT_THEME)
+      persistedScheme = await createdServices.config.get('user_settings.json', 'ui.scheme', DEFAULT_THEME_SCHEME)
       await createdServices.config.get('user_settings.json', 'ui.wake_preference', 'launcher').catch(() => 'launcher')
     } catch (error) {
       console.warn('读取主题设置失败，将跟随系统:', error)
     }
     currentAccent = normalizeAccentTheme(persistedAccent)
+    currentScheme = normalizeThemeScheme(persistedScheme)
     nativeTheme.themeSource = persistedTheme === 'dark' || persistedTheme === 'light'
       ? persistedTheme
       : 'system'
@@ -1353,7 +1374,7 @@ if (!app.requestSingleInstanceLock()) {
       ...(devRuntimeOptions.devCommonLibsPublicKeysPath
         ? { devCommonLibsPublicKeysPath: devRuntimeOptions.devCommonLibsPublicKeysPath }
         : {}),
-      pluginState, onDarkModeChanged: applyDarkMode, onAccentChanged: applyAccentTheme,
+      pluginState, onDarkModeChanged: applyDarkMode, onAccentChanged: applyAccentTheme, onSchemeChanged: applyThemeScheme,
       onLocaleChanged: () => {
         syncTrayState()
         refreshMacosApplicationMenu()
@@ -1458,6 +1479,9 @@ if (!app.requestSingleInstanceLock()) {
       launcher = new LauncherController({
         icon: mainApplicationIcon,
         registry,
+        darkMode: nativeTheme.shouldUseDarkColors,
+        accent: currentAccent,
+        scheme: currentScheme,
         isAuthorizedCaller: ({ senderId }) => {
           const mainId = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : undefined
           const launcherId = launcher?.webContentsId

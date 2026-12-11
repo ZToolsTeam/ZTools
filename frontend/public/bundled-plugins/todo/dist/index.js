@@ -290,14 +290,17 @@ export default function TodoCommand() {
             return;
         adding.current = true;
         try {
+            const currentTodayKey = formatLocalDateKey();
+            const effectiveDueDate = parsed.dueDate ?? (filter === "today" ? currentTodayKey : undefined);
             const item = createTodo(parsed.title, parsed.priority, {
                 tags: parsed.tags,
-                dueDate: parsed.dueDate
+                dueDate: effectiveDueDate
             });
             if (await commit(current => [item, ...current])) {
                 setSearchText("");
-                if (filter === "completed")
+                if (filter === "completed" || (filter === "today" && item.dueDate && item.dueDate > currentTodayKey)) {
                     setFilter("all");
+                }
                 await showToast(Toast.Style.Success, t("todoAdded"));
             }
         }
@@ -329,15 +332,18 @@ export default function TodoCommand() {
             return;
         }
         const parsed = parseQuickAddInput(initialInput);
+        const currentTodayKey = formatLocalDateKey();
+        const defaultDueDate = parsed.dueDate || (filter === "today" ? currentTodayKey : "");
         push(() => CreateTodoForm({
             initialTitle: parsed.hasSyntaxSugar ? parsed.title : initialInput.trim(),
             initialPriority: parsed.hasSyntaxSugar ? parsed.priority : "medium",
             initialTags: parsed.hasSyntaxSugar ? parsed.tags : [],
-            initialDueDate: parsed.hasSyntaxSugar ? (parsed.dueDate || "") : "",
+            initialDueDate: defaultDueDate,
             onCreated: async (newTodo) => {
                 const ok = await commit(current => [newTodo, ...current]);
-                if (ok && filter === "completed")
+                if (ok && (filter === "completed" || (filter === "today" && (!newTodo.dueDate || newTodo.dueDate > currentTodayKey)))) {
                     setFilter("all");
+                }
                 return ok;
             }
         }));

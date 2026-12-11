@@ -9,7 +9,9 @@ import { lanScanRange, normalizeLanMac, validateLanRequest, type LanInterface } 
 import { validateMethodParams } from '../../src/contracts/method-params.js'
 import { canCall, type CallerIdentity } from '../../src/contracts/capabilities.js'
 import { listLanInterfaces, probeLanPing, probeLanTcp, sendLanWake, wolPacket, MacLanNetworkProvider, type LanNetworkProvider } from '../../src/main/services/lan-network-provider.js'
-import { parseLanNeighbors, macNetworkHelperPath } from '../../src/main/services/lan-neighbor-reader.js'
+import { parseLanNeighbors, parseMacArpTable, readLanNeighbors, macNetworkHelperPath, MACOS_ARP_PATH, type NeighborCommandRunner } from '../../src/main/services/lan-neighbor-reader.js'
+import fs from 'node:fs'
+import os from 'node:os'
 import { LanNetworkService } from '../../src/main/services/lan-network-service.js'
 import { NetworkHostPluginHandler } from '../../src/main/services/host-plugins/network-host.js'
 import type { HostPluginContext } from '../../src/main/services/host-plugins/shared-utils.js'
@@ -116,4 +118,64 @@ test('Mac 旧 DLL 入口拒绝模拟扫描和模拟唤醒', { skip: process.plat
     const result = await handler.handleLanScanner(fn, { dryRun: true, simulateOffline: true }) as { success: boolean; error: string }
     assert.equal(result.success, false); assert.match(result.error, /旧接口不支持/)
   }
+})
+
+// 真实 macOS `arp -an` 输出样本：含 incomplete、省略前导零、permanent 本机条目、组播、广播、其他网卡、IPv6 形态与畸形行
+const ARP_SAMPLE = [
+  '? (192.168.1.1) at (incomplete) on en1 ifscope [ethernet]',
+  '? (192.168.1.2) at fc:12:63:1c:d4:98 on en1 ifscope [ethernet]',
+  '? (192.168.1.45) at 3c:64:cf:c:3a:e1 on en1 ifscope [ethernet]',
+  '? (192.168.1.84) at 5a:8a:2e:9:f7:5c on en1 ifscope permanent [ethernet]',
+  '? (192.168.1.255) at ff:ff:ff:ff:ff:ff on en1 ifscope [ethernet]',
+  '? (224.0.0.251) at 1:0:5e:0:0:fb on en1 ifscope permanent [ethernet]',
+  '? (10.0.0.7) at 2:11:22:33:44:57 on en0 ifscope [ethernet]',
+  '? (fe80::1%en1) at 2:11:22:33:44:58 on en1 ifscope [ethernet]',
+  'router.local (192.168.1.254) at 78:3e:a1:a:c9:30 on en1 ifscope [ethernet]',
+  '? (192.168.1.300) at 2:11:22:33:44:59 on en1 ifscope [ethernet]',
+  '? (192.168.1.9) at 2:11:22:33:44 on en1 ifscope [ethernet]',
+  '? (192.168.1.10) at zz:11:22:33:44:55 on en1 ifscope [ethernet]',
+  '? (192.168.1.11) at 0:0:0:0:0:0 on en1 ifscope [ethernet]',
+  'garbage line without structure',
+  ''
+].join('\n')
+test('系统 ARP 表解析：补齐省略的前导零，只保留本网卡 IPv4 单播邻居，忽略 incomplete/IPv6/组播/广播/畸形行', () => {
+  assert.deepEqual([...parseMacArpTable(ARP_SAMPLE, 'en1')], [
+    ['192.168.1.2', 'FC:12:63:1C:D4:98'], ['192.168.1.45', '3C:64:CF:0C:3A:E1'], ['192.168.1.84', '5A:8A:2E:09:F7:5C'], ['192.168.1.254', '78:3E:A1:0A:C9:30']
+  ])
+  assert.deepEqual([...parseMacArpTable(ARP_SAMPLE, 'en0')], [['10.0.0.7', '02:11:22:33:44:57']])
+  assert.deepEqual([...parseMacArpTable('', 'en1')], [])
+  assert.deepEqual([...parseMacArpTable('? (192.168.1.1) at (incomplete) on en1 ifscope [ethernet]\r\n', 'en1')], [])
+  assert.throws(() => parseMacArpTable('? (192.168.1.2) at 2:11:22:33:44:55 on en1\n? (192.168.1.2) at 2:11:22:33:44:56 on en1', 'en1'), /conflicting/)
+  assert.deepEqual([...parseMacArpTable('? (192.168.1.2) at 2:11:22:33:44:55 on en1\n? (192.168.1.2) at 02:11:22:33:44:55 on en1', 'en1')], [['192.168.1.2', mac]])
+  assert.throws(() => parseMacArpTable(null as unknown as string, 'en1'))
+})
+test('读取邻居 MAC：helper 失败时回退系统 ARP（固定路径与参数），两者都失败给本地化错误，取消不被吞', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-lan-helper-'))
+  const helper = path.join(dir, 'ZToolsMacNetwork'); fs.writeFileSync(helper, '')
+  const calls: Array<[string, string[]]> = []
+  const permissionReceipt = JSON.stringify({ version: 1, success: false, code: 'TOPOLOGY_PERMISSION_REQUIRED' })
+  const runner = (arp: () => Promise<{ stdout: string; stderr: string }>): NeighborCommandRunner => async (file, args) => {
+    calls.push([file, args])
+    return file === helper ? { stdout: permissionReceipt, stderr: '' } : arp()
+  }
+  try {
+    const fallback = await readLanNeighbors(helper, 'en1', signal(), runner(async () => ({ stdout: ARP_SAMPLE, stderr: '' })))
+    assert.equal(fallback.get('192.168.1.2'), 'FC:12:63:1C:D4:98'); assert.equal(fallback.size, 4)
+    assert.deepEqual(calls, [[helper, ['en1']], [MACOS_ARP_PATH, ['-an']]])
+    assert.equal(MACOS_ARP_PATH, '/usr/sbin/arp')
+    calls.length = 0
+    const ok = await readLanNeighbors(helper, 'en1', signal(), async (file, args) => { calls.push([file, args]); return { stdout: JSON.stringify({ version: 1, success: true, entries: [{ ip: '192.0.2.4', mac }] }), stderr: '' } })
+    assert.deepEqual([...ok], [['192.0.2.4', mac]]); assert.equal(calls.length, 1, 'helper 成功时不再调用 arp')
+    // helper 未构建（路径不存在）同样回退
+    assert.equal((await readLanNeighbors(path.join(dir, 'missing'), 'en1', signal(), runner(async () => ({ stdout: ARP_SAMPLE, stderr: '' })))).size, 4)
+    const warn = console.warn; console.warn = () => {}
+    try {
+      await assert.rejects(readLanNeighbors(helper, 'en1', signal(), runner(async () => { throw Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }) })), (error: unknown) => {
+        assert.ok(error instanceof Error); assert.doesNotMatch(error.message, /topology permission|ENOENT/); assert.match(error.message, /MAC/); return true
+      })
+    } finally { console.warn = warn }
+    await assert.rejects(readLanNeighbors(helper, 'en1; rm -rf /', signal(), runner(async () => ({ stdout: '', stderr: '' }))), /interface/i)
+    const abort = new AbortController()
+    await assert.rejects(readLanNeighbors(helper, 'en1', abort.signal, async () => { abort.abort(new Error('scan cancelled')); throw new Error('killed') }), /scan cancelled/)
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })

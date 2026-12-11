@@ -58,6 +58,7 @@ function usesNativeIcon(item) {
     />
     <RcSquircle
       v-else
+      :plugin-id="item.pluginId || item.id || ''"
       :glyph="resolveItemGlyph(item)"
       :fallback-glyph="resolveKeywordGlyph(item.name || item.title)"
       :src="!usesNativeIcon(item) && isImageIcon(item.icon) ? item.icon : ''"
@@ -83,12 +84,25 @@ function usesNativeIcon(item) {
   align-items: center;
   gap: 12px;
   padding: 0 14px 0 8px;
+  border: 1px solid transparent;
   border-radius: var(--rc-radius-md);
   cursor: pointer;
+  transition:
+    background-color var(--rc-dur-fast) ease,
+    border-color var(--rc-dur-fast) ease,
+    box-shadow var(--rc-dur-fast) ease;
 }
 
-.launcher-row.is-active {
-  background: var(--rc-surface-active);
+.launcher-row:hover {
+  background: var(--rc-state-hover-bg);
+  border-color: var(--rc-state-hover-border);
+}
+
+.launcher-row.is-active,
+.launcher-row.is-active:hover {
+  background: var(--rc-state-selected-bg);
+  border-color: var(--rc-state-selected-border);
+  box-shadow: var(--rc-state-selected-shadow);
 }
 
 .launcher-marker {
@@ -97,10 +111,11 @@ function usesNativeIcon(item) {
   border-radius: var(--rc-marker-radius);
   flex-shrink: 0;
   background: transparent;
+  transition: background-color var(--rc-dur-fast) ease, box-shadow var(--rc-dur-fast) ease;
 }
 
 .launcher-row.is-active .launcher-marker {
-  background: var(--rc-accent);
+  background: var(--rc-state-selected-bar);
   box-shadow: var(--rc-marker-glow);
 }
 
@@ -141,6 +156,11 @@ function usesNativeIcon(item) {
   background: transparent;
   color: var(--rc-text-primary);
   font-weight: 700;
+}
+
+.launcher-row.is-active .launcher-row-title,
+.launcher-row.is-active .launcher-row-title mark {
+  color: var(--rc-state-selected-text);
 }
 
 .launcher-row-desc {

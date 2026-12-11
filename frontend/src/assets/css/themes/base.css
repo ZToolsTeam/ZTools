@@ -1,0 +1,200 @@
+/**
+ * ZTools 主题公共底座（方案无关）：
+ * 承载圆角、字号、页面外框、动效、字体、旧变量桥接与通用微类。
+ */
+
+:root {
+  /* ===== 1. 图标线宽默认值（各方案可覆写） ===== */
+  --rc-icon-stroke-width: 1.75;
+
+  /* ===== 2. 圆角 ===== */
+  --rc-radius-xs: 4px;
+  --rc-radius-sm: 6px;
+  --rc-radius-md: 8px;
+  --rc-radius-lg: 12px;
+  --rc-radius-xl: 16px;
+  --rc-radius-full: 9999px;
+  /* 积木标记（侧边栏选中点、未读点等 6px 小方块）专用的微圆角，属于品牌图形 */
+  --rc-marker-radius: 1.7px;
+
+  /* ===== 3. 字号档位（界面只用这 8 档；不使用半像素字号） ===== */
+  --rc-fs-caption: 11px;
+  --rc-fs-small: 12px;
+  --rc-fs-body: 13px;
+  --rc-fs-emph: 14px;
+  --rc-fs-title-sm: 16px;
+  --rc-fs-title-md: 18px;
+  --rc-fs-title: 22px;
+  --rc-fs-display: 28px;
+
+  /* ===== 4. 页面外框：所有主窗口页面共用同一套内边距与最大宽度 ===== */
+  --rc-page-pad-top: 24px;
+  --rc-page-pad-x: 32px;
+  --rc-page-pad-bottom: 40px;
+  --rc-page-max-width: 1080px;
+  --rc-page-narrow-width: 720px;
+
+  /* ===== 5. 动效时长与缓动 ===== */
+  --rc-dur-fast: 0.12s;
+  --rc-dur: 0.15s;
+  --rc-dur-slow: 0.2s;
+  --rc-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* ===== 6. 字体 ===== */
+  --rc-font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --rc-font-mono: "SF Mono", "Cascadia Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  /* ===== 7. 与主题无关的固定品牌/媒体常量 ===== */
+  --rc-app-icon-background: linear-gradient(180deg, #232327, #141416);
+  --rc-app-icon-ink: #f2f2f0;
+  --rc-wechat: #07c160;
+  --rc-wechat-subtle: rgba(7, 193, 96, 0.08);
+  --rc-qr-surface: #ffffff;
+  --rc-media-overlay: rgba(0, 0, 0, 0.45);
+  --rc-media-overlay-fg: #ffffff;
+
+  /* ===== 8. 兼容旧尺度与旧变量桥接 ===== */
+  --font-family-base: var(--rc-font-sans);
+  --font-size-body-xs: 11px;
+  --font-size-body-s: 12px;
+  --font-size-body-m: 13px;
+  --font-size-body-l: 14px;
+  --font-size-h4: 16px;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --easing-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --spacing-xs: 4px;
+  --spacing-sm: 8px;
+  --spacing-md: 16px;
+  --spacing-lg: 24px;
+  --spacing-xl: 32px;
+  --radius-sm: var(--rc-radius-sm);
+  --radius-md: var(--rc-radius-md);
+  --radius-lg: var(--rc-radius-lg);
+  --radius-xl: var(--rc-radius-xl);
+  --duration-fast: 120ms;
+  --duration-standard: 200ms;
+  --easing-standard: cubic-bezier(0.2, 0, 0, 1);
+  --easing-smooth: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* 英文界面优先使用拉丁无衬线字体，避免中文字体抢占英文字符排版 */
+:root:lang(en) {
+  --rc-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", system-ui, "PingFang SC", "Microsoft YaHei UI", sans-serif;
+}
+
+/* 动态变量桥接（在根、暗色与任意方案作用域内重求值，确保旧组件同步响应） */
+:root,
+.dark,
+[data-theme='light'],
+[data-theme='dark'],
+[data-scheme] {
+  --color-gray-50: var(--rc-surface-subtle);
+  --color-gray-100: var(--rc-kbd-bg);
+  --color-gray-200: var(--rc-surface-active);
+  --color-gray-300: var(--rc-border-highlight);
+  --color-gray-400: var(--rc-text-faint);
+  --color-danger: var(--rc-error);
+  --zt-text-tertiary: var(--rc-text-faint);
+  --rc-bg-secondary: var(--rc-surface-subtle);
+  --gradient-blue-soft: var(--rc-accent-subtle);
+
+  --color-background: var(--rc-canvas);
+  --color-background-secondary: var(--rc-canvas);
+  --color-surface: var(--rc-surface);
+  --color-hover: var(--rc-surface-hover);
+  --color-text: var(--rc-text-primary);
+  --color-text-secondary: var(--rc-text-secondary);
+  --color-border: var(--rc-border);
+  --color-border-strong: var(--rc-border-highlight);
+  --color-primary: var(--rc-accent);
+  --gradient-blue: var(--rc-accent);
+  --shadow-blue: var(--rc-shadow-sm);
+
+  --zt-bg: var(--rc-canvas);
+  --zt-bg-secondary: var(--rc-canvas);
+  --zt-bg-elevated: var(--rc-surface);
+  --zt-bg-hover: var(--rc-surface-hover);
+  --zt-bg-active: var(--rc-surface-active);
+  --zt-text: var(--rc-text-primary);
+  --zt-text-secondary: var(--rc-text-secondary);
+  --zt-text-disabled: var(--rc-text-muted);
+  --zt-border: var(--rc-border);
+  --zt-primary: var(--rc-accent);
+  --zt-primary-hover: var(--rc-accent-hover);
+
+  --color-error: var(--rc-error);
+  --color-success: var(--rc-success);
+  --color-orange: var(--rc-accent);
+  --color-text-disabled: var(--rc-text-muted);
+  --shadow-sm: var(--rc-shadow-sm);
+  --shadow-lg: var(--rc-shadow-lg);
+  --shadow-xl: var(--rc-shadow-lg);
+  --color-primary-rgb: var(--rc-accent-rgb);
+  --color-orange-rgb: var(--rc-accent-rgb);
+}
+
+/* 确保实心浅底强调色（如暗色钛金灰）下 Ant Design 开关滑块保持对比度 */
+.ant-switch.ant-switch-checked .ant-switch-handle::before {
+  background-color: var(--rc-accent-contrast);
+}
+
+/* ===== 通用微类 ===== */
+.rc-hairline-border {
+  border: 1px solid var(--rc-border);
+}
+
+.rc-surface-card {
+  background: var(--rc-surface);
+  border: 1px solid var(--rc-card-border);
+  border-radius: var(--rc-radius-lg);
+  box-shadow: var(--rc-card-shadow);
+  transition: background-color var(--rc-dur) var(--rc-ease-out), border-color var(--rc-dur) var(--rc-ease-out), box-shadow var(--rc-dur) var(--rc-ease-out), transform var(--rc-dur) var(--rc-ease-out);
+}
+
+.rc-surface-card:hover {
+  background: var(--rc-card-hover-bg);
+  border-color: var(--rc-card-hover-border);
+  box-shadow: var(--rc-card-hover-shadow);
+  transform: translateY(-1px);
+}
+
+/* 键帽：系统字体渲染 ⌘ ⌥ ⇧ 更清晰；底边加深一档，形似实体按键 */
+.rc-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 20px;
+  min-width: 20px;
+  padding: 0 5px 1px;
+  font-family: var(--rc-font-sans);
+  font-size: var(--rc-fs-caption);
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0;
+  white-space: nowrap;
+  background: var(--rc-kbd-bg);
+  border: 1px solid var(--rc-kbd-border);
+  border-radius: var(--rc-radius-xs);
+  color: var(--rc-kbd-text);
+  box-shadow: inset 0 -1px 0 var(--rc-kbd-border);
+  user-select: none;
+}
+
+/* 单字符系统符号（⌘ ⌥ ⇧ ↵ …）字形偏小，单独放大 */
+.rc-kbd.is-symbol {
+  padding: 0 3px 1px;
+  font-size: var(--rc-fs-small);
+}
+
+.rc-squircle-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  background: var(--rc-surface-subtle);
+  border: 1px solid var(--rc-border);
+  color: var(--rc-text-primary);
+  flex-shrink: 0;
+}

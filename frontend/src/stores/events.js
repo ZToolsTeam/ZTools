@@ -38,6 +38,9 @@ export const useEventsStore = defineStore('events', {
             .subscribe('system.AccentColorChange')
             .catch((err) => console.warn('[EventsStore] 订阅 system.AccentColorChange 失败:', err))
           window.ztools.events
+            .subscribe('system.ThemeSchemeChange')
+            .catch((err) => console.warn('[EventsStore] 订阅 system.ThemeSchemeChange 失败:', err))
+          window.ztools.events
             .subscribe('system.LocaleChange')
             .catch((err) => console.warn('[EventsStore] 订阅 system.LocaleChange 失败:', err))
           window.ztools.events
@@ -66,6 +69,10 @@ export const useEventsStore = defineStore('events', {
           window.ztools.events.on(
             'system.AccentColorChange',
             this.handleAccentColorChange
+          )
+          window.ztools.events.on(
+            'system.ThemeSchemeChange',
+            this.handleThemeSchemeChange
           )
           window.ztools.events.on(
             'system.LocaleChange',
@@ -109,6 +116,10 @@ export const useEventsStore = defineStore('events', {
         window.ztools.events.off(
           'system.AccentColorChange',
           this.handleAccentColorChange
+        )
+        window.ztools.events.off(
+          'system.ThemeSchemeChange',
+          this.handleThemeSchemeChange
         )
         window.ztools.events.off(
           'system.LocaleChange',
@@ -173,6 +184,21 @@ export const useEventsStore = defineStore('events', {
         }
       } catch (e) {
         console.error('[EventsStore] 处理主题色变更失败:', e)
+      }
+    },
+
+    handleThemeSchemeChange(envelope) {
+      const themeStore = useThemeStore()
+      try {
+        const payload = envelope?.payload
+        const scheme = typeof payload === 'string'
+          ? payload
+          : (payload?.scheme ?? payload?.value ?? (typeof envelope === 'string' ? envelope : undefined))
+        if (typeof scheme === 'string') {
+          themeStore.handleExternalSchemeChange(scheme)
+        }
+      } catch (e) {
+        console.error('[EventsStore] 处理 UI 方案变更失败:', e)
       }
     },
 

@@ -310,6 +310,13 @@ test('P1-2 & P1-3: ztools://web/ 注入严格 CSP 安全头，index.html 消除�
   assert.ok(csp.includes("script-src 'self' 'unsafe-eval'"))
   const scriptSrcDirective = csp.split(';').map((s) => s.trim()).find((s) => s.startsWith('script-src')) ?? ''
   assert.equal(scriptSrcDirective.includes("'unsafe-inline'"), false, 'script-src 严禁包含 unsafe-inline')
+  assert.equal(scriptSrcDirective.includes('blob:'), false, 'script-src 严禁放行 blob:')
+  // 插件 Blob URL Worker（正则测试器）需要 worker-src 显式放行 blob:，且只放行 self 与 blob:
+  const workerSrcDirective = csp.split(';').map((s) => s.trim()).find((s) => s.startsWith('worker-src')) ?? ''
+  assert.equal(workerSrcDirective, "worker-src 'self' blob:")
+  const directiveNames = csp.split(';').map((s) => s.trim().split(/\s+/)[0]).filter(Boolean)
+  assert.equal(directiveNames.filter((name) => name === 'worker-src').length, 1, 'worker-src 只能声明一次')
+  assert.equal(directiveNames.includes('child-src'), false, '不通过 child-src 间接放宽 frame/worker')
   assert.ok(csp.includes("object-src 'none'"))
   assert.ok(csp.includes("frame-ancestors 'none'"))
   assert.equal(headers.get('X-Content-Type-Options'), 'nosniff')

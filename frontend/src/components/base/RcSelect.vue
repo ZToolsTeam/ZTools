@@ -89,7 +89,7 @@ const popupClass = computed(() => ['rc-select-popup', props.popupClassName].filt
 /* ---------- 弹出列表 ---------- */
 :global(.rc-select-popup.ant-select-dropdown) {
   padding: 4px;
-  border: 1px solid var(--rc-border);
+  border: 1px solid var(--rc-card-border);
   border-radius: var(--rc-radius-md);
   background: var(--rc-surface);
   box-shadow: var(--rc-shadow-lg);
@@ -98,25 +98,31 @@ const popupClass = computed(() => ['rc-select-popup', props.popupClassName].filt
 :global(.rc-select-popup .ant-select-item) {
   min-height: 30px;
   padding: 5px 8px 5px 10px;
+  border: 1px solid transparent;
   border-radius: var(--rc-radius-sm);
   color: var(--rc-text-secondary);
   font-size: var(--rc-fs-body);
   line-height: 20px;
+  transition: background-color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease, color var(--rc-dur-fast) ease;
 }
 
 :global(.rc-select-popup .ant-select-item-option-active:not(.ant-select-item-option-disabled)) {
-  background: var(--rc-surface-hover);
+  background: var(--rc-state-hover-bg);
+  border-color: var(--rc-state-hover-border);
   color: var(--rc-text-primary);
 }
 
 :global(.rc-select-popup .ant-select-item-option-selected:not(.ant-select-item-option-disabled)) {
-  background: transparent;
-  color: var(--rc-text-primary);
+  background: var(--rc-state-selected-bg);
+  border-color: var(--rc-state-selected-border);
+  color: var(--rc-state-selected-text);
   font-weight: 600;
 }
 
 :global(.rc-select-popup .ant-select-item-option-selected.ant-select-item-option-active:not(.ant-select-item-option-disabled)) {
-  background: var(--rc-surface-hover);
+  background: var(--rc-state-selected-bg);
+  border-color: var(--rc-state-selected-border);
+  color: var(--rc-state-selected-text);
 }
 
 :global(.rc-select-popup .ant-select-item-option-state) {

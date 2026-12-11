@@ -78,9 +78,13 @@ function sharedSdkPath(requestUrl: string): string {
   return stripFirstPathSegment(requireLocalUrl(requestUrl, 'web').pathname, 'sdk')
 }
 
-/** 主界面 ztools://web/ 统一 Content-Security-Policy（保留 unsafe-eval 以兼容声明式插件加载器，禁止 script-src unsafe-inline） */
+/**
+ * 主界面 ztools://web/ 统一 Content-Security-Policy（保留 unsafe-eval 以兼容声明式插件加载器，禁止 script-src unsafe-inline）。
+ * worker-src 单独放行 blob:：插件（如正则测试器）用 Blob URL 起 Worker 隔离可能回溯失控的计算；
+ * 未声明 worker-src 时会回落到 script-src 而被拒，此处只放行 Worker，不放宽 script-src。
+ */
 export const WEB_CONTENT_SECURITY_POLICY =
-  "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; " +
+  "default-src 'self'; script-src 'self' 'unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; " +
   "img-src 'self' data: blob: https: http: ztools:; font-src 'self' data:; " +
   "media-src 'self' data: blob: ztools:; connect-src 'self' https: http://127.0.0.1:* http://localhost:* ztools:; " +
   "object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'none'; frame-ancestors 'none'"

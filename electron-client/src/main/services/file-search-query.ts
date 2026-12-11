@@ -126,10 +126,14 @@ export function hasAdvancedFileSearchSyntax(query: string): boolean {
 /**
  * Extract the strongest plain search term for Spotlight (mdfind) pre-query when
  * macOS runs in degraded Spotlight fallback without ztools-indexer.
+ *
+ * 纯过滤查询（如 `ext:png`、`dm:today`、`size:>50mb`、`*.pdf`，不含普通关键词）原样返回，
+ * 由 Spotlight 后端经 {@link buildSpotlightFilterQuery} 转成元数据谓词检索，而不是把语法当文件名搜。
  */
 export function extractSpotlightPrimaryTerm(rawQuery: string): string {
   const trimmed = rawQuery.trim()
   if (!trimmed) return ''
+  if (buildSpotlightFilterQuery(trimmed) !== null) return trimmed
   const parts = trimmed.match(/"[^"]+"|\S+/g) ?? []
   let best = ''
   for (const raw of parts) {
@@ -140,6 +144,80 @@ export function extractSpotlightPrimaryTerm(rawQuery: string): string {
     if (cleaned.length > best.length) best = cleaned
   }
   return best || trimmed
+}
+
+function spotlightIsoTime(ms: number): string {
+  return `$time.iso(${new Date(ms).toISOString()})`
+}
+
+/**
+ * 把不含普通关键词的纯过滤查询转成 Spotlight 元数据谓词（mdfind 原生查询语法）。
+ *
+ * - `ext:a;b` → kMDItemFSName 后缀匹配；`*.pdf` / `report-??.txt` 等通配符 → kMDItemFSName 通配匹配（`?` 放宽为 `*`）
+ * - `size:` → kMDItemFSSize 区间；`dm:` / `modified:` → kMDItemFSContentChangeDate 区间
+ * - `file:` / `folder:` 等 → 按 public.folder 内容类型区分
+ * - `|` 分支转成 `||`；`!`/`-` 排除词与 `path:`/`in:` 不进谓词，由调用方用同一套查询语义二次过滤
+ *
+ * 含普通关键词、引号短语、无法识别或非法的过滤值，或某分支没有任何可下推的正向条件时返回 null，
+ * 调用方继续按文件名（`mdfind -name`）检索。谓词只是召回条件，最终命中仍以 {@link filterSortAndPaginateFileRecords} 为准。
+ */
+export function buildSpotlightFilterQuery(rawQuery: string, nowMs: number = Date.now()): string | null {
+  const trimmed = String(rawQuery ?? '').trim()
+  if (!trimmed) return null
+  const rawTokens = trimmed.match(/[-!]?"[^"]+"|\||\S+/g) ?? []
+  const branches: string[][] = [[]]
+  for (const tok of rawTokens) {
+    if (tok === '|') {
+      if (branches[branches.length - 1]!.length > 0) branches.push([])
+    } else {
+      branches[branches.length - 1]!.push(tok)
+    }
+  }
+  const clauses: string[] = []
+  for (const branch of branches) {
+    if (branch.length === 0) continue
+    const predicates: string[] = []
+    for (const raw of branch) {
+      if ((raw.startsWith('!') || raw.startsWith('-')) && raw.length > 1) continue
+      if (raw.includes('"') || raw.includes('\\')) return null
+      const lower = raw.toLowerCase()
+      if (lower === 'file:' || lower === 'type:file') {
+        predicates.push('kMDItemContentType != "public.folder"')
+      } else if (lower === 'folder:' || lower === 'dir:' || lower === 'type:folder' || lower === 'type:dir') {
+        predicates.push('kMDItemContentType == "public.folder"')
+      } else if (lower.startsWith('ext:')) {
+        const exts = lower.slice(4).split(/[;,]/).map(item => item.replace(/^\.+/, '')).filter(Boolean)
+        if (exts.length === 0 || exts.some(ext => !/^[\p{L}\p{N}_+-]+$/u.test(ext))) return null
+        const nameClauses = exts.map(ext => `kMDItemFSName == "*.${ext}"c`)
+        predicates.push(nameClauses.length === 1 ? nameClauses[0]! : '(' + nameClauses.join(' || ') + ')')
+      } else if (lower.startsWith('size:')) {
+        const range = parseSizeRange(lower.slice(5))
+        if (!range || range[0] > range[1]) return null
+        const parts = [`kMDItemFSSize >= ${range[0]}`]
+        if (range[1] < Number.MAX_SAFE_INTEGER) parts.push(`kMDItemFSSize <= ${range[1]}`)
+        predicates.push('(' + parts.join(' && ') + ')')
+      } else if (lower.startsWith('dm:') || lower.startsWith('modified:')) {
+        const range = parseMtimeRange(lower.startsWith('dm:') ? lower.slice(3) : lower.slice(9), nowMs)
+        if (!range) return null
+        const parts = [`kMDItemFSContentChangeDate >= ${spotlightIsoTime(range[0])}`]
+        if (range[1] < Number.MAX_SAFE_INTEGER) parts.push(`kMDItemFSContentChangeDate <= ${spotlightIsoTime(range[1])}`)
+        predicates.push('(' + parts.join(' && ') + ')')
+      } else if ((lower.startsWith('path:') && lower.length > 5) || (lower.startsWith('in:') && lower.length > 3)) {
+        continue
+      } else if ((raw.includes('*') || raw.includes('?')) && !/[/:'^$]/.test(raw)) {
+        const glob = raw.replace(/\?/g, '*').replace(/\*{2,}/g, '*')
+        if (glob === '*') return null
+        predicates.push(`kMDItemFSName == "${glob}"c`)
+      } else {
+        // 普通关键词、^前缀、'精确、$后缀、路径片段与未知语法：交给文件名检索
+        return null
+      }
+    }
+    if (predicates.length === 0) return null
+    clauses.push(predicates.length === 1 ? predicates[0]! : '(' + predicates.join(' && ') + ')')
+  }
+  if (clauses.length === 0) return null
+  return clauses.length === 1 ? clauses[0]! : clauses.map(clause => clause.startsWith('(') ? clause : '(' + clause + ')').join(' || ')
 }
 
 function matchGlob(pattern: string, text: string): boolean {

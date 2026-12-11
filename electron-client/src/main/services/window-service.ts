@@ -24,14 +24,18 @@ import { clampBoundsToWorkArea } from '../windows/display-bounds.js'
 import { getResolvedLocale, t, type SupportedLocale } from '../i18n/index.js'
 import {
   type AccentTheme,
+  DEFAULT_ACCENT_THEME,
+  DEFAULT_THEME_SCHEME,
   getTitleBarOverlayOptions,
   getTrafficLightPosition,
   getWindowBackgroundColor,
   isWindows11OrLater,
   normalizeAccentTheme,
+  normalizeThemeScheme,
   POPOUT_TITLE_BAR_HEIGHT,
   secureWebPreferences,
   suppressWindowsSystemMenu,
+  type ThemeScheme,
   updateWindowTheme
 } from '../windows/main-window.js'
 
@@ -406,7 +410,8 @@ export class WindowService {
   readonly #popoutWindows = new Map<string, BrowserWindow>()
   readonly #popoutBounds = new Map<string, Electron.Rectangle>()
   #isDark: boolean = nativeTheme?.shouldUseDarkColors ?? false
-  #accent: AccentTheme = 'ember'
+  #accent: AccentTheme = DEFAULT_ACCENT_THEME
+  #scheme: ThemeScheme = DEFAULT_THEME_SCHEME
   /** 按新窗口 webContentsId 登记的交接状态 */
   readonly #popoutHandoffs = new Map<number, PendingPopoutHandoff>()
   /** 每个 popoutKey 的打开序号：加载失败时据此判断是否已被更新的弹出请求取代 */
@@ -522,6 +527,7 @@ export class WindowService {
     const isDark = nativeTheme?.shouldUseDarkColors ?? this.#isDark
     this.#isDark = isDark
     const accent = this.#accent
+    const scheme = this.#scheme
     const isWin = process.platform === 'win32'
     const isMac = process.platform === 'darwin'
     const hasMica = isWindows11OrLater()
@@ -534,11 +540,11 @@ export class WindowService {
       minWidth: Math.min(820, workArea.width),
       minHeight: Math.min(540, workArea.height),
       show: false,
-      backgroundColor: getWindowBackgroundColor(isDark, accent),
+      backgroundColor: getWindowBackgroundColor(isDark, accent, scheme),
       autoHideMenuBar: true,
       titleBarStyle: isMac ? 'hiddenInset' : 'hidden',
       ...(isMac ? { trafficLightPosition: getTrafficLightPosition(POPOUT_TITLE_BAR_HEIGHT) } : {}),
-      ...(isWin ? { titleBarOverlay: getTitleBarOverlayOptions(isDark, POPOUT_TITLE_BAR_HEIGHT, accent) } : {}),
+      ...(isWin ? { titleBarOverlay: getTitleBarOverlayOptions(isDark, POPOUT_TITLE_BAR_HEIGHT, accent, scheme) } : {}),
       ...(hasMica ? { backgroundMaterial: 'mica' } : {}),
       ...(isMac ? { vibrancy: 'sidebar' } : {}),
       webPreferences: secureWebPreferences()
@@ -1114,10 +1120,10 @@ export class WindowService {
 
   /**
    * 同步更新所有已打开独立弹出窗口（popout）的标题栏覆盖层符号色与窗口底色，
-   * 并缓存最新主题供后续新弹出的独立窗口继承。
+   * 并缓存最新亮暗模式、主题色与主题方案供后续新弹出的独立窗口继承。
    */
   updateTheme(
-    theme: { isDark?: boolean; accent?: unknown },
+    theme: { isDark?: boolean; accent?: unknown; scheme?: unknown },
     platform: NodeJS.Platform = process.platform
   ): void {
     if (typeof theme?.isDark === 'boolean') {
@@ -1128,12 +1134,15 @@ export class WindowService {
     if (theme && 'accent' in theme && theme.accent !== undefined) {
       this.#accent = normalizeAccentTheme(theme.accent)
     }
+    if (theme && 'scheme' in theme && theme.scheme !== undefined) {
+      this.#scheme = normalizeThemeScheme(theme.scheme)
+    }
     for (const [key, popout] of this.#popoutWindows.entries()) {
       if (popout.isDestroyed()) {
         this.#popoutWindows.delete(key)
         continue
       }
-      updateWindowTheme(popout, this.#isDark, this.#accent, POPOUT_TITLE_BAR_HEIGHT, platform)
+      updateWindowTheme(popout, this.#isDark, this.#accent, POPOUT_TITLE_BAR_HEIGHT, platform, this.#scheme)
     }
   }
 

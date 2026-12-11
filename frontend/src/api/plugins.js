@@ -17,6 +17,7 @@ import { getPluginPlatforms, resolvePlatformMinAppVersion } from '../utils/platf
 import { checkCompat, fetchVersions } from '../composables/useVersionCompat'
 import {
   loadV2StaticCatalogList,
+  V2_CATALOG_INSTALL_TIMEOUT_MS,
   findInV2StaticCatalog,
   normalizeCatalogEntry,
   normalizeCatalogId,
@@ -163,7 +164,10 @@ export async function getPluginDetails(pluginId) {
 export async function getDownloadSign(pluginId) {
   // 已下架的条目在这里直接抛出 PLUGIN_REVOKED
   // 安装前重新读取目录，不能把列表缓存或离线快照当作仍可安装的依据。
-  const entry = await findInV2StaticCatalog(pluginId, { forceRefresh: true })
+  const entry = await findInV2StaticCatalog(pluginId, {
+    forceRefresh: true,
+    timeoutMs: V2_CATALOG_INSTALL_TIMEOUT_MS
+  })
   const baseInfo = buildCatalogDownloadInfo(entry)
   if (!baseInfo) throw createNotInCatalogError(pluginId, t('pluginApi.notInCatalogOrMissingDownload'))
   const platform = await resolveUpdatePlatform()

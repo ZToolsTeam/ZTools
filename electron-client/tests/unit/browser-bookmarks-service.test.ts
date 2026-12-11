@@ -7,7 +7,8 @@ import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { execFileSync } from 'node:child_process'
 import { build as buildPlist } from 'plist'
-import { BrowserBookmarksService } from '../../src/main/services/browser-bookmarks-service.js'
+import { BrowserBookmarksService, parseUnreadableWarnings, unreadableSourcesError } from '../../src/main/services/browser-bookmarks-service.js'
+import { toLocalizedPublicError } from '../../src/main/ipc/error-localizer.js'
 import { scanBrowserBookmarks, readBookmarkSource } from '../../src/main/services/bookmark-reader.js'
 import { discoverBookmarks, errorMessage, type BookmarkEnvironment } from '../../src/main/services/bookmark-discovery.js'
 import { parseBookmarkTree, type BookmarkSource } from '../../src/main/services/bookmark-parser.js'
@@ -179,7 +180,7 @@ test('取消隔离、重复调用、超时和服务退出后释放worker，拒�
   try {
     const task = service.scan({ operationId: 'cancel' }, caller, controller.signal)
     assert.equal(service.cancel({ operationId: 'cancel' }, { ...caller, webContentsId: 999 }).cancelRequested, false)
-    await assert.rejects(service.scan({ operationId: 'again' }, caller, signal()), /already in progress/i)
+    await assert.rejects(service.scan({ operationId: 'again' }, caller, signal()), (e: unknown) => (e as { code?: string }).code === 'PLUGIN_BUSY')
     assert.equal(service.cancel({ operationId: 'cancel' }, caller).cancelRequested, true)
     await assert.rejects(task, /cancelled/i)
     assert.equal((await service.scan({ operationId: 'retry' }, caller, signal())).sourcesRead, 0)
@@ -187,7 +188,7 @@ test('取消隔离、重复调用、超时和服务退出后释放worker，拒�
     await service.stop(); await rejected
     await assert.rejects(service.scan({ operationId: 'late' }, caller, signal()), /stopped/i)
     const timeout = new BrowserBookmarksService(f.env, 1)
-    await assert.rejects(timeout.scan({ operationId: 'timeout' }, caller, signal()), /timed out/i); await timeout.stop()
+    await assert.rejects(timeout.scan({ operationId: 'timeout' }, caller, signal()), (e: unknown) => (e as { code?: string }).code === 'REQUEST_TIMEOUT'); await timeout.stop()
     controller.abort(); await assert.rejects(service.scan({ operationId: 'abort' }, caller, controller.signal))
   } finally { await service.stop(); f.close() }
 })
@@ -222,7 +223,48 @@ test('一个来源都读不到时，插件收到真实原因（无权限），�
     const error = await service.scan({ operationId: 'denied' }, caller, signal()).then(() => null, e => e)
     assert.ok(error)
     const exposed = toPublicError(error)
-    assert.notEqual(exposed.message, '宿主内部错误')
-    assert.match(exposed.message, /未能读取任何浏览器书签/)
+    assert.equal(exposed.code, 'PERMISSION_DENIED')
+    assert.equal(exposed.details?.hostCode, 'FULL_DISK_ACCESS_REQUIRED')
+    assert.match(String(exposed.details?.warnings), /^Chrome \/ Default: Permission denied/)
+    for (const locale of ['zh-CN', 'en-US'] as const) {
+      const localized = toLocalizedPublicError(error, locale)
+      assert.notEqual(localized.code, 'INTERNAL_ERROR')
+      assert.match(localized.message, locale === 'zh-CN' ? /完全磁盘访问权限/ : /Full Disk Access/)
+      assert.match(localized.message, /Chrome/)
+    }
   } finally { fs.chmodSync(file, 0o600); await service.stop(); f.close() }
+})
+
+test('全部来源读不到时按原因映射：macOS 权限→完全磁盘访问，Windows 权限→文件权限，其余如实带回逐个来源原因', () => {
+  const chromeDenied = 'Chrome / Default: Permission denied; check file access permissions for ZTools in system privacy settings'
+  const safariDenied = 'Safari / Default: Permission denied; grant Full Disk Access to ZTools in System Settings > Privacy & Security, then reopen ZTools'
+  const broken = 'Firefox / abc.default: Invalid Firefox moz_places table schema; profile skipped'
+  const mac = unreadableSourcesError([chromeDenied, safariDenied, broken], 'darwin')
+  assert.equal(mac.code, 'PERMISSION_DENIED')
+  assert.equal(mac.details?.hostCode, 'FULL_DISK_ACCESS_REQUIRED')
+  assert.deepEqual(mac.details?.i18nParams, { browsers: 'Chrome, Safari' })
+  assert.equal(String(mac.details?.public?.warnings).split('\n').length, 3, '每个来源的原因都要带回')
+  const listDenied = unreadableSourcesError(['Chrome: Permission denied; check file access permissions for ZTools in system privacy settings'], 'darwin')
+  assert.deepEqual(listDenied.details?.i18nParams, { browsers: 'Chrome' })
+  const win = unreadableSourcesError([chromeDenied], 'win32')
+  assert.equal(win.code, 'PERMISSION_DENIED'); assert.equal(win.details?.hostCode, 'BOOKMARK_PERMISSION_DENIED')
+  assert.match(toLocalizedPublicError(win, 'zh-CN').message, /文件读取权限/)
+  const other = unreadableSourcesError([broken], 'darwin')
+  assert.equal(other.code, 'FILE_ERROR'); assert.equal(other.details?.hostCode, 'BOOKMARK_SOURCES_UNREADABLE')
+  assert.equal(other.details?.public?.warnings, broken)
+  const many = unreadableSourcesError(Array.from({ length: 40 }, (_, i) => `Edge / P${i}: ${'x'.repeat(900)}`), 'darwin')
+  const lines = String(many.details?.public?.warnings).split('\n')
+  assert.equal(lines.length, 20); assert.ok(lines.every(line => line.length <= 500), '公开明细有条数与长度上限')
+})
+
+test('worker 整体失败文本拆回逐个来源原因：原因内含分号不误切，未知格式返回 null', () => {
+  const text = 'Failed to read any browser bookmarks: Chrome / Default: Permission denied; check file access permissions for ZTools in system privacy settings; QQ Browser / Profile 1: Browser is updating bookmarks, please refresh later; Safari / Default: Permission denied; grant Full Disk Access to ZTools in System Settings > Privacy & Security, then reopen ZTools'
+  assert.deepEqual(parseUnreadableWarnings(text), [
+    'Chrome / Default: Permission denied; check file access permissions for ZTools in system privacy settings',
+    'QQ Browser / Profile 1: Browser is updating bookmarks, please refresh later',
+    'Safari / Default: Permission denied; grant Full Disk Access to ZTools in System Settings > Privacy & Security, then reopen ZTools'
+  ])
+  assert.equal(parseUnreadableWarnings('Bookmark reader worker exited unexpectedly'), null)
+  assert.equal(parseUnreadableWarnings('Failed to read any browser bookmarks: '), null)
+  assert.equal(parseUnreadableWarnings(''), null)
 })

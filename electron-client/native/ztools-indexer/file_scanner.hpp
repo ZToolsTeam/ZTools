@@ -309,7 +309,119 @@ public:
     return next == '\\' || next == '/';
   }
 
-  // 解析 USN 原始条目并还原路径（含哨兵排除子树与子目录前缀过滤，便于跨平台单元测试）
+  enum class DirPathPolicy : uint8_t {
+    AllowAll = 0,
+    CorridorOnly = 1,   // 处于 AppData/ProgramData 通往 Start Menu 或 Programs 的中转目录，不索引其散落文件
+    ExcludeSubtree = 2  // 黑名单或超深子树，彻底跳过
+  };
+
+  // 与 ConcurrentDirectoryScanner 对齐的路径级噪声裁剪（全栈数组零堆分配）：
+  // 1) AppData / ProgramData 仅放行通往 Start Menu 与 AppData\Local\Programs(<=3层) 的白名单走廊；
+  // 2) Program Files / Program Files (x86) 限制子目录深度 <= 3 层，杜绝 IDE/SDK/缓存海量碎片撑爆内存。
+  static DirPathPolicy EvaluateDirectoryPathPolicy(std::string_view full_dir_path) noexcept {
+    constexpr int kMaxProgramFilesDepth = 3;
+    constexpr size_t kMaxPathSegments = 64;
+    std::string_view segs[kMaxPathSegments];
+    size_t seg_count = 0;
+
+    size_t i = 0;
+    // 跳过盘符如 "C:" 或 "C:\"
+    if (full_dir_path.size() >= 2 && full_dir_path[1] == ':') {
+      i = 2;
+    }
+    while (i < full_dir_path.size() && seg_count < kMaxPathSegments) {
+      while (i < full_dir_path.size() && (full_dir_path[i] == '\\' || full_dir_path[i] == '/')) {
+        ++i;
+      }
+      if (i >= full_dir_path.size()) break;
+      const size_t start = i;
+      while (i < full_dir_path.size() && full_dir_path[i] != '\\' && full_dir_path[i] != '/') {
+        ++i;
+      }
+      segs[seg_count++] = std::string_view(full_dir_path.data() + start, i - start);
+    }
+
+    for (size_t idx = 0; idx < seg_count; ++idx) {
+      const std::string_view seg = segs[idx];
+      if (AsciiEqualsIgnoreCase(seg, "AppData")) {
+        const size_t rem = seg_count - idx - 1;
+        if (rem == 0) return DirPathPolicy::CorridorOnly;
+        const std::string_view s1 = segs[idx + 1];
+        if (AsciiEqualsIgnoreCase(s1, "Roaming")) {
+          if (rem == 1) return DirPathPolicy::CorridorOnly;
+          if (!AsciiEqualsIgnoreCase(segs[idx + 2], "Microsoft")) return DirPathPolicy::ExcludeSubtree;
+          if (rem == 2) return DirPathPolicy::CorridorOnly;
+          if (!AsciiEqualsIgnoreCase(segs[idx + 3], "Windows")) return DirPathPolicy::ExcludeSubtree;
+          if (rem == 3) return DirPathPolicy::CorridorOnly;
+          if (!AsciiEqualsIgnoreCase(segs[idx + 4], "Start Menu")) return DirPathPolicy::ExcludeSubtree;
+          return DirPathPolicy::AllowAll;
+        }
+        if (AsciiEqualsIgnoreCase(s1, "Local")) {
+          if (rem == 1) return DirPathPolicy::CorridorOnly;
+          if (!AsciiEqualsIgnoreCase(segs[idx + 2], "Programs")) return DirPathPolicy::ExcludeSubtree;
+          const int sub_depth = static_cast<int>(rem) - 2; // Programs 本身为 0，每深一层 +1
+          return (sub_depth > kMaxProgramFilesDepth) ? DirPathPolicy::ExcludeSubtree : DirPathPolicy::AllowAll;
+        }
+        return DirPathPolicy::ExcludeSubtree;
+      }
+
+      if (AsciiEqualsIgnoreCase(seg, "ProgramData")) {
+        const size_t rem = seg_count - idx - 1;
+        if (rem == 0) return DirPathPolicy::CorridorOnly;
+        if (!AsciiEqualsIgnoreCase(segs[idx + 1], "Microsoft")) return DirPathPolicy::ExcludeSubtree;
+        if (rem == 1) return DirPathPolicy::CorridorOnly;
+        if (!AsciiEqualsIgnoreCase(segs[idx + 2], "Windows")) return DirPathPolicy::ExcludeSubtree;
+        if (rem == 2) return DirPathPolicy::CorridorOnly;
+        if (!AsciiEqualsIgnoreCase(segs[idx + 3], "Start Menu")) return DirPathPolicy::ExcludeSubtree;
+        return DirPathPolicy::AllowAll;
+      }
+
+      if (AsciiEqualsIgnoreCase(seg, "Program Files") || AsciiEqualsIgnoreCase(seg, "Program Files (x86)")) {
+        const int sub_depth = static_cast<int>(seg_count - idx - 1);
+        if (sub_depth > kMaxProgramFilesDepth) {
+          return DirPathPolicy::ExcludeSubtree;
+        }
+      }
+    }
+
+    return DirPathPolicy::AllowAll;
+  }
+
+  // 供 USN 实时增量监听快速判定父目录策略，避免把黑名单/走廊外的新增噪声写入常驻 raw_by_frn
+  static DirPathPolicy EvaluateParentFrnPolicy(
+    uint64_t parent_frn,
+    const std::string& drive_root_utf8,
+    const std::unordered_map<uint64_t, DirNode>& dir_map,
+    std::string* out_parent_path = nullptr
+  ) {
+    std::vector<std::string_view> segments;
+    segments.reserve(16);
+    uint64_t curr = parent_frn;
+    for (int depth = 0; depth < 128; ++depth) {
+      auto it = dir_map.find(curr);
+      if (it == dir_map.end()) break;
+      if (it->second.excluded) {
+        return DirPathPolicy::ExcludeSubtree;
+      }
+      if (it->second.parent_frn == curr) break;
+      segments.push_back(it->second.name);
+      curr = it->second.parent_frn;
+    }
+
+    std::string full = drive_root_utf8;
+    for (auto rit = segments.rbegin(); rit != segments.rend(); ++rit) {
+      full.push_back('\\');
+      full.append(rit->data(), rit->size());
+    }
+    const DirPathPolicy policy = EvaluateDirectoryPathPolicy(full);
+    if (out_parent_path != nullptr) {
+      *out_parent_path = std::move(full);
+    }
+    return policy;
+  }
+
+  // 解析 USN 原始条目并还原路径（含哨兵排除子树、AppData/ProgramData 走廊过滤与子目录前缀过滤）；
+  // 可选输出被保留的有效 RawItem 列表，供 UsnRealtimeWatcher 裁剪常驻内存，避免缓存黑名单子树下的数百万垃圾条目。
   static void ResolveEntries(
     const std::string& drive_root_utf8,
     const std::string& target_filter_prefix,
@@ -317,11 +429,12 @@ public:
     const std::vector<RawItem>& raw_items,
     std::vector<FileEntry>& out_entries,
     const std::atomic<bool>* cancel_flag = nullptr,
-    size_t max_entries = 0
+    size_t max_entries = 0,
+    std::vector<RawItem>* out_kept_raw_items = nullptr
   ) {
     struct ResolvedDir {
       std::string path;
-      bool excluded = false;
+      DirPathPolicy policy = DirPathPolicy::AllowAll;
     };
 
     const std::string norm_prefix = target_filter_prefix.empty()
@@ -344,7 +457,7 @@ public:
       for (int depth = 0; depth < 128; ++depth) {
         auto it_cached = resolved_dir_paths.find(curr);
         if (it_cached != resolved_dir_paths.end()) {
-          if (it_cached->second.excluded) {
+          if (it_cached->second.policy == DirPathPolicy::ExcludeSubtree) {
             excluded = true;
           } else {
             base = it_cached->second.path;
@@ -369,9 +482,9 @@ public:
 
       if (excluded) {
         for (uint64_t node_frn : chain) {
-          resolved_dir_paths.emplace(node_frn, ResolvedDir{"", true});
+          resolved_dir_paths.emplace(node_frn, ResolvedDir{"", DirPathPolicy::ExcludeSubtree});
         }
-        return resolved_dir_paths.emplace(frn, ResolvedDir{"", true}).first->second;
+        return resolved_dir_paths.emplace(frn, ResolvedDir{"", DirPathPolicy::ExcludeSubtree}).first->second;
       }
 
       std::string full = std::move(base);
@@ -379,12 +492,20 @@ public:
         full += "\\";
         full += *rit;
       }
-      return resolved_dir_paths.emplace(frn, ResolvedDir{std::move(full), false}).first->second;
+      const DirPathPolicy policy = EvaluateDirectoryPathPolicy(full);
+      if (policy == DirPathPolicy::ExcludeSubtree) {
+        return resolved_dir_paths.emplace(frn, ResolvedDir{"", DirPathPolicy::ExcludeSubtree}).first->second;
+      }
+      return resolved_dir_paths.emplace(frn, ResolvedDir{std::move(full), policy}).first->second;
     };
 
     const size_t initial_size = out_entries.size();
     const size_t target_cap = (max_entries > 0) ? (std::min)(raw_items.size(), max_entries) : raw_items.size();
     out_entries.reserve(initial_size + target_cap);
+    if (out_kept_raw_items != nullptr) {
+      out_kept_raw_items->clear();
+      out_kept_raw_items->reserve(target_cap);
+    }
 
     for (const auto& item : raw_items) {
       if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
@@ -395,11 +516,17 @@ public:
       }
 
       const ResolvedDir& parent_dir = resolve_dir_path(item.parent_frn);
-      if (parent_dir.excluded) {
+      if (parent_dir.policy == DirPathPolicy::ExcludeSubtree) {
+        continue;
+      }
+      if (parent_dir.policy == DirPathPolicy::CorridorOnly && !item.is_dir) {
         continue;
       }
 
       std::string full_path = parent_dir.path + "\\" + item.name;
+      if (item.is_dir && EvaluateDirectoryPathPolicy(full_path) == DirPathPolicy::ExcludeSubtree) {
+        continue;
+      }
       if (!norm_prefix.empty() && !MatchesSubdirPrefix(full_path, norm_prefix)) {
         continue;
       }
@@ -413,6 +540,9 @@ public:
 
       FinalizeFileEntryMetadata(entry);
       out_entries.push_back(std::move(entry));
+      if (out_kept_raw_items != nullptr) {
+        out_kept_raw_items->push_back(item);
+      }
     }
   }
 

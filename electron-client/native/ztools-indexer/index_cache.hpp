@@ -20,6 +20,7 @@
 #endif
 
 #include "file_scanner.hpp"
+#include "flat_trie.hpp"
 
 namespace ztools::indexer {
 
@@ -64,6 +65,105 @@ public:
     const unsigned long pid = static_cast<unsigned long>(getpid());
 #endif
     return cache_path + "." + std::to_string(pid) + "." + std::to_string(id) + ".tmp";
+  }
+
+  // 直接从紧凑 FlatTrieIndex 流式落盘，零中间 vector<FileEntry> 拷贝
+  static bool SaveIndex(
+    const std::string& cache_path,
+    const FlatTrieIndex& index,
+    const std::vector<ConcurrentDirectoryScanner::DriveVolumeInfo>& volumes
+  ) {
+    if (cache_path.empty()) return false;
+
+    std::error_code ec;
+    const std::filesystem::path dst_fs = ToFsPath(cache_path);
+    if (dst_fs.has_parent_path()) {
+      std::filesystem::create_directories(dst_fs.parent_path(), ec);
+    }
+
+    const std::string tmp_path = BuildTempPath(cache_path);
+    const std::filesystem::path tmp_fs = ToFsPath(tmp_path);
+
+    std::ofstream out(tmp_fs, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return false;
+
+    auto write_u32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+    auto write_u64 = [&](uint64_t v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+    auto write_u8 = [&](uint8_t v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+    auto write_sv = [&](std::string_view s) {
+      const uint32_t len = static_cast<uint32_t>((std::min)(s.size(), static_cast<size_t>(kMaxStringLen)));
+      write_u32(len);
+      if (len > 0) out.write(s.data(), static_cast<std::streamsize>(len));
+    };
+    auto write_joined_path = [&](std::string_view dir_orig, std::string_view name) {
+      const size_t full_len = dir_orig.size() + name.size();
+      const uint32_t len = static_cast<uint32_t>((std::min)(full_len, static_cast<size_t>(kMaxStringLen)));
+      write_u32(len);
+      if (len == 0) return;
+      const size_t dir_write = (std::min)(dir_orig.size(), static_cast<size_t>(len));
+      if (dir_write > 0) {
+        out.write(dir_orig.data(), static_cast<std::streamsize>(dir_write));
+      }
+      const size_t name_write = static_cast<size_t>(len) - dir_write;
+      if (name_write > 0) {
+        out.write(name.data(), static_cast<std::streamsize>(name_write));
+      }
+    };
+
+    out.write(kMagicV3, sizeof(kMagicV3));
+    const uint32_t vol_count = static_cast<uint32_t>((std::min)(volumes.size(), static_cast<size_t>(128u)));
+    write_u32(vol_count);
+    for (uint32_t i = 0; i < vol_count; ++i) {
+      const auto& v = volumes[i];
+      write_sv(v.root_utf8);
+      write_sv(v.drive_type);
+      write_u32(v.volume_serial);
+    }
+
+    const uint32_t count = static_cast<uint32_t>((std::min)(index.Size(), static_cast<size_t>(kMaxEntries)));
+    write_u32(count);
+    uint32_t written = 0;
+    index.ForEachSerializedEntry([&](
+      std::string_view dir_orig,
+      std::string_view name,
+      uint64_t size,
+      uint64_t mtime,
+      bool is_dir,
+      bool is_hidden
+    ) {
+      if (written >= count) return;
+      ++written;
+      write_joined_path(dir_orig, name);
+      write_sv(name);
+      write_u64(size);
+      write_u64(mtime);
+      const uint8_t flags = static_cast<uint8_t>((is_dir ? 1u : 0u) | (is_hidden ? 2u : 0u));
+      write_u8(flags);
+    });
+
+    out.flush();
+    const bool good = out.good();
+    out.close();
+    if (!good) {
+      RemoveFileUtf8(tmp_path);
+      return false;
+    }
+
+#ifdef _WIN32
+    const std::wstring wtmp = Utf8ToWide(tmp_path);
+    const std::wstring wdst = Utf8ToWide(cache_path);
+    if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      RemoveFileUtf8(tmp_path);
+      return false;
+    }
+    return true;
+#else
+    if (std::rename(tmp_path.c_str(), cache_path.c_str()) != 0) {
+      RemoveFileUtf8(tmp_path);
+      return false;
+    }
+    return true;
+#endif
   }
 
   static bool Save(
@@ -266,6 +366,7 @@ public:
       FinalizeFileEntryMetadata(e);
       out_entries.push_back(std::move(e));
     }
+    out_entries.shrink_to_fit();
     return true;
   }
 

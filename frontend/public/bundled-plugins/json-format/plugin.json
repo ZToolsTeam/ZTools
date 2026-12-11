@@ -9,7 +9,9 @@
   "icon": "icon.svg",
   "alias": "json",
   "permissions": [
-    "clipboard"
+    "clipboard",
+    "fs",
+    "dialog"
   ],
   "targets": [
     {

@@ -22,7 +22,7 @@
 
     <div
       v-if="metadataItems.length > 0"
-      class="flex-shrink-0 border-t border-[var(--rc-border)] px-5 py-4 bg-[var(--rc-surface-subtle)]"
+      class="flex-shrink-0 border-t border-[var(--rc-card-border)] px-5 py-4 bg-[var(--rc-surface-subtle)] decl-detail-meta-pane"
       data-decl-detail-metadata
     >
       <DetailMetadata :items="metadataItems" variant="inline" />
@@ -46,7 +46,7 @@
 
     <div
       v-if="metadataItems.length > 0"
-      class="w-72 border-l border-[var(--rc-border)] bg-[var(--rc-surface-subtle)] px-5 py-4 overflow-y-auto declarative-scrollbar flex-shrink-0"
+      class="w-72 border-l border-[var(--rc-card-border)] bg-[var(--rc-surface-subtle)] px-5 py-4 overflow-y-auto declarative-scrollbar flex-shrink-0 decl-detail-meta-pane"
       data-decl-detail-metadata
     >
       <DetailMetadata :items="metadataItems" variant="sidebar" />
@@ -122,5 +122,16 @@ defineExpose({
   margin-bottom: 12px;
   font-size: var(--rc-fs-body);
   color: var(--rc-text-muted);
+}
+
+/* 元数据分割线与标签在高对比度方案下对齐卡片边框与悬浮底色语义 Token */
+.decl-detail-meta-pane :deep(.decl-meta-sep) {
+  border-top-color: var(--rc-card-border);
+}
+
+.decl-detail-meta-pane :deep(.decl-meta-tag) {
+  border-color: var(--rc-card-border);
+  background: var(--rc-state-hover-bg);
+  color: var(--rc-text-secondary);
 }
 </style>

@@ -3,9 +3,6 @@ import type { CallerIdentity } from '../../../contracts/capabilities.js'
 import {
   TOOL_RUNTIME_ERROR_CODES,
   type ToolProgressEvent,
-  type ToolProvisionStage,
-  type ToolRuntimeErrorCode,
-  type ToolRuntimeUserAction,
   type ToolTaskCancelResult,
   type ToolTaskId
 } from '../../../contracts/tool-runtime/common.js'
@@ -18,24 +15,8 @@ import {
 
 const TASK_ID_REGEX = /^[A-Za-z0-9._:-]{1,128}$/
 
-export interface ToolTaskProgressPayload {
-  readonly phase: ToolProgressEvent['phase']
-  readonly percent?: number
-  readonly transferredBytes?: number
-  readonly totalBytes?: number
-  readonly speedBytesPerSec?: number
-  readonly stage?: ToolProvisionStage
-  readonly errorCode?: ToolRuntimeErrorCode
-  readonly retryable?: boolean
-  readonly userAction?: ToolRuntimeUserAction
-  readonly message?: string
-  readonly captureState?: string
-  readonly durationMs?: number
-  readonly outputPath?: string
-  readonly outputBytes?: number
-  readonly includeSystemAudio?: boolean
-  readonly includeMicrophone?: boolean
-}
+/** 任务进度推送载荷（复用 ToolProgressEvent 契约，避免跨文件重复维护字段列表） */
+export type ToolTaskProgressPayload = Omit<ToolProgressEvent, 'taskId' | 'primitiveId' | 'timestamp'>
 
 export interface ManagedToolTask {
   readonly taskId: ToolTaskId
@@ -171,6 +152,8 @@ export class ToolTaskManager {
         ...(payload.outputBytes !== undefined ? { outputBytes: payload.outputBytes } : {}),
         ...(payload.includeSystemAudio !== undefined ? { includeSystemAudio: payload.includeSystemAudio } : {}),
         ...(payload.includeMicrophone !== undefined ? { includeMicrophone: payload.includeMicrophone } : {}),
+        ...(payload.cursorEffectsActive !== undefined ? { cursorEffectsActive: payload.cursorEffectsActive } : {}),
+        ...(payload.cursorEffectsError !== undefined ? { cursorEffectsError: payload.cursorEffectsError } : {}),
         timestamp: this.#now()
       }
       try {

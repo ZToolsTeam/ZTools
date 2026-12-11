@@ -82,7 +82,64 @@ export const GLYPHS = Object.freeze({
   hash: [p('M9.5 4 8 20M16 4l-1.5 16M4.5 9h15M4 15h15')],
   compress: [r(5, 5, 14, 14, 2.5), p('M3 9h3V6M21 9h-3V6M3 15h3v3M21 15h-3v3'), c(9.5, 10, 1.3), p('m18.5 15.5-4-4-5.5 6')],
   archive: [r(4, 4, 16, 4.5, 1.5), p('M5.5 8.5v10a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-10'), p('M12 8.5v7M10.5 11h3M10.5 13.5h3')],
-  invoice: [p('M6 3.5h12v17l-2-1.5-2 1.5-2-1.5-2 1.5-2-1.5-2 1.5z'), p('M9.5 8l2.5 2.5L14.5 8M12 10.5v5M9.5 12h5M9.5 14h5')]
+  invoice: [p('M6 3.5h12v17l-2-1.5-2 1.5-2-1.5-2 1.5-2-1.5-2 1.5z'), p('M9.5 8l2.5 2.5L14.5 8M12 10.5v5M9.5 12h5M9.5 14h5')],
+
+  // ===== 阶段二扩充：开发类细分专属线性图形 =====
+  docker: [p('M3 13.5h18c-.7 4.2-3.8 6.5-8.5 6.5C7 20 3.7 17.6 3 13.5z'), r(5.5, 9, 4, 4.5, 0.8), r(10, 9, 4, 4.5, 0.8), r(14.5, 9, 4, 4.5, 0.8), r(10, 4.5, 4, 4.5, 0.8)],
+  vscode: [p('M16.5 3.5 20.5 5.5v13l-4 2-9-8.5z'), p('M16.5 3.5 4 14.5l2.5 2 10-8'), p('M4 9.5 6.5 7.5l3.5 3')],
+  regex: [c(6.5, 16.5, 2.2), p('M15 5v10M10.7 7.5l8.6 5M19.3 7.5l-8.6 5')],
+  sql: [p('M5 7c0-1.9 3.1-3.5 7-3.5s7 1.6 7 3.5-3.1 3.5-7 3.5S5 8.9 5 7z'), p('M5 7v10c0 1.9 3.1 3.5 7 3.5s7-1.6 7-3.5V7'), p('M5 12c0 1.9 3.1 3.5 7 3.5s7-1.6 7-3.5')],
+  curl: [p('M4.5 8.5h14.5m-3.5-3.5 3.5 3.5-3.5 3.5'), p('M19.5 15.5H5m3.5-3.5L5 15.5 8.5 19')],
+  env: [r(3, 4.5, 18, 15, 2.5), p('M7 9.5h3.5M7 14.5h3.5M13 8.5h4M13 11h4M13 14.5h4')],
+  jwt: [c(5.5, 12, 2.3), c(12, 12, 2.3), c(18.5, 12, 2.3), p('M7.8 12h1.9M14.3 12h1.9M12 5v2.5M12 16.5V19')],
+  chmod: [r(3.5, 3.5, 17, 17, 2.5), p('M3.5 9.2h17M3.5 14.8h17M9.2 3.5v17M14.8 3.5v17')],
+  flask: [p('M9.5 3.5h5M10.5 3.5v5.2l-5.2 8.3A2 2 0 0 0 7 20h10a2 2 0 0 0 1.7-3l-5.2-8.3V3.5'), p('M7.5 14.5h9'), c(11, 17.2, 0.7)],
+  pen: [p('m12 19 7-7-3-3-7 7-1 4z'), p('m18 13-1.5-7.5L4 4l1.5 12.5L13 18'), p('m4 4 6.5 6.5'), c(11.5, 11.5, 1.5)],
+  uuid: [r(3, 5, 18, 14, 2.5), r(6, 8.5, 4, 7, 1), p('M13 9.5h5M13 12h3.5M13 14.5h5')],
+  base64: [r(3, 4.5, 18, 15, 2.5), p('M12 4.5v15'), c(7, 9, 1.2), p('M4 16.5l3.5-3.5 3 3'), p('M15 9h3.5M15 12.5h3.5M15 16h2.5')],
+  textcode: [p('m8 7.5-4.5 4.5L8 16.5'), p('m16 7.5 4.5 4.5-4.5 4.5'), p('m14 5.5-4 13')],
+  markdown: [r(2.5, 5, 19, 14, 2.5), p('M5.5 15V9l3 3.5L11.5 9v6'), p('M16.5 9v6m-2.2-2.2 2.2 2.2 2.2-2.2')],
+  port: [p('M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-3l-1.5 2.5h-5L8 17H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z'), p('M8.5 8.5v3M12 8.5v3M15.5 8.5v3')],
+
+  // ===== 阶段二扩充：网络类细分专属线性图形 =====
+  dns: [c(12, 12, 8.5), p('M3.8 12h16.4M12 3.5a12.5 12.5 0 0 1 0 17M12 3.5a12.5 12.5 0 0 0 0 17')],
+  hosts: [r(3.5, 4, 17, 16, 2.5), p('M3.5 9h17M11 9v11M6.5 13h2M14 13h4M6.5 16.5h2M14 16.5h4')],
+  radar: [c(12, 12, 8.5), p('M12 12l5.8-5.8'), c(12, 12, 4.5), c(12, 12, 1)],
+  tunnel: [p('M5.5 18V9.5a6.5 6.5 0 0 1 13 0V18'), p('M9 18v-6.5a3 3 0 0 1 6 0V18'), p('M3 18h18M12 14v4')],
+  cert: [p('M12 21s7-3.5 7-9V5.5L12 3 5 5.5V12c0 5.5 7 9 7 9z'), p('m9 12 2 2 4.5-4.5')],
+  beam: [p('M20 4 3.5 10.8l6.5 2.4 2.4 6.5z'), p('M10 13.2 20 4')],
+  bookmark: [p('M6 4.5A2 2 0 0 1 8 2.5h8a2 2 0 0 1 2 2V21l-6-4-6 4z')],
+  history: [p('M4 12a8 8 0 1 0 2.3-5.6L4 8.5'), p('M4 4v4.5h4.5'), p('M12 7.5V12l3 2')],
+  trend: [p('M3.5 17.5 9.5 11.5l4 4 7-8'), p('M15.5 7.5h5v5')],
+  adapter: [r(3.5, 6, 17, 11, 2), p('M7 17v2.5M10.5 17v2.5M14 17v2.5M17.5 17v2.5'), r(7.5, 9, 5, 5, 1), p('M15.5 10.5h2M15.5 13h2')],
+  rescue: [r(3.5, 4.5, 17, 15, 3), p('M12 8.5v7M8.5 12h7')],
+
+  // ===== 阶段二扩充：效率 / 媒体 / 系统类细分专属线性图形 =====
+  pomodoro: [c(12, 13.5, 7), p('M12 6.5c0-2 1.2-3 2.5-3.5M12 6.5C11 5 9.5 4.5 8 5'), p('M12 10.5v3.5l2.5 1.5')],
+  worldclock: [p('M12 20a8 8 0 1 1 8-8'), p('M4.5 12h8M12 4a11 11 0 0 0 0 16M12 4a11 11 0 0 1 2.8 5'), c(17, 17, 4), p('M17 15v2l1.5 1')],
+  calendar: [r(3.5, 5, 17, 15.5, 2.5), p('M8 3v4M16 3v4M3.5 10h17'), p('M8 14h.01M12 14h.01M16 14h.01M8 17.5h.01M12 17.5h.01')],
+  stack: [p('M12 4 3.5 8.5 12 13l8.5-4.5z'), p('M3.5 12.5 12 17l8.5-4.5'), p('M3.5 16.5 12 21l8.5-4.5')],
+  watermark: [p('M9.5 12V8.5a2.5 2.5 0 0 1 5 0V12'), r(4.5, 12, 15, 5, 1.8), p('M4 20h16')],
+  table: [r(3.5, 4.5, 17, 15, 2.5), p('M3.5 9.5h17M3.5 14.5h17M9.5 9.5v10M15 9.5v10')],
+  formula: [p('M18 5.5H6.5l6 6.5-6 6.5H18'), p('M18 5.5v2M18 16.5v2')],
+  record: [c(12, 12, 8.5), c(12, 12, 3.8)],
+  caffeine: [p('M4.5 9h11.5v5.5a5 5 0 0 1-5 5H9.5a5 5 0 0 1-5-5z'), p('M16 10h2a2.5 2.5 0 0 1 0 5h-2'), p('M8 4.5v2M12 4v2.5')],
+  font: [p('M3.5 18 8 6l4.5 12M5.2 14.5h5.6'), p('M15.2 11.2a2.8 2.8 0 0 1 4.8 2V18'), p('M20 14.8h-2.5a2 2 0 1 0 0 3.2H20')],
+  unlock: [r(5, 10.5, 14, 10, 2.5), p('M8.5 10.5V7.5a3.5 3.5 0 0 1 6.7-1.4'), p('M12 14.5v2.5')],
+  rocket: [p('M12 3.5c3.5 2 5 5.5 5 10l-2.5 2.5h-5L7 13.5c0-4.5 1.5-8 5-10z'), p('M7 13.5 4.5 16v2.5l3-1M17 13.5l2.5 2.5v2.5l-3-1M10 19.5l2 1.5 2-1.5'), c(12, 10.5, 1.6)],
+  monitor: [r(3, 4.5, 18, 12.5, 2), p('M8.5 20h7M12 17v3'), c(12, 10.8, 2.2)],
+  timer: [c(12, 13.5, 7.5), p('M9.5 3h5M12 3v3M12 13.5l3-3M17.5 8l1.5-1.5')],
+  stopcircle: [c(12, 12, 8.5), p('m9 9 6 6m0-6-6 6')],
+  sync: [p('M3 7.5A2 2 0 0 1 5 5.5h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z'), p('M9 12.5h6m-2-2 2 2-2 2')],
+  recover: [p('M5.5 12A6.5 6.5 0 1 0 12 5.5H7.5'), p('M10 3 7.5 5.5 10 8'), p('M12 10v5M9.5 12.5 12 15l2.5-2.5')],
+  backup: [r(3.5, 4.5, 17, 15, 2.5), p('M3.5 10h17M12 13v4M9.5 15.5 12 13l2.5 2.5M8 7.2h.01M11 7.2h.01')],
+  move: [p('M3 7.5A2 2 0 0 1 5 5.5h3.5l1.5 2H15a2 2 0 0 1 2 2v1'), p('M3 7.5V16a2 2 0 0 0 2 2h6'), p('M13 15h8m-3-3 3 3-3 3')],
+  scissors: [c(7, 7, 2.5), c(7, 17, 2.5), p('M9.1 8.4 19.5 17.5M9.1 15.6 19.5 6.5')],
+  magic: [p('m4.5 19.5 11-11 2.5 2.5-11 11z'), p('M14.5 4.5v2.5M13.2 5.8h2.6M19.5 10.5v2.5M18.2 11.8h2.6M9 4.5v2M8 5.5h2')],
+  filetext: [p('M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z'), p('M14 3v5h5M8.5 12h7M8.5 15.5h7M8.5 18.5h4.5')],
+  office: [r(4, 4, 11, 13, 2), p('M15 8h3a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-1'), p('M7 9h5M7 12.5h3.5')],
+  hotkeys: [p('M8.5 8.5H6.5a2 2 0 1 1 2-2v11a2 2 0 1 1-2-2h11a2 2 0 1 1-2 2v-11a2 2 0 1 1 2 2h-11')],
+  contextmenu: [r(4, 3.5, 16, 17, 2.5), p('M7.5 8h9M7.5 12h9M7.5 16h5.5'), c(16.5, 16, 1)]
 })
 
 /** 每个图形的底块色调（与 theme.css 中 --rc-h-<hue>-bg / -fg 对应） */
@@ -98,7 +155,18 @@ export const GLYPH_HUES = Object.freeze({
   shield: 'clay', rename: 'ochre', video: 'clay', audio: 'amber', cube: 'neutral', folder: 'ochre',
   wrench: 'neutral', briefcase: 'neutral', image: 'neutral', grid: 'neutral', home: 'neutral', store: 'neutral',
   clock: 'slate', key: 'amber', check: 'olive', diff: 'slate', hash: 'clay',
-  compress: 'amber', archive: 'ochre', invoice: 'clay'
+  compress: 'amber', archive: 'ochre', invoice: 'clay',
+  // 阶段二新增图形的大地色兜底（供纯色方案复用）
+  docker: 'slate', vscode: 'slate', regex: 'amber', sql: 'slate', curl: 'olive',
+  env: 'olive', jwt: 'clay', chmod: 'ochre', flask: 'amber', pen: 'orange',
+  uuid: 'slate', base64: 'clay', textcode: 'olive', markdown: 'neutral', port: 'slate',
+  dns: 'slate', hosts: 'olive', radar: 'olive', tunnel: 'slate', cert: 'olive',
+  beam: 'orange', bookmark: 'amber', history: 'slate', trend: 'orange', adapter: 'slate', rescue: 'clay',
+  pomodoro: 'clay', worldclock: 'slate', calendar: 'orange', stack: 'amber', watermark: 'clay',
+  table: 'olive', formula: 'amber', record: 'clay', caffeine: 'ochre', font: 'ochre',
+  unlock: 'amber', rocket: 'orange', monitor: 'slate', timer: 'clay', stopcircle: 'clay',
+  sync: 'olive', recover: 'olive', backup: 'slate', move: 'orange', scissors: 'orange',
+  magic: 'amber', filetext: 'ochre', office: 'slate', hotkeys: 'amber', contextmenu: 'neutral'
 })
 
 /** 官方插件 → 图形。第三方插件不在此表中，保留作者自己的图标 */
@@ -221,7 +289,28 @@ export const OFFICIAL_PLUGIN_GLYPHS = Object.freeze({
   todo: 'check',
   'batch-image': 'compress',
   'archive-manager': 'archive',
-  'invoice-assistant': 'invoice'
+  'invoice-assistant': 'invoice',
+
+  // 补齐仓库中活跃官方 / DLL 插件（确保纯色方案同样识别为官方插件）
+  'batch-text-convert': 'textcode',
+  boost: 'rocket',
+  'browser-history': 'history',
+  'exchange-rate': 'currency',
+  'formula-ocr': 'formula',
+  hosts: 'hosts',
+  'hot-trends': 'trend',
+  'image-editor': 'scissors',
+  'image-tool': 'image',
+  'kill-process': 'stopcircle',
+  'md-to-office': 'office',
+  'port-manager': 'port',
+  'quick-folders': 'folder',
+  screencapture: 'crop',
+  'shutdown-timer': 'timer',
+  'super-markdown': 'markdown',
+  'text-formatter': 'filetext',
+  'uuid-generator': 'uuid',
+  'world-clock': 'worldclock'
 })
 
 /** 侧边栏 / 市场分类（标准 categoryId 主键）→ 图形 */

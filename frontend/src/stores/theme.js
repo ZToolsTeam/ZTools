@@ -1,6 +1,15 @@
-/** 主题偏好（跟随系统/浅色/深色）与 6 款固定主题色分开保存，跟随系统时不固定深浅色。 */
+/** 主题偏好（跟随系统/浅色/深色）、UI 方案（纯色/高对比度等）与 6 款固定主题色分开保存，跟随系统时不固定深浅色。 */
 import { defineStore } from 'pinia'
-import { ACCENT_THEMES, DEFAULT_ACCENT, THEME_MODES, normalizeAccent } from '@/constants/themes'
+import {
+  ACCENT_THEMES,
+  DEFAULT_ACCENT,
+  DEFAULT_SCHEME,
+  THEME_MODES,
+  getThemeScheme,
+  isThemeScheme,
+  normalizeAccent,
+  normalizeScheme
+} from '@/constants/themes'
 import { t } from '@/i18n'
 
 function systemPrefersDark() {
@@ -12,11 +21,19 @@ export const useThemeStore = defineStore('theme', {
     mode: 'system',
     isDark: false,
     accent: DEFAULT_ACCENT,
+    scheme: DEFAULT_SCHEME,
     _initialized: false,
     _revision: 0,
     _colorRevision: 0,
-    _accentRevision: 0
+    _accentRevision: 0,
+    _schemeRevision: 0
   }),
+
+  getters: {
+    currentScheme: (state) => getThemeScheme(state.scheme),
+    iconStyle: (state) => getThemeScheme(state.scheme).iconStyle,
+    accentPolicy: (state) => getThemeScheme(state.scheme).accentPolicy
+  },
 
   actions: {
     async init() {
@@ -24,6 +41,7 @@ export const useThemeStore = defineStore('theme', {
       this._initialized = true
       const revision = this._revision
       const accentRevision = this._accentRevision
+      const schemeRevision = this._schemeRevision
 
       // 浏览器预览也支持跟随系统；Electron 窗口还会收到宿主的主题变化事件。
       const media = window.matchMedia?.('(prefers-color-scheme: dark)')
@@ -38,31 +56,39 @@ export const useThemeStore = defineStore('theme', {
       window.addEventListener?.('storage', (event) => {
         if (event?.key === 'ztools_accent' && ACCENT_THEMES.includes(event.newValue)) {
           this.handleExternalAccentChange(event.newValue)
+        } else if (event?.key === 'ztools_scheme' && isThemeScheme(event.newValue)) {
+          this.handleExternalSchemeChange(event.newValue)
         }
       })
 
       let localTheme = null
       let localAccent = null
+      let localScheme = null
       try {
         localTheme = localStorage.getItem('ztools_theme')
         localAccent = localStorage.getItem('ztools_accent')
+        localScheme = localStorage.getItem('ztools_scheme')
       } catch (error) {
         console.warn('[ThemeStore] 读取本地主题缓存失败:', error)
       }
 
-      // 先以本地缓存应用主题色，消除冷启动异步读取期间的色差
+      // 先以本地缓存应用主题色与 UI 方案，消除冷启动异步读取期间的视觉跳变
       if (accentRevision === this._accentRevision) {
         this._applyAccent(normalizeAccent(localAccent))
+      }
+      if (schemeRevision === this._schemeRevision) {
+        this._applyScheme(normalizeScheme(localScheme))
       }
 
       try {
         const hasConfigGet = typeof window.ztools?.config?.get === 'function'
-        const [savedTheme, savedAccent] = hasConfigGet
+        const [savedTheme, savedAccent, savedScheme] = hasConfigGet
           ? await Promise.all([
               window.ztools.config.get('ui.theme', null, 'user_settings.json'),
-              window.ztools.config.get('ui.accent', null, 'user_settings.json')
+              window.ztools.config.get('ui.accent', null, 'user_settings.json'),
+              window.ztools.config.get('ui.scheme', null, 'user_settings.json')
             ])
-          : [null, null]
+          : [null, null, null]
 
         // 同步并迁移固定主题色
         if (accentRevision === this._accentRevision) {
@@ -73,6 +99,18 @@ export const useThemeStore = defineStore('theme', {
           if (!ACCENT_THEMES.includes(savedAccent) && ACCENT_THEMES.includes(localAccent) && window.ztools?.config?.set) {
             const migratedAccent = await window.ztools.config.set('ui.accent', localAccent, true, 'user_settings.json')
             if (!migratedAccent) console.warn('[ThemeStore] 旧主题色偏好同步失败')
+          }
+        }
+
+        // 同步并迁移 UI 方案
+        if (schemeRevision === this._schemeRevision) {
+          const nextScheme = isThemeScheme(savedScheme)
+            ? savedScheme
+            : normalizeScheme(localScheme)
+          this._applyScheme(nextScheme)
+          if (!isThemeScheme(savedScheme) && isThemeScheme(localScheme) && window.ztools?.config?.set) {
+            const migratedScheme = await window.ztools.config.set('ui.scheme', localScheme, true, 'user_settings.json')
+            if (!migratedScheme) console.warn('[ThemeStore] 旧 UI 方案偏好同步失败')
           }
         }
 
@@ -97,6 +135,9 @@ export const useThemeStore = defineStore('theme', {
         console.warn('[ThemeStore] 初始化主题失败:', error)
         if (accentRevision === this._accentRevision) {
           this._applyAccent(normalizeAccent(localAccent))
+        }
+        if (schemeRevision === this._schemeRevision) {
+          this._applyScheme(normalizeScheme(localScheme))
         }
         if (revision === this._revision) {
           this._applyTheme(this.mode === 'system' ? systemPrefersDark() : this.mode === 'dark')
@@ -158,6 +199,23 @@ export const useThemeStore = defineStore('theme', {
       this._applyAccent(accent)
     },
 
+    /** @param {string} scheme */
+    async setScheme(scheme) {
+      if (!isThemeScheme(scheme)) throw new Error(t('themeStore.unsupportedScheme'))
+      const schemeRevision = ++this._schemeRevision
+      if (window.ztools?.config?.set) {
+        const saved = await window.ztools.config.set('ui.scheme', scheme, true, 'user_settings.json')
+        if (!saved) throw new Error(t('themeStore.schemeNotSaved'))
+      }
+      if (schemeRevision !== this._schemeRevision) return
+      try {
+        localStorage.setItem('ztools_scheme', scheme)
+      } catch (error) {
+        console.warn('[ThemeStore] 写入本地 UI 方案缓存失败:', error)
+      }
+      this._applyScheme(scheme)
+    },
+
     handleSystemThemeChange(isDark, mode) {
       this._colorRevision++
       if (THEME_MODES.includes(mode)) this.mode = mode
@@ -175,6 +233,17 @@ export const useThemeStore = defineStore('theme', {
       this._applyAccent(accent)
     },
 
+    handleExternalSchemeChange(scheme) {
+      if (!isThemeScheme(scheme)) return
+      this._schemeRevision++
+      try {
+        localStorage.setItem('ztools_scheme', scheme)
+      } catch (error) {
+        console.warn('[ThemeStore] 同步本地 UI 方案缓存失败:', error)
+      }
+      this._applyScheme(scheme)
+    },
+
     _applyTheme(isDark) {
       this.isDark = isDark
       document.documentElement.classList.toggle('dark', isDark)
@@ -184,6 +253,12 @@ export const useThemeStore = defineStore('theme', {
       const normalized = normalizeAccent(accent)
       this.accent = normalized
       document.documentElement.dataset.accent = normalized
+    },
+
+    _applyScheme(scheme) {
+      const normalized = normalizeScheme(scheme)
+      this.scheme = normalized
+      document.documentElement.dataset.scheme = normalized
     }
   }
 })

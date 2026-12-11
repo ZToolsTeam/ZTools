@@ -1,8 +1,11 @@
-// 首屏同步主题、强调色与语言初始化脚本（从 index.html 抽离以配合严格 CSP 策略，禁止内联脚本）
+// 首屏同步主题、UI 方案、强调色与语言初始化脚本（从 index.html 抽离以配合严格 CSP 策略，禁止内联脚本）
 ;(function () {
   try {
     var isDark = localStorage.getItem('ztools_theme') === 'dark'
     document.documentElement.classList.toggle('dark', !!isDark)
+    var scheme = localStorage.getItem('ztools_scheme')
+    var validSchemes = ['solid', 'high-contrast']
+    document.documentElement.dataset.scheme = validSchemes.indexOf(scheme) !== -1 ? scheme : 'solid'
     var accent = localStorage.getItem('ztools_accent')
     var validAccents = ['ember', 'glacier', 'jade', 'iris', 'crimson', 'mono']
     document.documentElement.dataset.accent = validAccents.indexOf(accent) !== -1 ? accent : 'ember'

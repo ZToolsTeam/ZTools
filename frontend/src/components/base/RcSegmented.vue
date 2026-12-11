@@ -119,21 +119,31 @@ const onGroupKeydown = (event) => {
 .seg-btn {
   display: inline-flex;
   align-items: center;
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--rc-text-muted);
   font: inherit;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color var(--rc-dur) ease, color var(--rc-dur) ease;
+  transition:
+    background-color var(--rc-dur) ease,
+    border-color var(--rc-dur) ease,
+    color var(--rc-dur) ease,
+    box-shadow var(--rc-dur) ease;
 }
 
 .seg-btn:hover {
+  background: var(--rc-state-hover-bg);
+  border-color: var(--rc-state-hover-border);
   color: var(--rc-text-primary);
 }
 
-.seg-btn.active {
-  color: var(--rc-text-primary);
+.seg-btn.active,
+.seg-btn.active:hover {
+  background: var(--rc-state-selected-bg);
+  border-color: var(--rc-state-selected-border);
+  color: var(--rc-state-selected-text);
+  box-shadow: var(--rc-state-selected-shadow);
   font-weight: 600;
 }
 
@@ -168,7 +178,7 @@ const onGroupKeydown = (event) => {
 }
 
 .seg-btn.active .seg-marker {
-  background: var(--rc-accent);
+  background: var(--rc-state-selected-bar);
   box-shadow: var(--rc-marker-glow);
 }
 
@@ -213,11 +223,12 @@ const onGroupKeydown = (event) => {
 }
 
 .is-chips .seg-btn:hover {
-  background: var(--rc-surface-hover);
+  color: var(--rc-text-primary);
 }
 
-.is-chips .seg-btn.active {
-  background: var(--rc-surface-active);
+.is-chips .seg-btn.active,
+.is-chips .seg-btn.active:hover {
+  color: var(--rc-state-selected-text);
 }
 
 /* ---------- marker：带外框分段 ---------- */
@@ -234,10 +245,6 @@ const onGroupKeydown = (event) => {
   padding: 0 12px 0 9px;
   border-radius: var(--rc-radius-sm);
   font-size: var(--rc-fs-body);
-}
-
-.is-marker .seg-btn.active {
-  background: var(--rc-surface-active);
 }
 
 /* 提醒小圆点：贴在标签右上角，不占宽度，出现 / 消失时按钮不跳动 */

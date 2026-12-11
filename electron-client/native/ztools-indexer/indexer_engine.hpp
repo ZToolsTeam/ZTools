@@ -74,7 +74,7 @@ public:
         [this](const std::string& root_utf8) {
           EnqueueUsnVolumeRescan(root_utf8);
         },
-        500
+        1500
       );
     }
 #endif
@@ -100,7 +100,7 @@ public:
 
 #ifdef _WIN32
     if (usn_watcher_) {
-      usn_watcher_->StopAll();
+      usn_watcher_->StopAll(true);
     }
 #endif
 
@@ -164,7 +164,7 @@ public:
 
     const auto snap = GetSnapshot();
     if (!snap || snap->index.Size() == 0) return false;
-    return IndexSnapshotCache::Save(target_path, snap->index.GetEntries(), snap->tracked_volumes);
+    return IndexSnapshotCache::SaveIndex(target_path, snap->index, snap->tracked_volumes);
   }
 
   // 清空内存快照与 USN 监听器，释放常驻内存
@@ -173,7 +173,7 @@ public:
     all_drives_mode_.store(false, std::memory_order_release);
 #ifdef _WIN32
     if (usn_watcher_) {
-      usn_watcher_->StopAll();
+      usn_watcher_->StopAll(false);
     }
 #endif
     SetSnapshot(std::make_shared<const IndexSnapshot>());
@@ -378,6 +378,7 @@ private:
 
   struct BackgroundTask {
     TaskKind kind = TaskKind::SyncDrives;
+    std::string volume_key;
     std::shared_ptr<std::atomic<bool>> cancel_token;
     std::function<void()> on_superseded;
     std::function<void()> run;
@@ -442,8 +443,17 @@ private:
   }
 
   void SetSnapshot(std::shared_ptr<const IndexSnapshot> next) {
-    std::lock_guard<std::mutex> lk(snapshot_mutex_);
-    snapshot_ = std::move(next);
+    std::shared_ptr<const IndexSnapshot> old;
+    {
+      std::lock_guard<std::mutex> lk(snapshot_mutex_);
+      old = std::move(snapshot_);
+      snapshot_ = std::move(next);
+    }
+    // 锁外析构旧快照，避免释放数十万字符串期间阻塞并发搜索，并在 Windows 下整理进程堆碎片
+    old.reset();
+#ifdef _WIN32
+    HeapCompact(GetProcessHeap(), 0);
+#endif
   }
 
   static ztools::sidecar::JsonValue BuildDrivesJson(const std::shared_ptr<const IndexSnapshot>& snap) {
@@ -547,7 +557,7 @@ private:
         item.set("size", ztools::sidecar::JsonValue(static_cast<int64_t>(f.size)));
         item.set("mtime", ztools::sidecar::JsonValue(static_cast<int64_t>(f.mtime)));
         item.set("acronym", ztools::sidecar::JsonValue(f.acronym));
-        item.set("pinyin", ztools::sidecar::JsonValue(f.pinyin_full));
+        item.set("pinyin", ztools::sidecar::JsonValue(f.pinyin_full.empty() ? f.name_lower : f.pinyin_full));
         filesArr.push_back(item);
       }
       res.set("files", filesArr);
@@ -610,11 +620,13 @@ private:
       BackgroundTask task;
       if (req.method == "index_path") {
         task.kind = TaskKind::IndexPath;
-        // 取消进行中的旧扫描，并丢弃队列里积压的旧 index_path 任务避免重复扫盘
+        // 取消进行中的旧扫描，并丢弃队列里积压的旧 index_path 及陈旧 USN 增量任务避免重复扫盘与内存堆积
         auto cancel_token = ReplaceActiveScanTokenLocked();
         task.cancel_token = cancel_token;
         for (auto it = bg_queue_.begin(); it != bg_queue_.end();) {
-          if (it->kind == TaskKind::IndexPath) {
+          if (it->kind == TaskKind::IndexPath ||
+              it->kind == TaskKind::UsnUpdate ||
+              it->kind == TaskKind::UsnRescan) {
             if (it->cancel_token) {
               it->cancel_token->store(true, std::memory_order_relaxed);
             }
@@ -679,23 +691,54 @@ private:
   }
 
   void EnqueueUsnVolumeUpdate(const std::string& root_utf8, std::vector<FileEntry>&& updated_entries) {
+    const std::string vol_key = NormalizeRootKey(root_utf8);
     auto shared_entries = std::make_shared<std::vector<FileEntry>>(std::move(updated_entries));
-    std::lock_guard<std::mutex> lk(bg_mutex_);
-    if (bg_stop_) return;
-    BackgroundTask task;
-    task.kind = TaskKind::UsnUpdate;
-    task.run = [this, root_utf8, shared_entries]() {
-      ApplySingleVolumeEntries(root_utf8, std::move(*shared_entries));
-    };
-    bg_queue_.push_back(std::move(task));
+    std::vector<BackgroundTask> evicted_tasks;
+    {
+      std::lock_guard<std::mutex> lk(bg_mutex_);
+      if (bg_stop_) return;
+      // 同卷去重覆盖：每卷在后台队列中至多保留最新 1 份快照，彻底杜绝高频 I/O 下队列堆积数 GB 副本
+      for (auto it = bg_queue_.begin(); it != bg_queue_.end();) {
+        if (it->kind == TaskKind::UsnUpdate && it->volume_key == vol_key) {
+          evicted_tasks.push_back(std::move(*it));
+          it = bg_queue_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      BackgroundTask task;
+      task.kind = TaskKind::UsnUpdate;
+      task.volume_key = vol_key;
+      task.run = [this, root_utf8, shared_entries]() {
+        ApplySingleVolumeEntries(root_utf8, std::move(*shared_entries));
+      };
+      bg_queue_.push_back(std::move(task));
+    }
     bg_cv_.notify_one();
+    // 锁外立即销毁被覆盖的旧任务及其 shared_entries
+    evicted_tasks.clear();
   }
 
   void EnqueueUsnVolumeRescan(const std::string& root_utf8) {
+    const std::string vol_key = NormalizeRootKey(root_utf8);
     std::lock_guard<std::mutex> lk(bg_mutex_);
     if (bg_stop_) return;
+    // 同卷重扫任务去重，并顺带丢弃已过期的该卷 UsnUpdate
+    bool already_queued = false;
+    for (auto it = bg_queue_.begin(); it != bg_queue_.end();) {
+      if (it->kind == TaskKind::UsnUpdate && it->volume_key == vol_key) {
+        it = bg_queue_.erase(it);
+      } else if (it->kind == TaskKind::UsnRescan && it->volume_key == vol_key) {
+        already_queued = true;
+        ++it;
+      } else {
+        ++it;
+      }
+    }
+    if (already_queued) return;
     BackgroundTask task;
     task.kind = TaskKind::UsnRescan;
+    task.volume_key = vol_key;
     task.run = [this, root_utf8]() {
       RescanSingleUsnVolume(root_utf8);
     };
@@ -768,7 +811,7 @@ private:
         return;
       }
     }
-    if (IndexSnapshotCache::Save(target_path, snap->index.GetEntries(), snap->tracked_volumes)) {
+    if (IndexSnapshotCache::SaveIndex(target_path, snap->index, snap->tracked_volumes)) {
       last_cache_save_time_ = now;
     }
   }
@@ -777,24 +820,10 @@ private:
     if (global_stop_.load(std::memory_order_acquire)) return;
 
     const auto cur_snap = GetSnapshot();
-    const std::string norm_root = NormalizeRootKey(root_utf8);
-
-    std::vector<FileEntry> merged;
-    const auto& existing = cur_snap->index.GetEntries();
-    merged.reserve(existing.size() + volume_entries.size());
-    for (const auto& entry : existing) {
-      if (!PathMatchesNormalizedRoot(entry.path, norm_root)) {
-        merged.push_back(entry);
-      }
-    }
-    merged.insert(
-      merged.end(),
-      std::make_move_iterator(volume_entries.begin()),
-      std::make_move_iterator(volume_entries.end())
-    );
+    const std::vector<std::string> strip_roots = {NormalizeRootKey(root_utf8)};
 
     auto next_snap = std::make_shared<IndexSnapshot>();
-    next_snap->index.Build(std::move(merged));
+    next_snap->index.BuildReplacingRoots(cur_snap->index, strip_roots, std::move(volume_entries));
     next_snap->tracked_volumes = cur_snap->tracked_volumes;
     SetSnapshot(next_snap);
     MaybePersistCacheDebounced(next_snap, false);
@@ -803,10 +832,14 @@ private:
   void RescanSingleUsnVolume(const std::string& root_utf8) {
 #ifdef _WIN32
     if (global_stop_.load(std::memory_order_acquire)) return;
+    const auto snap = GetSnapshot();
+    const size_t vol_count = (snap && !snap->tracked_volumes.empty()) ? snap->tracked_volumes.size() : 1;
+    const size_t per_drive_quota = ComputePerDriveQuota(vol_count);
+
     std::vector<FileEntry> entries;
     UsnRealtimeWatcher::VolumeSeed seed;
     const std::wstring wroot = Utf8ToWide(root_utf8);
-    if (UsnRealtimeWatcher::ScanVolumeForWatch(wroot, entries, seed, &global_stop_, 0)) {
+    if (UsnRealtimeWatcher::ScanVolumeForWatch(wroot, entries, seed, &global_stop_, per_drive_quota)) {
       ApplySingleVolumeEntries(root_utf8, std::move(entries));
       if (usn_watcher_ && !global_stop_.load(std::memory_order_acquire)) {
         usn_watcher_->WatchVolumeFromSeed(std::move(seed));
@@ -892,31 +925,13 @@ private:
       norm_strip_roots.push_back(NormalizeRootKey(root));
     }
 
-    // 锁外直接读取不可变快照条目，零阻塞并发搜索
-    std::vector<FileEntry> merged_entries;
-    const auto& existing = cur_snap->index.GetEntries();
-    if (norm_strip_roots.empty()) {
-      merged_entries = existing;
-    } else {
-      merged_entries.reserve(existing.size());
-      for (const auto& entry : existing) {
-        bool stripped = false;
-        for (const auto& norm_root : norm_strip_roots) {
-          if (PathMatchesNormalizedRoot(entry.path, norm_root)) {
-            stripped = true;
-            break;
-          }
-        }
-        if (!stripped) {
-          merged_entries.push_back(entry);
-        }
-      }
-    }
-
+    std::vector<FileEntry> new_entries;
+#ifdef _WIN32
+    std::vector<UsnRealtimeWatcher::VolumeSeed> pending_usn_seeds;
+#endif
     if (!added_vols.empty() && !global_stop_.load(std::memory_order_acquire)) {
       const size_t per_drive_quota = ComputePerDriveQuota(desired.size());
       std::vector<ConcurrentDirectoryScanner::RootTarget> fallback_targets;
-      std::vector<FileEntry> new_entries;
 
       for (size_t i = 0; i < added_vols.size(); ++i) {
         if (global_stop_.load(std::memory_order_acquire)) break;
@@ -926,7 +941,7 @@ private:
           if (usn_watcher_) {
             UsnRealtimeWatcher::VolumeSeed seed;
             if (UsnRealtimeWatcher::ScanVolumeForWatch(added_vols[i].root, new_entries, seed, &global_stop_, per_drive_quota)) {
-              usn_watcher_->WatchVolumeFromSeed(std::move(seed));
+              pending_usn_seeds.push_back(std::move(seed));
               usn_ok = true;
             }
           } else {
@@ -952,12 +967,12 @@ private:
         quickScanner.ScanGroupedRoots(fallback_targets, dir_entries, quota, &boundary_dirs, &visited_tracker);
 
         if (!boundary_dirs.empty() && !dir_entries.empty() && !global_stop_.load(std::memory_order_acquire)) {
-          std::vector<FileEntry> quick_merged = merged_entries;
-          quick_merged.reserve(quick_merged.size() + new_entries.size() + dir_entries.size());
-          quick_merged.insert(quick_merged.end(), new_entries.begin(), new_entries.end());
-          quick_merged.insert(quick_merged.end(), dir_entries.begin(), dir_entries.end());
+          std::vector<FileEntry> quick_added;
+          quick_added.reserve(new_entries.size() + dir_entries.size());
+          quick_added.insert(quick_added.end(), new_entries.begin(), new_entries.end());
+          quick_added.insert(quick_added.end(), dir_entries.begin(), dir_entries.end());
           auto quick_snap = std::make_shared<IndexSnapshot>();
-          quick_snap->index.Build(std::move(quick_merged));
+          quick_snap->index.BuildReplacingRoots(cur_snap->index, norm_strip_roots, std::move(quick_added));
           quick_snap->tracked_volumes = desired;
           SetSnapshot(std::move(quick_snap));
         }
@@ -985,15 +1000,6 @@ private:
           );
         }
       }
-
-      if (!new_entries.empty()) {
-        merged_entries.reserve(merged_entries.size() + new_entries.size());
-        merged_entries.insert(
-          merged_entries.end(),
-          std::make_move_iterator(new_entries.begin()),
-          std::make_move_iterator(new_entries.end())
-        );
-      }
     }
 
     if (global_stop_.load(std::memory_order_acquire)) {
@@ -1001,10 +1007,18 @@ private:
     }
 
     auto next_snap = std::make_shared<IndexSnapshot>();
-    next_snap->index.Build(std::move(merged_entries));
+    next_snap->index.BuildReplacingRoots(cur_snap->index, norm_strip_roots, std::move(new_entries));
     next_snap->tracked_volumes = desired;
     summary.total_indexed = next_snap->index.Size();
     SetSnapshot(next_snap);
+#ifdef _WIN32
+    if (usn_watcher_) {
+      for (auto& seed : pending_usn_seeds) {
+        if (global_stop_.load(std::memory_order_acquire)) break;
+        usn_watcher_->WatchVolumeFromSeed(std::move(seed));
+      }
+    }
+#endif
     MaybePersistCacheDebounced(next_snap, false);
 
     auto t1 = std::chrono::high_resolution_clock::now();
@@ -1140,6 +1154,9 @@ private:
     std::vector<FileEntry> entries;
     std::string scanner_used = "concurrent_directory";
     std::vector<ConcurrentDirectoryScanner::DriveVolumeInfo> scanned_volumes;
+#ifdef _WIN32
+    std::vector<UsnRealtimeWatcher::VolumeSeed> pending_usn_seeds;
+#endif
 
     if (path_str == "*" || path_str == "all") {
       const uint32_t pre_scan_mask = ConcurrentDirectoryScanner::GetLogicalDriveMask();
@@ -1151,7 +1168,7 @@ private:
       size_t usn_volume_count = 0;
 
 #ifdef _WIN32
-      if (usn_watcher_) {
+      if (usn_watcher_ && !IsScanCancelled(cancel_token)) {
         usn_watcher_->ResetForStart();
       }
 #endif
@@ -1170,7 +1187,8 @@ private:
                   cancel_token.get(),
                   per_drive_max_entries
                 )) {
-              usn_watcher_->WatchVolumeFromSeed(std::move(seed));
+              // 暂存裁剪后的种子，待全盘快照切换完毕后再统一拉起 USN 监听线程，防止扫盘中途过早触发增量更新
+              pending_usn_seeds.push_back(std::move(seed));
               usn_ok = true;
               ++usn_volume_count;
             }
@@ -1273,6 +1291,15 @@ private:
     next_snap->tracked_volumes = std::move(scanned_volumes);
     const size_t total_indexed = next_snap->index.Size();
     SetSnapshot(next_snap);
+
+#ifdef _WIN32
+    if (usn_watcher_ && !IsScanCancelled(cancel_token)) {
+      for (auto& seed : pending_usn_seeds) {
+        if (IsScanCancelled(cancel_token)) break;
+        usn_watcher_->WatchVolumeFromSeed(std::move(seed));
+      }
+    }
+#endif
 
     if (total_indexed > 0 && !IsScanCancelled(cancel_token)) {
       MaybePersistCacheDebounced(next_snap, true);

@@ -14,11 +14,13 @@ export interface CollectSpotlightOptions {
   launch?: () => ChildProcessWithoutNullStreams
   signal?: AbortSignal
   cancelPrevious?: boolean
+  /** query 是 Spotlight 元数据谓词（如 `kMDItemFSName == "*.pdf"c`），不再按 `-name` 文件名匹配 */
+  predicate?: boolean
 }
 
 let activeDefaultSearchAbort: (() => void) | null = null
 
-function buildMdfindArgs(query: string): string[] {
+export function buildMdfindArgs(query: string, predicate = false): string[] {
   const roots = ['/Applications', '/System/Applications', os.homedir()].filter(Boolean)
   const onlyInArgs: string[] = []
   for (const root of roots) {
@@ -30,7 +32,7 @@ function buildMdfindArgs(query: string): string[] {
       // ignore inaccessible root
     }
   }
-  return ['-0', ...onlyInArgs, '-name', query]
+  return predicate ? ['-0', ...onlyInArgs, query] : ['-0', ...onlyInArgs, '-name', query]
 }
 
 /** Cancel any currently running default mdfind subprocess. */
@@ -60,7 +62,7 @@ export function collectSpotlightPaths(
     let stopping = false
     let degraded = false
     let killTimer: ReturnType<typeof setTimeout> | undefined
-    const child = options.launch?.() ?? spawn('/usr/bin/mdfind', buildMdfindArgs(query), { stdio: 'pipe' })
+    const child = options.launch?.() ?? spawn('/usr/bin/mdfind', buildMdfindArgs(query, options.predicate === true), { stdio: 'pipe' })
     child.stdin.end()
     const timer = setTimeout(() => stop(true), options.timeoutMs ?? 3000)
     const abortSelf = () => stop(true)
