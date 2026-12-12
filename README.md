@@ -4,7 +4,7 @@
 
 <h1 align="center">ZTools</h1>
 
-<p align="center">A desktop launcher and plugin toolbox for Windows and macOS</p>
+<p align="center">A free, open-source desktop launcher and plugin toolbox for macOS and Windows — an open-source Raycast &amp; uTools alternative</p>
 
 <p align="center">
   <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>

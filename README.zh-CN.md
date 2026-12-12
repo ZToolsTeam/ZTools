@@ -4,7 +4,7 @@
 
 <h1 align="center">ZTools</h1>
 
-<p align="center">面向 Windows 与 macOS 的桌面启动器与插件工具箱</p>
+<p align="center">面向 Windows 与 macOS 的免费开源桌面效率启动器与插件工具箱（macOS 端 Raycast 开源平替 · 双端 uTools 开源平替）</p>
 
 <p align="center">
   <a href="README.md">English</a> | <strong>简体中文</strong>
