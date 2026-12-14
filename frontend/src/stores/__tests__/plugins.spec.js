@@ -1585,4 +1585,36 @@ describe('性能优化与快照持久化契约（markRaw / 独立快照文件 / 
       expect(markRecentSpy).not.toHaveBeenCalled()
     })
   })
+
+  describe('搜索目录预热与 catalogRevision 响应式同步', () => {
+    beforeEach(() => {
+      setActivePinia(createPinia())
+      setupZtools()
+    })
+
+    it('warmCatalogForSearch 先加载本地快照递增 catalogRevision，再后台同步远程并静默兜底异常', async () => {
+      const store = usePluginsStore()
+      window.ztools.config.get = vi.fn(async (key, fallback, file) => {
+        if (file === 'catalog_snapshot.json' && key === 'plugins.catalog_snapshot') {
+          return JSON.stringify([{ pluginId: 'snap-ocr', name: '本地快照 OCR', category: '办公效率' }])
+        }
+        return fallback
+      })
+      catalogMocks.load.mockResolvedValueOnce([
+        { pluginId: 'remote-ocr', name: '远程 OCR', category: '办公效率', downloads: 50 }
+      ])
+
+      const initialRev = store.catalogRevision
+      await store.warmCatalogForSearch()
+      expect(store.catalogRevision).toBeGreaterThan(initialRev)
+      expect(store.getCatalogItems().some((p) => p.pluginId === 'remote-ocr')).toBe(true)
+
+      // 远程失败时仅警告不抛错
+      const storeFail = usePluginsStore(createPinia())
+      catalogMocks.load.mockRejectedValueOnce(new Error('CDN 超时'))
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      await expect(storeFail.warmCatalogForSearch()).resolves.toBeInstanceOf(Array)
+      warnSpy.mockRestore()
+    })
+  })
 })

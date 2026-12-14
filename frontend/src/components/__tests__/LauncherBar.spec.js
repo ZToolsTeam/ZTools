@@ -84,12 +84,22 @@ vi.mock('@/composables/useCommandSearch', async importOriginal => {
   }
 })
 const openPlugin = vi.fn().mockResolvedValue({ success: true })
+const installPluginMock = vi.fn().mockResolvedValue({ success: true })
+const restoreBundledPluginMock = vi.fn().mockResolvedValue({ success: true })
+const isBundledHiddenMock = vi.fn(() => false)
+const isInstallingMock = vi.fn(() => false)
+const isRevokedMock = vi.fn(() => false)
 vi.mock('@/stores/plugins', () => ({
   BUNDLED_VISIBILITY_SIGNAL: 'ztools_bundled_visibility',
   usePluginsStore: () => ({
     init: vi.fn().mockResolvedValue(),
     openPlugin,
-    isBundledHidden: () => false,
+    installPlugin: installPluginMock,
+    restoreBundledPlugin: restoreBundledPluginMock,
+    isBundledHidden: isBundledHiddenMock,
+    isInstalling: isInstallingMock,
+    isRevoked: isRevokedMock,
+    getRevokedReason: () => '',
     installedPlugins: []
   })
 }))
@@ -100,6 +110,17 @@ vi.mock('@/utils/windowMode', () => ({
   windowModeState: { launcherInitialQuery: '' }
 }))
 
+const ensureCanInstallMock = vi.fn().mockResolvedValue(true)
+vi.mock('@edition', async (importOriginal) => {
+  const actual = await importOriginal()
+  return {
+    ...actual,
+    auth: {
+      ...actual.auth,
+      ensureCanInstall: (...args) => ensureCanInstallMock(...args)
+    }
+  }
+})
 import LauncherBar from '../LauncherBar.vue'
 import ActionPanelModal from '@/declarative/components/ActionPanelModal.vue'
 import ShellAPI from '../../../public/js/cef-ipc/src/api/shell.js'
@@ -114,7 +135,7 @@ async function mountLauncher() {
     routes: [
       { path: '/', component: Empty },
       { path: '/launcher', component: Empty },
-      { path: '/details/:id', component: Empty },
+      { path: '/details/:pluginId', name: 'details', component: Empty },
       { path: '/list', name: 'list', component: Empty },
       { path: '/advanced-settings', name: 'advanced-settings', component: Empty },
       { path: '/popout/:pluginId', name: 'popout', component: Empty }
@@ -1514,6 +1535,105 @@ describe('LauncherBar 原生图标异步响应式更新与系统工具直出展�
       const tileImg = wrapper.find('.launcher-pinned-tile img.launcher-pinned-app-icon')
       expect(tileImg.exists()).toBe(true)
       expect(tileImg.attributes('src')).toBe(validIcon)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+})
+
+describe('LauncherBar 未安装市场插件展示与安装/详情闭环', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    searchQuery.value = 'ocr'
+    items.value = []
+    pinned.value = []
+    installPluginMock.mockReset().mockResolvedValue({ success: true })
+    restoreBundledPluginMock.mockReset().mockResolvedValue({ success: true })
+    isBundledHiddenMock.mockReset().mockReturnValue(false)
+    isInstallingMock.mockReset().mockReturnValue(false)
+    isRevokedMock.mockReset().mockReturnValue(false)
+  })
+  afterEach(() => {
+    delete window.__ztoolsLauncher
+    vi.restoreAllMocks()
+    document.body.innerHTML = ''
+  })
+
+  it('全为未安装市场插件时仍保留「未安装」状态标签不被隐藏，Enter 展开工作台详情、Ctrl+Enter 触发安装、Ctrl+P 不固定', async () => {
+    const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { expandToDashboard, hide: vi.fn().mockResolvedValue() }
+    items.value = [
+      { key: 'market-plugin:ocr-a', pluginId: 'ocr-a', type: 'market-plugin', name: 'OCR 识别 A', badge: '未安装', actionLabel: '查看详情' },
+      { key: 'market-plugin:ocr-b', pluginId: 'ocr-b', type: 'market-plugin', name: 'OCR 识别 B', badge: '未安装', actionLabel: '查看详情' }
+    ]
+
+    const { wrapper } = await mountLauncher()
+    try {
+      const rows = wrapper.findAll('.launcher-row')
+      expect(rows).toHaveLength(2)
+      expect(wrapper.vm.$.setupState.isUniformResultType).toBe(false)
+      expect(rows[0].find('.launcher-row-tag').text()).toBe('未安装')
+      expect(rows[1].find('.launcher-row-tag').text()).toBe('未安装')
+
+      // 底栏展示「安装 Ctrl+Enter」提示
+      expect(wrapper.find('.launcher-foot').text()).toContain('安装')
+
+      // Ctrl+P 不触发固定
+      const input = wrapper.find('#launcherQuery')
+      await input.trigger('keydown', { key: 'p', ctrlKey: true })
+      expect(setItemPinnedMock).not.toHaveBeenCalled()
+      expect(toggleItemPinMock).not.toHaveBeenCalled()
+
+      // Ctrl+K 动作面板包含「查看详情」、「立即安装插件」与「在插件市场搜索」
+      const panel = await openPanel(wrapper)
+      expect(pick(panel, '查看详情')).toBeTruthy()
+      expect(pick(panel, '立即安装插件')).toBeTruthy()
+      expect(pick(panel, '在插件市场搜索「ocr」')).toBeTruthy()
+      wrapper.vm.$.setupState.actionPanelVisible = false
+      await flushPromises()
+
+      // Ctrl+Enter 立即安装：先测未登录回调展开工作台，再测已授权自动以 autoOpen: false 安装
+      ensureCanInstallMock.mockReset()
+        .mockImplementationOnce(async (opts) => {
+          opts?.onUnauthenticated?.()
+          return false
+        })
+        .mockResolvedValueOnce(true)
+
+      await input.trigger('keydown', { key: 'Enter', ctrlKey: true })
+      await flushPromises()
+      expect(wrapper.find('.launcher-foot').text()).toContain('请先在工作台登录')
+      expect(expandToDashboard).toHaveBeenCalledWith('/details/ocr-a')
+      expect(installPluginMock).not.toHaveBeenCalled()
+
+      expandToDashboard.mockClear()
+      await input.trigger('keydown', { key: 'Enter', ctrlKey: true })
+      await flushPromises()
+      expect(ensureCanInstallMock).toHaveBeenCalledTimes(2)
+      expect(installPluginMock).toHaveBeenCalledWith('ocr-a', { autoOpen: false })
+      expect(wrapper.find('.launcher-foot').text()).toContain('安装完成')
+
+      // Enter 展开工作台跳转详情页
+      await input.trigger('keydown', { key: 'Enter' })
+      await flushPromises()
+      expect(expandToDashboard).toHaveBeenCalledWith('/details/ocr-a')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('已隐藏的随包内置插件在悬浮条 Enter 时直接本地还原并启动', async () => {
+    isBundledHiddenMock.mockImplementation((id) => id === 'qr-code')
+    items.value = [
+      { key: 'market-plugin:qr-code', pluginId: 'qr-code', type: 'market-plugin', isBundledHidden: true, name: '二维码生成', badge: '未安装', actionLabel: '恢复并打开' }
+    ]
+    const { wrapper } = await mountLauncher()
+    try {
+      const input = wrapper.find('#launcherQuery')
+      await input.trigger('keydown', { key: 'Enter' })
+      await flushPromises()
+      expect(restoreBundledPluginMock).toHaveBeenCalledWith('qr-code')
+      expect(installPluginMock).not.toHaveBeenCalled()
     } finally {
       wrapper.unmount()
     }

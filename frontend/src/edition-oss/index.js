@@ -65,7 +65,7 @@ export const pluginDetailSections = Object.freeze([])
 export const auth = Object.freeze({
   isAuthenticated: async () => false,
   /** 安装插件前的登录检查：返回 false 表示已提示登录、不要继续安装。开源版总是放行 */
-  ensureCanInstall: async () => true
+  ensureCanInstall: async (_options = {}) => true
 })
 
 /**

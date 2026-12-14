@@ -485,8 +485,11 @@ export const usePluginsStore = defineStore('plugins', {
     recommendedErrorKey: null,
     // 各分类下当前系统可用的插件数；null 表示还没算出来（此时不隐藏任何分类）
     categoryCounts: null,
+    // 市场全量目录版本号（浅信号，避免将大数组放入深度响应式 Proxy）
+    catalogRevision: 0,
     // 初始化状态（防重入）
     _initPromise: null,
+    _catalogWarmPromise: null,
     // 插件列表内存缓存
     _listCache: {},           // { [cacheKey]: { data, timestamp } }
     _listCacheTTL: 2 * 60 * 1000  // 2分钟 TTL
@@ -711,9 +714,12 @@ export const usePluginsStore = defineStore('plugins', {
       }
       await this.fetchInstalledPlugins()
 
-      // 收藏详情依赖市场接口，不阻塞首屏
+      // 收藏详情与市场搜索目录均不阻塞首屏
       this.fetchFavoritePlugins().catch((err) => {
         console.warn('[plugins] 后台加载收藏插件失败:', err)
+      })
+      this.warmCatalogForSearch().catch((err) => {
+        console.warn('[plugins] 后台预热搜索目录失败:', err)
       })
     },
 
@@ -850,6 +856,46 @@ export const usePluginsStore = defineStore('plugins', {
       return Boolean(this._catalogManager?.hasFreshCatalog?.())
     },
 
+    /** 读取当前已缓存的完整市场目录（供搜索内核只读消费） */
+    getCatalogItems() {
+      return Array.isArray(this._catalogManager?._catalog) ? this._catalogManager._catalog : []
+    },
+
+    /**
+     * 为悬浮条与搜索栏非阻塞预热市场目录：
+     * 先加载本地持久化快照实现离线零延迟检索，再后台静默同步远程目录。
+     */
+    async warmCatalogForSearch() {
+      if (this._catalogWarmPromise) return this._catalogWarmPromise
+      const manager = this._getCatalogManager()
+      if (manager.hasFreshCatalog()) {
+        this._syncCatalogDerivedState(manager._catalog)
+        return manager._catalog
+      }
+
+      this._catalogWarmPromise = (async () => {
+        try {
+          if (typeof manager.ensureLocalSnapshotLoaded === 'function') {
+            const snap = await manager.ensureLocalSnapshotLoaded()
+            if (Array.isArray(snap?.catalog) && snap.catalog.length > 0) {
+              this._syncCatalogDerivedState(snap.catalog)
+            }
+          }
+          if (!manager.hasFreshCatalog()) {
+            const { catalog } = await manager.ensureCatalog(false)
+            this._syncCatalogDerivedState(catalog)
+          }
+        } catch (err) {
+          console.warn('[plugins] 预热市场目录失败:', err)
+        } finally {
+          this._catalogWarmPromise = null
+        }
+        return this.getCatalogItems()
+      })()
+
+      return this._catalogWarmPromise
+    },
+
     /**
      * 收口目录派生状态同步（下架状态、分类计数、已安装插件元数据补齐）：
      * 同一份目录引用与同一已安装状态快照下幂等跳过，消除连续查询时的重复全量扫描与序列化。
@@ -860,8 +906,9 @@ export const usePluginsStore = defineStore('plugins', {
       const rawCatalog = toRaw(catalog)
       const installedRef = toRaw(this.installedPlugins)
       const installedSetRef = toRaw(this.installedSet)
+      const catalogRefChanged = rawThis._lastDerivedCatalogRef !== rawCatalog
       if (
-        rawThis._lastDerivedCatalogRef === rawCatalog &&
+        !catalogRefChanged &&
         rawThis._lastDerivedInstalledRev === this._installedRevision &&
         rawThis._lastDerivedInstalledPluginsRef === installedRef &&
         rawThis._lastDerivedInstalledSetRef === installedSetRef
@@ -871,6 +918,9 @@ export const usePluginsStore = defineStore('plugins', {
       this._applyRevocations(catalog)
       this._updateCategoryCounts(catalog)
       this._patchInstalledFromCatalog(catalog)
+      if (catalogRefChanged) {
+        this.catalogRevision += 1
+      }
       rawThis._lastDerivedCatalogRef = rawCatalog
       rawThis._lastDerivedInstalledRev = this._installedRevision
       rawThis._lastDerivedInstalledPluginsRef = toRaw(this.installedPlugins)

@@ -257,31 +257,61 @@ function updateType(params: UpdatePackageParams): 'app' | 'web' {
   return params.type === 'web' ? 'web' : 'app'
 }
 
-async function isUsableDownload(operation: DownloadOperation): Promise<boolean> {
+function resolveExpectedPackageExtension(
+  platform: NodeJS.Platform,
+  downloadUrl: URL
+): string {
+  if (platform === 'darwin') return '.dmg'
+  return downloadUrl.pathname.toLowerCase().endsWith('.zip') ? '.zip' : '.exe'
+}
+
+function normalizePathKey(filePath: string, platform: NodeJS.Platform): string {
+  const resolved = path.resolve(filePath)
+  return platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+/**
+ * 校验本地安装包/ZIP 是否与线上包一致：
+ * 1. 必须为非符号链接的普通非空文件；
+ * 2. 若线上声明了 fileSize > 0，文件字节数必须精确一致（O(1) 快速排除）；
+ * 3. 流式计算文件真实 SHA-256，必须与线上期望摘要完全一致。
+ */
+async function verifyLocalPackageMatches(
+  filePath: string,
+  expectedChecksum: string,
+  expectedFileSize: number,
+  signal?: AbortSignal
+): Promise<{ size: number } | null> {
+  const normalizedChecksum = normalizeChecksum(expectedChecksum)
+  if (!normalizedChecksum) return null
   try {
-    const stats = await fs.stat(operation.path)
-    if (!stats.isFile()) return false
-    if (operation.fileSize > 0 && stats.size !== operation.fileSize) return false
-    if (operation.checksum) {
-      const file = await fs.open(operation.path, 'r')
-      const hash = createHash('sha256')
-      const buffer = Buffer.allocUnsafe(1024 * 1024)
-      try {
-        for (;;) {
-          const read = await file.read(buffer, 0, buffer.length, null)
-          if (read.bytesRead === 0) break
-          hash.update(buffer.subarray(0, read.bytesRead))
-        }
-      } finally {
-        await file.close()
+    signal?.throwIfAborted()
+    const stats = await fs.lstat(filePath)
+    if (stats.isSymbolicLink() || !stats.isFile() || stats.size <= 0) return null
+    if (expectedFileSize > 0 && stats.size !== expectedFileSize) return null
+    const file = await fs.open(filePath, 'r')
+    const hash = createHash('sha256')
+    const buffer = Buffer.allocUnsafe(1024 * 1024)
+    try {
+      for (;;) {
+        signal?.throwIfAborted()
+        const read = await file.read(buffer, 0, buffer.length, null)
+        if (read.bytesRead === 0) break
+        hash.update(buffer.subarray(0, read.bytesRead))
       }
-      const digest = hash.digest('hex')
-      if (digest !== operation.checksum) return false
+    } finally {
+      await file.close()
     }
-    return true
-  } catch {
-    return false
+    if (hash.digest('hex') !== normalizedChecksum) return null
+    return { size: stats.size }
+  } catch (error) {
+    if (signal?.aborted) throw error
+    return null
   }
+}
+
+async function isUsableDownload(operation: DownloadOperation, signal?: AbortSignal): Promise<boolean> {
+  return (await verifyLocalPackageMatches(operation.path, operation.checksum, operation.fileSize, signal)) !== null
 }
 
 function metadataFor(operation: DownloadOperation, state: DownloadState): DownloadMetadata {
@@ -355,29 +385,77 @@ function createUpdaterEnvironment(): NodeJS.ProcessEnv {
   return environment
 }
 
+function createAppStoppingError(): ZToolsError {
+  return new ZToolsError(errorCodes.appStopping, 'Application is exiting', {
+    i18nKey: 'error.APP_STOPPING'
+  })
+}
+
+function isAppStoppingReason(reason: unknown): boolean {
+  if (reason === errorCodes.appStopping) return true
+  return reason instanceof ZToolsError && reason.code === errorCodes.appStopping
+}
+
+/** 启动外部更新器/安装器进程的选项 */
+export interface RunUpdaterOptions {
+  /** 是否隐藏子进程窗口（默认 true；启动可视化更新器时设为 false） */
+  windowsHide?: boolean
+}
+
 function runUpdaterAndWait(
   executable: string,
   argumentsList: string[],
-  cwd: string
+  cwd: string,
+  signal?: AbortSignal,
+  options?: RunUpdaterOptions
 ): Promise<number> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(isAppStoppingReason(signal.reason) ? createAppStoppingError() : (signal.reason instanceof Error ? signal.reason : new Error('Updater launch aborted')))
+      return
+    }
     const child = spawn(executable, argumentsList, {
       cwd,
       detached: true,
       env: createUpdaterEnvironment(),
       stdio: 'ignore',
-      windowsHide: true
+      windowsHide: options?.windowsHide ?? true
     })
-    child.once('error', reject)
-    child.once('close', (code, signal) => {
+    let settled = false
+    const cleanup = (): void => {
+      child.removeListener('error', onError)
+      child.removeListener('close', onClose)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const onAbort = (): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      // 保留无害 error 监听，防止脱离进程后续发出 error 事件导致未捕获异常
+      child.on('error', () => undefined)
+      reject(isAppStoppingReason(signal?.reason) ? createAppStoppingError() : (signal?.reason instanceof Error ? signal.reason : new Error('Updater wait aborted')))
+    }
+    const onError = (error: Error): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(error)
+    }
+    const onClose = (code: number | null, closeSignal: NodeJS.Signals | null): void => {
+      if (settled) return
+      settled = true
+      cleanup()
       if (code === null) {
-        reject(new Error(signal
-          ? t('update.updaterNoExitCodeWithSignal', { signal })
+        reject(new Error(closeSignal
+          ? t('update.updaterNoExitCodeWithSignal', { signal: closeSignal })
           : t('update.updaterNoExitCode')))
         return
       }
       resolve(code)
-    })
+    }
+    child.once('error', onError)
+    child.once('close', onClose)
+    signal?.addEventListener('abort', onAbort, { once: true })
     child.unref()
   })
 }
@@ -451,6 +529,10 @@ export interface UpdateServiceOptions {
   isPackaged?: boolean
   /** 可选注入 Windows 更新包 Authenticode 验签实现，便于单测 */
   verifyWindowsInstallerImpl?: WindowsInstallerVerifier
+  /** 应用更新向外部更新器/安装器交接前的预处理钩子（如暂停索引服务自动重连） */
+  onBeforeAppHandoff?: () => Promise<void> | void
+  /** 应用更新交接中止（如用户取消 UAC 或更新器失败）后的恢复钩子 */
+  onAppHandoffAborted?: () => Promise<void> | void
 }
 
 export class UpdateService {
@@ -466,6 +548,8 @@ export class UpdateService {
   readonly #runUpdater: typeof runUpdaterAndWait
   readonly #isPackaged: boolean
   readonly #verifyWindowsInstaller: WindowsInstallerVerifier
+  readonly #onBeforeAppHandoff: (() => Promise<void> | void) | undefined
+  readonly #onAppHandoffAborted: (() => Promise<void> | void) | undefined
   readonly #operations = new Map<string, DownloadOperation>()
   readonly #downloadPromises = new Map<string, Promise<{
     success: true
@@ -478,6 +562,7 @@ export class UpdateService {
   readonly #progressListeners = new Set<UpdateProgressListener>()
   readonly #installing = new Set<string>()
   readonly #activeDownloads = new Set<Promise<unknown>>()
+  readonly #pendingCleanups = new Set<Promise<unknown>>()
   #installQueue: Promise<void> = Promise.resolve()
   #appHandoffStarted = false
   readonly #stopping = new AbortController()
@@ -511,6 +596,8 @@ export class UpdateService {
         signal
       })
     )
+    this.#onBeforeAppHandoff = options.onBeforeAppHandoff
+    this.#onAppHandoffAborted = options.onAppHandoffAborted
   }
 
   #assertUpdateSupported(params: UpdatePackageParams): void {
@@ -522,9 +609,25 @@ export class UpdateService {
     throw new ZToolsError(errorCodes.notSupported, t('update.unsupportedEnvironment'))
   }
 
+  /** 是否已向外部更新安装器完成应用更新交接（用于退出阶段放行与免死锁） */
+  get isAppHandoffInProgress(): boolean {
+    return this.#appHandoffStarted
+  }
+
   onProgress(listener: UpdateProgressListener): () => void {
     this.#progressListeners.add(listener)
     return () => this.#progressListeners.delete(listener)
+  }
+
+  #collectActiveDownloadPathKeys(): Set<string> {
+    const active = new Set<string>()
+    for (const operation of this.#operations.values()) {
+      if (operation.state === 'downloading' || operation.started || this.#installing.has(operation.operationId)) {
+        active.add(normalizePathKey(operation.path, this.#platform))
+        active.add(normalizePathKey(operation.metadataPath, this.#platform))
+      }
+    }
+    return active
   }
 
   async #findPersistedDownload(
@@ -533,13 +636,25 @@ export class UpdateService {
     version: string,
     downloadUrl: string,
     checksum: string,
-    fileSize: number
-  ): Promise<DownloadOperation | undefined> {
+    fileSize: number,
+    expectedExtension: string,
+    signal?: AbortSignal
+  ): Promise<{ operation: DownloadOperation; size: number } | undefined> {
     const entries = await fs.readdir(downloadRoot, { withFileTypes: true }).catch(() => undefined)
     if (!entries) return undefined
+    const activePathKeys = this.#collectActiveDownloadPathKeys()
+    const checkedPackageKeys = new Set<string>()
+    const safeVersion = version.replace(/[^0-9A-Za-z.-]/g, '_')
+    const sameVersionPrefix = `${type}-${safeVersion}-`.toLowerCase()
+
+    // 第一阶段：扫描带元数据 JSON 的已下载包（含历史异常中断残留的 started 包），严格校验文件与线上一致
     for (const entry of entries) {
+      signal?.throwIfAborted()
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue
       const metadataPath = path.join(downloadRoot, entry.name)
+      const metadataKey = normalizePathKey(metadataPath, this.#platform)
+      if (activePathKeys.has(metadataKey)) continue
+
       let metadata: Partial<DownloadMetadata>
       try {
         metadata = JSON.parse(await fs.readFile(metadataPath, 'utf8')) as Partial<DownloadMetadata>
@@ -547,41 +662,117 @@ export class UpdateService {
         await fs.rm(metadataPath, { force: true }).catch(() => undefined)
         continue
       }
-      if (metadata.state === 'downloading' || metadata.state === 'started') continue
       if (
         metadata.schemaVersion !== DOWNLOAD_METADATA_SCHEMA_VERSION ||
-        (metadata.state !== 'downloaded' && metadata.state !== 'started') ||
-        typeof metadata.operationId !== 'string' ||
         metadata.type !== type ||
-        metadata.version !== version ||
-        metadata.downloadUrl !== downloadUrl ||
-        metadata.checksum !== checksum ||
-        metadata.fileSize !== fileSize ||
         typeof metadata.path !== 'string' ||
         !isDirectDownloadPath(downloadRoot, metadata.path)
       ) {
         continue
       }
-      const operation: DownloadOperation = {
-        operationId: metadata.operationId,
-        type,
-        version,
-        downloadUrl,
-        checksum,
-        fileSize,
-        path: path.resolve(metadata.path),
-        metadataPath,
-        controller: new AbortController(),
-        state: metadata.state,
-        started: false
+      const candidatePath = path.resolve(metadata.path)
+      const candidateKey = normalizePathKey(candidatePath, this.#platform)
+      if (activePathKeys.has(candidateKey)) continue
+      if (metadata.state === 'downloading') {
+        checkedPackageKeys.add(candidateKey)
+        continue
       }
-      if (await isUsableDownload(operation)) {
+      if (metadata.state !== 'downloaded' && metadata.state !== 'started') continue
+      if (metadata.state === 'started') {
+        // 本进程正在进行应用更新交接或正在安装该任务时不得复用
+        const inProgressOperation = typeof metadata.operationId === 'string'
+          ? this.#operations.get(metadata.operationId)
+          : undefined
+        if (
+          (type === 'app' && this.#appHandoffStarted) ||
+          (typeof metadata.operationId === 'string' && this.#installing.has(metadata.operationId)) ||
+          inProgressOperation?.started === true
+        ) {
+          checkedPackageKeys.add(candidateKey)
+          continue
+        }
+      }
+      if (path.extname(candidatePath).toLowerCase() !== expectedExtension) continue
+      checkedPackageKeys.add(candidateKey)
+
+      const metadataChecksum = typeof metadata.checksum === 'string' ? normalizeChecksum(metadata.checksum) : ''
+      if (metadata.version !== version) continue
+
+      const verified = await verifyLocalPackageMatches(candidatePath, checksum, fileSize, signal)
+      if (verified) {
+        const operationId = typeof metadata.operationId === 'string' && metadata.operationId.trim() !== ''
+          ? metadata.operationId
+          : randomUUID()
+        const operation: DownloadOperation = {
+          operationId,
+          type,
+          version,
+          downloadUrl,
+          checksum,
+          fileSize: verified.size,
+          path: candidatePath,
+          metadataPath,
+          controller: new AbortController(),
+          state: 'downloaded',
+          started: false
+        }
+        if (
+          metadata.state !== 'downloaded' ||
+          metadata.downloadUrl !== downloadUrl ||
+          metadataChecksum !== checksum ||
+          metadata.fileSize !== verified.size
+        ) {
+          await persistDownloadMetadata(operation, 'downloaded').catch(() => undefined)
+        }
         this.#operations.set(operation.operationId, operation)
-        return operation
+        return { operation, size: verified.size }
       }
-      await fs.rm(operation.path, { force: true }).catch(() => undefined)
+
+      // 命中同版本但本地文件与线上包不一致（损坏/被替换/线上重新发包），立即清理避免残留
+      await fs.rm(candidatePath, { force: true }).catch(() => undefined)
       await fs.rm(metadataPath, { force: true }).catch(() => undefined)
     }
+
+    // 第二阶段：扫描 Downloads 目录下无元数据的直接安装包/ZIP，若大小与 SHA-256 与线上包一致则直接复用
+    for (const entry of entries) {
+      signal?.throwIfAborted()
+      if (!entry.isFile() || entry.isSymbolicLink()) continue
+      const lowerName = entry.name.toLowerCase()
+      if (lowerName.endsWith('.json') || lowerName.endsWith('.tmp') || lowerName.endsWith('.part')) continue
+      if (path.extname(lowerName) !== expectedExtension) continue
+
+      const candidatePath = path.resolve(downloadRoot, entry.name)
+      const candidateKey = normalizePathKey(candidatePath, this.#platform)
+      if (activePathKeys.has(candidateKey) || checkedPackageKeys.has(candidateKey)) continue
+      checkedPackageKeys.add(candidateKey)
+
+      const verified = await verifyLocalPackageMatches(candidatePath, checksum, fileSize, signal)
+      if (verified) {
+        const operationId = randomUUID()
+        const operation: DownloadOperation = {
+          operationId,
+          type,
+          version,
+          downloadUrl,
+          checksum,
+          fileSize: verified.size,
+          path: candidatePath,
+          metadataPath: candidatePath + '.json',
+          controller: new AbortController(),
+          state: 'downloaded',
+          started: false
+        }
+        await persistDownloadMetadata(operation, 'downloaded').catch(() => undefined)
+        this.#operations.set(operation.operationId, operation)
+        return { operation, size: verified.size }
+      }
+
+      // 仅清理本服务命名的同版本失效残包，避免误删用户放置的其他文件
+      if (lowerName.startsWith(sameVersionPrefix)) {
+        await fs.rm(candidatePath, { force: true }).catch(() => undefined)
+      }
+    }
+
     return undefined
   }
 
@@ -657,6 +848,55 @@ export class UpdateService {
     }
   }
 
+  async #findInMemoryDownload(
+    type: 'app' | 'web',
+    version: string,
+    downloadUrl: string,
+    expectedChecksum: string,
+    fileSize: number,
+    expectedExtension: string,
+    signal: AbortSignal
+  ): Promise<{ operation: DownloadOperation; size: number } | undefined> {
+    for (const operation of [...this.#operations.values()]) {
+      signal.throwIfAborted()
+      if (
+        operation.started ||
+        operation.state !== 'downloaded' ||
+        this.#installing.has(operation.operationId) ||
+        operation.type !== type ||
+        operation.version !== version
+      ) continue
+      if (path.extname(operation.path).toLowerCase() !== expectedExtension) continue
+      if (operation.checksum !== expectedChecksum) {
+        this.#operations.delete(operation.operationId)
+        await fs.rm(operation.path, { force: true }).catch(() => undefined)
+        await fs.rm(operation.metadataPath, { force: true }).catch(() => undefined)
+        continue
+      }
+      const verified = await verifyLocalPackageMatches(
+        operation.path,
+        expectedChecksum,
+        fileSize > 0 ? fileSize : operation.fileSize,
+        signal
+      )
+      if (verified) {
+        const needsRefresh =
+          operation.downloadUrl !== downloadUrl ||
+          operation.fileSize !== verified.size
+        operation.downloadUrl = downloadUrl
+        operation.fileSize = verified.size
+        if (needsRefresh) {
+          await persistDownloadMetadata(operation, 'downloaded').catch(() => undefined)
+        }
+        return { operation, size: verified.size }
+      }
+      this.#operations.delete(operation.operationId)
+      await fs.rm(operation.path, { force: true }).catch(() => undefined)
+      await fs.rm(operation.metadataPath, { force: true }).catch(() => undefined)
+    }
+    return undefined
+  }
+
   async #download(params: UpdatePackageParams, requestSignal: AbortSignal): Promise<{
     success: true
     operationId: string
@@ -697,20 +937,33 @@ export class UpdateService {
     ) {
       throw new ZToolsError(errorCodes.permissionDenied, t('update.httpsOnly'))
     }
+    const expectedExtension = resolveExpectedPackageExtension(this.#platform, downloadUrl)
     const downloadRoot = path.join(this.#runtimePaths.transactionRoot, 'Downloads')
-    let existing: DownloadOperation | undefined
-    for (const operation of this.#operations.values()) {
-      if (operation.started || operation.state !== 'downloaded' || operation.type !== type || operation.version !== version ||
-          operation.downloadUrl !== params.downloadUrl || operation.checksum !== expectedChecksum ||
-          (fileSize > 0 && operation.fileSize !== fileSize)) continue
-      if (await isUsableDownload(operation)) {
-        existing = operation
-        break
-      }
-      this.#operations.delete(operation.operationId)
-    }
+    const existing = await this.#findInMemoryDownload(
+      type,
+      version,
+      params.downloadUrl,
+      expectedChecksum,
+      fileSize,
+      expectedExtension,
+      requestSignal
+    )
     if (existing) {
-      return { success: true, operationId: existing.operationId, status: 'downloaded', type, version: existing.version, path: existing.path }
+      this.#publishProgress({
+        operationId: existing.operation.operationId,
+        type,
+        downloaded: existing.size,
+        total: existing.size,
+        percent: 100
+      })
+      return {
+        success: true,
+        operationId: existing.operation.operationId,
+        status: 'downloaded',
+        type,
+        version: existing.operation.version,
+        path: existing.operation.path
+      }
     }
     const persisted = await this.#findPersistedDownload(
       downloadRoot,
@@ -718,23 +971,31 @@ export class UpdateService {
       version,
       params.downloadUrl,
       expectedChecksum,
-      fileSize
+      fileSize,
+      expectedExtension,
+      requestSignal
     )
     if (persisted) {
+      this.#publishProgress({
+        operationId: persisted.operation.operationId,
+        type,
+        downloaded: persisted.size,
+        total: persisted.size,
+        percent: 100
+      })
       return {
         success: true,
-        operationId: persisted.operationId,
+        operationId: persisted.operation.operationId,
         status: 'downloaded',
         type,
         version,
-        path: persisted.path
+        path: persisted.operation.path
       }
     }
     const operationId = randomUUID()
     const controller = new AbortController()
     const safeVersion = params.version.replace(/[^0-9A-Za-z.-]/g, '_')
-    const extension = this.#platform === 'darwin' ? '.dmg' : downloadUrl.pathname.toLowerCase().endsWith('.zip') ? '.zip' : '.exe'
-    const target = path.join(downloadRoot, type + '-' + safeVersion + '-' + operationId + extension)
+    const target = path.join(downloadRoot, type + '-' + safeVersion + '-' + operationId + expectedExtension)
     const temporary = target + '.tmp'
     const operation: DownloadOperation = {
       operationId,
@@ -782,6 +1043,9 @@ export class UpdateService {
       }
       await fs.rename(temporary, target)
       operation.state = 'downloaded'
+      if (operation.fileSize === 0 && downloaded.size > 0) {
+        operation.fileSize = downloaded.size
+      }
       await persistDownloadMetadata(operation, 'downloaded')
       this.#publishProgress({
         operationId,
@@ -845,14 +1109,24 @@ export class UpdateService {
     checksum: string,
     signal: AbortSignal
   ): Promise<DownloadOperation | undefined> {
+    let expectedExtension: string | undefined
+    if (params.downloadUrl) {
+      try {
+        expectedExtension = resolveExpectedPackageExtension(this.#platform, new URL(params.downloadUrl))
+      } catch {
+        expectedExtension = undefined
+      }
+    }
     let download = [...this.#operations.values()].find((operation) =>
       !operation.started &&
       operation.state === 'downloaded' &&
       operation.type === type &&
       operation.version === version &&
-      (!params.downloadUrl || operation.downloadUrl === params.downloadUrl) &&
-      (!checksum || operation.checksum === checksum) &&
-      (!params.fileSize || operation.fileSize === params.fileSize)
+      (!expectedExtension || path.extname(operation.path).toLowerCase() === expectedExtension) &&
+      (checksum
+        ? operation.checksum === checksum
+        : (!params.downloadUrl || operation.downloadUrl === params.downloadUrl)) &&
+      (!params.fileSize || operation.fileSize === 0 || operation.fileSize === params.fileSize)
     )
     if (!download && params.downloadUrl) {
       const result = await this.download(params, signal)
@@ -876,7 +1150,7 @@ export class UpdateService {
     const requestedChecksum = params.checksum ? normalizeChecksum(params.checksum) : ''
     const download = await this.#resolveDownload(params, 'app', version, requestedChecksum, signal)
     if (!download) throw new ZToolsError(errorCodes.invalidRequest, t('update.noAppPackage'))
-    if (!download.checksum || !(await isUsableDownload(download))) {
+    if (!download.checksum || !(await isUsableDownload(download, signal))) {
       await fs.rm(download.path, { force: true }).catch(() => undefined)
       await fs.rm(download.metadataPath, { force: true }).catch(() => undefined)
       this.#operations.delete(download.operationId)
@@ -889,6 +1163,55 @@ export class UpdateService {
     this.#installing.add(download.operationId)
     const maintenanceRoot = path.join(this.#runtimePaths.transactionRoot, 'Maintenance', randomUUID())
     const appHandoffWasStarted = this.#appHandoffStarted
+    const isAppStopping = (): boolean =>
+      this.#stopping.signal.aborted || isAppStoppingReason(signal.reason)
+    let handedOffOnExit = false
+    const handoffStopController = new AbortController()
+    const syncHandoffStop = (): void => {
+      if (isAppStopping() && !handoffStopController.signal.aborted) {
+        handoffStopController.abort(errorCodes.appStopping)
+      }
+    }
+    const awaitUpdaterOrAppStop = async (
+      runPromise: Promise<number>
+    ): Promise<{ exitCode: number; handedOffOnExit: boolean }> => {
+      syncHandoffStop()
+      if (handoffStopController.signal.aborted) {
+        void runPromise.catch(() => undefined)
+        return { exitCode: 0, handedOffOnExit: true }
+      }
+      return await new Promise<{ exitCode: number; handedOffOnExit: boolean }>((resolve, reject) => {
+        let settled = false
+        const onStop = (): void => {
+          if (settled) return
+          settled = true
+          void runPromise.catch(() => undefined)
+          resolve({ exitCode: 0, handedOffOnExit: true })
+        }
+        handoffStopController.signal.addEventListener('abort', onStop, { once: true })
+        runPromise.then(
+          (code) => {
+            if (settled) return
+            settled = true
+            handoffStopController.signal.removeEventListener('abort', onStop)
+            resolve({ exitCode: code, handedOffOnExit: false })
+          },
+          (error: unknown) => {
+            if (settled) return
+            settled = true
+            handoffStopController.signal.removeEventListener('abort', onStop)
+            if (isAppStopping() || isAppStoppingReason(error)) {
+              resolve({ exitCode: 0, handedOffOnExit: true })
+              return
+            }
+            reject(error)
+          }
+        )
+      })
+    }
+    signal.addEventListener('abort', syncHandoffStop)
+    this.#stopping.signal.addEventListener('abort', syncHandoffStop)
+    let handoffPrepared = false
     try {
       if (this.#platform === 'darwin' && this.#macUpdater) {
         await this.#macUpdater.prepare(download.path, version, signal)
@@ -902,6 +1225,7 @@ export class UpdateService {
       // Windows 路径在拷贝/启动 ZToolsUpdater.exe 或直装安装包之前强制执行 Authenticode 验签（Fail-Closed）
       if (this.#platform === 'win32') {
         await this.#verifyWindowsInstaller(download.path, signal)
+        if (isAppStopping()) throw createAppStoppingError()
         signal.throwIfAborted()
       }
       const canFallbackToDirectInstaller = path.extname(download.path).toLowerCase() === '.exe'
@@ -915,29 +1239,57 @@ export class UpdateService {
         useDirectInstallerFallback = true
         console.warn('准备临时 ZToolsUpdater.exe 失败，回退为直接静默运行已校验安装包', stageError)
       }
+      if (isAppStopping()) throw createAppStoppingError()
+      signal.throwIfAborted()
       download.started = true
       download.state = 'started'
       this.#appHandoffStarted = true
       await persistDownloadMetadata(download, 'started').catch(() => undefined)
+      if (isAppStopping()) throw createAppStoppingError()
+      signal.throwIfAborted()
+      if (this.#onBeforeAppHandoff) {
+        handoffPrepared = true
+        try {
+          await this.#onBeforeAppHandoff()
+        } catch (prepareError) {
+          console.warn('应用更新交接前暂停后台索引服务失败，继续更新流程', prepareError)
+        }
+      }
+      if (isAppStopping()) throw createAppStoppingError()
+      signal.throwIfAborted()
       const updaterLocaleArg = `--lang=${getResolvedLocale()}`
+      const currentVersion = String(this.#appVersion ?? '').trim()
+      const targetVersion = String(version ?? '').trim()
+      const updaterArgs = [
+        '--ui',
+        `--source=${download.path}`,
+        `--target=${this.#runtimePaths.installRoot}`,
+        ...(currentVersion ? [`--source-version=${currentVersion}`] : []),
+        ...(targetVersion ? [`--target-version=${targetVersion}`] : []),
+        '--updated',
+        '--need-cleanup',
+        updaterLocaleArg
+      ]
       const runDirectInstaller = () => this.#runUpdater(
         download.path,
         ['/S', `/D=${this.#runtimePaths.installRoot}`, '--updated', '--need-cleanup', updaterLocaleArg],
-        path.dirname(download.path)
+        path.dirname(download.path),
+        handoffStopController.signal,
+        { windowsHide: true }
       )
       // Let the native updater resolve scope through the Unicode Win32 registry API.
-      let exitCode: number
+      let runOutcome: { exitCode: number; handedOffOnExit: boolean }
       if (useDirectInstallerFallback) {
-        exitCode = await runDirectInstaller()
+        runOutcome = await awaitUpdaterOrAppStop(runDirectInstaller())
       } else {
         try {
-          exitCode = await this.#runUpdater(updaterPath, [
-            '--source=' + download.path,
-            '--target=' + this.#runtimePaths.installRoot,
-            '--updated',
-            '--need-cleanup',
-            updaterLocaleArg
-          ], maintenanceRoot)
+          runOutcome = await awaitUpdaterOrAppStop(this.#runUpdater(
+            updaterPath,
+            updaterArgs,
+            maintenanceRoot,
+            handoffStopController.signal,
+            { windowsHide: false }
+          ))
         } catch (launchError) {
           const errnoCode =
             launchError && typeof launchError === 'object' && 'code' in launchError
@@ -946,25 +1298,43 @@ export class UpdateService {
           const blockedBySystemPolicy = errnoCode === 'EACCES' || errnoCode === 'EPERM'
           if (!canFallbackToDirectInstaller || !blockedBySystemPolicy) throw launchError
           console.warn('临时 ZToolsUpdater.exe 被系统执行策略拦截，回退为直接静默运行已校验安装包', launchError)
-          exitCode = await runDirectInstaller()
+          runOutcome = await awaitUpdaterOrAppStop(runDirectInstaller())
         }
       }
-      if (exitCode === UAC_CANCELLED_EXIT_CODE) {
-        throw new ZToolsError(errorCodes.cancelled, t('update.uacCancelled'))
-      }
-      if (exitCode !== 0) {
-        throw new ZToolsError(errorCodes.processError, t('update.updaterFailed', { exitCode }))
+      handedOffOnExit = runOutcome.handedOffOnExit
+      if (!handedOffOnExit) {
+        if (runOutcome.exitCode === UAC_CANCELLED_EXIT_CODE) {
+          throw new ZToolsError(errorCodes.cancelled, t('update.uacCancelled'))
+        }
+        if (runOutcome.exitCode !== 0) {
+          throw new ZToolsError(errorCodes.processError, t('update.updaterFailed', { exitCode: runOutcome.exitCode }))
+        }
       }
     } catch (error) {
       download.started = false
       download.state = 'downloaded'
       this.#appHandoffStarted = appHandoffWasStarted
       await persistDownloadMetadata(download, 'downloaded').catch(() => undefined)
+      if (handoffPrepared && this.#onAppHandoffAborted && !isAppStopping() && !isAppStoppingReason(error)) {
+        try {
+          await this.#onAppHandoffAborted()
+        } catch (resumeError) {
+          console.warn('应用更新交接中止后恢复后台索引服务失败', resumeError)
+        }
+      }
+      if (isAppStopping() || isAppStoppingReason(error)) {
+        throw createAppStoppingError()
+      }
       if (error instanceof ZToolsError) throw error
       const detail = error instanceof Error ? error.message.slice(0, 256) : String(error)
       throw new ZToolsError(errorCodes.processError, t('update.prepareFailed', { detail }))
     } finally {
-      await fs.rm(maintenanceRoot, { recursive: true, force: true }).catch(() => undefined)
+      signal.removeEventListener('abort', syncHandoffStop)
+      this.#stopping.signal.removeEventListener('abort', syncHandoffStop)
+      // 外部更新器触发应用退出时仍在 maintenanceRoot 内运行，延迟交由新版本启动后的 cleanupConsumedDownloads 清理
+      if (!handedOffOnExit) {
+        await fs.rm(maintenanceRoot, { recursive: true, force: true }).catch(() => undefined)
+      }
       this.#installing.delete(download.operationId)
     }
     return { success: true, operationId: download.operationId, state: 'started', restartRequired: true }
@@ -1000,7 +1370,7 @@ export class UpdateService {
     }
     const download = await this.#resolveDownload(params, 'web', version, requestedChecksum, signal)
     if (!download) throw new ZToolsError(errorCodes.invalidRequest, t('update.noWebPackage'))
-    if (!download.checksum || !(await isUsableDownload(download))) {
+    if (!download.checksum || !(await isUsableDownload(download, signal))) {
       await fs.rm(download.path, { force: true }).catch(() => undefined)
       await fs.rm(download.metadataPath, { force: true }).catch(() => undefined)
       this.#operations.delete(download.operationId)
@@ -1031,13 +1401,20 @@ export class UpdateService {
     if (this.#webResources) this.#webVersion = this.#webResources.version
   }
 
+  #trackCleanup(task: Promise<unknown>): void {
+    const tracked = task.catch(() => undefined).finally(() => {
+      this.#pendingCleanups.delete(tracked)
+    })
+    this.#pendingCleanups.add(tracked)
+  }
+
   cancel(): { success: true; cancelled: string[]; installing: boolean } {
     const cancelled: string[] = []
     for (const [operationId, operation] of this.#operations) {
       if (operation.started || this.#installing.has(operationId)) continue
       operation.controller.abort(errorCodes.appStopping)
-      void fs.rm(operation.path, { force: true })
-      void fs.rm(operation.metadataPath, { force: true })
+      this.#trackCleanup(fs.rm(operation.path, { force: true }))
+      this.#trackCleanup(fs.rm(operation.metadataPath, { force: true }))
       this.#operations.delete(operationId)
       cancelled.push(operationId)
     }
@@ -1045,10 +1422,11 @@ export class UpdateService {
   }
 
   async stop(): Promise<void> {
-    this.#stopping.abort()
+    this.#stopping.abort(errorCodes.appStopping)
     this.cancel()
     await Promise.allSettled([...this.#activeDownloads])
     await this.#installQueue
+    await Promise.allSettled([...this.#pendingCleanups])
   }
 
   /**

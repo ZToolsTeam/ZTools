@@ -916,7 +916,6 @@ describe('useCommandSearch 统一搜索内核与 Frecency 排序测试套件', (
       expect(offMock).toHaveBeenCalledWith('super_panel_changed', expect.any(Function))
     } finally {
       scope.stop()
-      delete globalThis.__ZTOOLS_PLATFORM_OVERRIDE__
       delete window.ztools
       delete window.__ztoolsLauncher
     }
@@ -1054,6 +1053,96 @@ describe('useCommandSearch 统一搜索内核与 Frecency 排序测试套件', (
       scope.stop()
       setI18nLocale(originalLocale)
       delete window.__ztoolsLauncher
+    }
+  })
+
+  it('未安装市场插件四段式检索：强命中、防噪门槛、去重过滤、不可固定及同步前置于异步文件', async () => {
+    const previousLauncher = window.__ztoolsLauncher
+    window.__ztoolsLauncher = {
+      searchFiles: vi.fn().mockResolvedValue({
+        success: true,
+        data: {
+          files: [
+            { name: 'ocr-notes.txt', path: 'C:\\Docs\\ocr-notes.txt', kind: 'file', is_dir: false, size: 120, mtime: 2000 }
+          ]
+        }
+      })
+    }
+
+    const store = usePluginsStore()
+    store.installedSet = new Set(['Installed-Tool'])
+    store.installedPlugins = [
+      { pluginId: 'installed-tool', name: 'OCR 已装插件', description: '本地已装', enabled: true }
+    ]
+    store.hiddenBundledSet = new Set(['qr-code'])
+    store.revokedMap = { 'revoked-ocr': { revoked: true, reason: '已下架' } }
+
+    const mockCatalog = [
+      { pluginId: 'installed-tool', name: 'OCR 已装插件', downloads: 999 },
+      { pluginId: 'ocr-pro', name: 'OCR 识图', description: '智能截图识别文字', downloads: 500, isOfficial: true, features: [{ code: 'grab', explain: '屏幕取字', cmds: ['ocrgrab'] }] },
+      { pluginId: 'ocr-lite', name: 'OCR 极速识别工具', description: '轻量识别', downloads: 120 },
+      { pluginId: 'desc-only', name: '普通工具', description: '内部包含 ocr 描述词但名称不命中', downloads: 800 },
+      { pluginId: 'revoked-ocr', name: 'OCR 下架工具', revoked: true, downloads: 999 },
+      { pluginId: 'mac-only-ocr', name: 'OCR Mac 专用', platforms: ['macos'], downloads: 999 },
+      { pluginId: 'qr-code', name: '二维码生成', description: '生成二维码', isBuiltin: true, downloads: 300 }
+    ]
+    store._catalogManager = {
+      _catalog: mockCatalog,
+      hasFreshCatalog: () => true
+    }
+    store.catalogRevision = 1
+
+    globalThis.__ZTOOLS_PLATFORM_OVERRIDE__ = 'windows'
+    const scope = effectScope()
+    try {
+      const state = scope.run(() => useCommandSearch({ enableFileSearch: true, enableApplications: false }))
+
+      // 1. 空查询不展示未安装插件
+      expect(state.marketPlugins.value).toEqual([])
+      expect(state.filteredItems.value.some((i) => i.type === 'market-plugin')).toBe(false)
+
+      // 2. 单字符 ASCII 不触发未安装插件
+      state.search('o')
+      expect(state.marketPlugins.value).toEqual([])
+
+      // 3. >=2 字符 ASCII：命中强匹配、排除已安装（大小写忽略）、排除仅描述命中、排除下架与不支持平台
+      state.search('ocr')
+      await new Promise((r) => setTimeout(r, 120))
+      const marketIds = state.marketPlugins.value.map((i) => i.pluginId)
+      expect(marketIds).toEqual(['ocr-pro', 'ocr-lite'])
+      expect(marketIds).not.toContain('installed-tool')
+      expect(marketIds).not.toContain('desc-only')
+      expect(marketIds).not.toContain('revoked-ocr')
+      expect(marketIds).not.toContain('mac-only-ocr')
+
+      // 4. 四段式顺序：已安装插件 -> 未安装市场插件 -> 异步本地文件（同步段永不排在异步文件之后）
+      const orderedTypes = state.filteredItems.value.map((i) => i.type)
+      const installedIdx = orderedTypes.indexOf('plugin')
+      const marketIdx = orderedTypes.indexOf('market-plugin')
+      const fileIdx = orderedTypes.indexOf('file')
+      expect(installedIdx).toBeGreaterThanOrEqual(0)
+      expect(marketIdx).toBeGreaterThan(installedIdx)
+      expect(fileIdx).toBeGreaterThan(marketIdx)
+
+      // 5. 未安装插件不可固定（canPinItem === false）
+      const marketItem = state.marketPlugins.value[0]
+      expect(canPinItem(marketItem)).toBe(false)
+
+      // 6. features 触发词召回与单汉字触发
+      state.search('ocrgrab')
+      expect(state.marketPlugins.value.map((i) => i.pluginId)).toEqual(['ocr-pro'])
+      state.search('二')
+      expect(state.marketPlugins.value.some((i) => i.pluginId === 'qr-code' && i.isBundledHidden)).toBe(true)
+
+      // 7. catalogRevision 变更响应式刷新
+      mockCatalog.push({ pluginId: 'new-translator', name: '翻译助手', downloads: 200 })
+      store.catalogRevision += 1
+      state.search('翻译')
+      expect(state.marketPlugins.value.map((i) => i.pluginId)).toEqual(['new-translator'])
+    } finally {
+      scope.stop()
+      delete globalThis.__ZTOOLS_PLATFORM_OVERRIDE__
+      window.__ztoolsLauncher = previousLauncher
     }
   })
 })

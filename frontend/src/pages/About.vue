@@ -33,6 +33,11 @@ onMounted(async () => {
   }
 })
 
+function presentUpdateFailure(type, reason, data = null) {
+  window.__showUpdateFailure?.(type, reason, data)
+  window.__ztoolsToast?.('error', reason)
+}
+
 async function handleCheckUpdate() {
   if (checking.value) return
   checking.value = true
@@ -40,7 +45,7 @@ async function handleCheckUpdate() {
     if (window.ztools && window.ztools.update) {
       const result = await window.ztools.update.check()
       if (!result.success) {
-        window.__ztoolsToast?.('error', t('about.checkFailed'))
+        presentUpdateFailure('app', resolveErrorMessage(result, 'about.checkFailed'))
         return
       }
       if (result.app) {
@@ -48,22 +53,30 @@ async function handleCheckUpdate() {
       } else if (result.web) {
         try {
           const ok = await window.__silentWebUpdate?.(result.web)
-          if (!ok) window.__ztoolsToast?.('error', t('about.webUpdateIncomplete'))
+          if (!ok) {
+            presentUpdateFailure('web', t('about.webUpdateIncomplete'), result.web)
+          }
         } catch (error) {
+          if (error?.code === 'APP_STOPPING') return
           console.error('Web 更新失败:', error)
-          window.__ztoolsToast?.('error', t('about.webUpdateFailed', { reason: resolveErrorMessage(error, 'common.unknownError') }))
+          const reason = resolveErrorMessage(error, 'common.unknownError')
+          window.__showUpdateFailure?.('web', reason, result.web)
+          window.__ztoolsToast?.('error', t('about.webUpdateFailed', { reason }))
         }
       } else {
         window.__ztoolsToast?.('success', t('about.alreadyLatest'))
       }
     }
   } catch (e) {
+    if (e?.code === 'APP_STOPPING') return
     if (isUpdateUnsupported(e)) {
-      window.__ztoolsToast?.('info', t('about.updateUnsupported'))
+      const reason = t('about.updateUnsupported')
+      window.__showUpdateFailure?.('app', reason)
+      window.__ztoolsToast?.('info', reason)
       return
     }
     console.error('检查更新失败:', e)
-    window.__ztoolsToast?.('error', t('about.checkFailed'))
+    presentUpdateFailure('app', resolveErrorMessage(e, 'about.checkFailed'))
   } finally {
     checking.value = false
   }

@@ -156,6 +156,7 @@ test('App package formats leave install-scope resolution to the native updater',
     executable: string
     argumentsList: string[]
     cwd: string
+    windowsHide: boolean | undefined
     updaterContents: string
   }> = []
   const createService = () => new UpdateService({
@@ -165,18 +166,25 @@ test('App package formats leave install-scope resolution to the native updater',
     webVersion: '1.0.0',
     fetchImpl: async () => new Response(payload, { status: 200 }),
     verifyWindowsInstallerImpl: async () => undefined,
-    runUpdaterImpl: async (executable, argumentsList, cwd) => {
-      launches.push({ executable, argumentsList, cwd, updaterContents: await fs.readFile(executable, 'utf8') })
+    runUpdaterImpl: async (executable, argumentsList, cwd, _signal, options) => {
+      launches.push({
+        executable,
+        argumentsList,
+        cwd,
+        windowsHide: options?.windowsHide,
+        updaterContents: await fs.readFile(executable, 'utf8')
+      })
       return 0
     }
   })
 
   for (const extension of ['exe', 'zip']) {
     const service = createService()
+    const targetVersion = `2.0.${extension === 'exe' ? '0' : '1'}`
     const downloadUrl = `https://cdn.example/ZToolsSetup.${extension}`
     const result = await service.install({
       type: 'app',
-      version: `2.0.${extension === 'exe' ? '0' : '1'}`,
+      version: targetVersion,
       downloadUrl,
       checksum,
       fileSize: payload.length
@@ -185,15 +193,56 @@ test('App package formats leave install-scope resolution to the native updater',
     assert.equal(result.success, true)
     assert.ok(launch)
     assert.equal(path.basename(launch.executable), 'ZToolsUpdater.exe')
-    assert.equal(launch.argumentsList[0]?.startsWith('--source='), true)
-    assert.equal(path.extname(launch.argumentsList[0]?.slice('--source='.length) ?? ''), `.${extension}`)
-    assert.equal(launch.argumentsList[1], `--target=${runtimePaths.installRoot}`)
-    assert.deepEqual(launch.argumentsList.slice(2), ['--updated', '--need-cleanup', `--lang=${getResolvedLocale()}`])
+    assert.equal(launch.windowsHide, false)
+    assert.equal(launch.argumentsList[0], '--ui')
+    assert.equal(launch.argumentsList[1]?.startsWith('--source='), true)
+    assert.equal(path.extname(launch.argumentsList[1]?.slice('--source='.length) ?? ''), `.${extension}`)
+    assert.equal(launch.argumentsList[2], `--target=${runtimePaths.installRoot}`)
+    assert.deepEqual(launch.argumentsList.slice(3), [
+      '--source-version=1.0.0',
+      `--target-version=${targetVersion}`,
+      '--updated',
+      '--need-cleanup',
+      `--lang=${getResolvedLocale()}`
+    ])
     assert.equal(launch.cwd, path.dirname(launch.executable))
     assert.equal(launch.updaterContents, 'updater')
     await assert.rejects(service.install({ type: 'app', version: '3.0.0', downloadUrl, checksum, fileSize: payload.length }), /已交接/)
     await service.stop()
   }
+
+  // 当当前版本号为空白时做去空白安全兜底，不传空的 --source-version=
+  const blankVersionService = new UpdateService({
+    platform: 'win32',
+    runtimePaths,
+    appVersion: '   ',
+    webVersion: '1.0.0',
+    fetchImpl: async () => new Response(payload, { status: 200 }),
+    verifyWindowsInstallerImpl: async () => undefined,
+    runUpdaterImpl: async (executable, argumentsList, cwd, _signal, options) => {
+      launches.push({
+        executable,
+        argumentsList,
+        cwd,
+        windowsHide: options?.windowsHide,
+        updaterContents: await fs.readFile(executable, 'utf8')
+      })
+      return 0
+    }
+  })
+  await blankVersionService.install({
+    type: 'app',
+    version: '2.5.0',
+    downloadUrl: 'https://cdn.example/ZToolsSetup-2.5.0.exe',
+    checksum,
+    fileSize: payload.length
+  })
+  const blankLaunch = launches.at(-1)
+  assert.ok(blankLaunch)
+  assert.equal(blankLaunch.windowsHide, false)
+  assert.equal(blankLaunch.argumentsList.some((arg) => arg.startsWith('--source-version=')), false)
+  assert.ok(blankLaunch.argumentsList.includes('--target-version=2.5.0'))
+  await blankVersionService.stop()
 
   await fs.rm(root, { recursive: true, force: true })
 })
@@ -263,7 +312,7 @@ test('Windows app update falls back to direct .exe installer when ZToolsUpdater.
   await fs.mkdir(runtimePaths.installRoot, { recursive: true })
   const payload = Buffer.from('verified setup exe')
   const checksum = createHash('sha256').update(payload).digest('hex')
-  const launches: Array<{ executable: string; argumentsList: string[]; cwd: string }> = []
+  const launches: Array<{ executable: string; argumentsList: string[]; cwd: string; windowsHide: boolean | undefined }> = []
 
   // 1) 便携版安装目录缺失 ZToolsUpdater.exe 时，.exe 包自动回退直装，而 .zip 包拒绝作为进程启动
   const portableZipService = new UpdateService({
@@ -273,8 +322,8 @@ test('Windows app update falls back to direct .exe installer when ZToolsUpdater.
     webVersion: '1.0.0',
     fetchImpl: async () => new Response(payload, { status: 200 }),
     verifyWindowsInstallerImpl: async () => undefined,
-    runUpdaterImpl: async (executable, argumentsList, cwd) => {
-      launches.push({ executable, argumentsList, cwd })
+    runUpdaterImpl: async (executable, argumentsList, cwd, _signal, options) => {
+      launches.push({ executable, argumentsList, cwd, windowsHide: options?.windowsHide })
       return 0
     }
   })
@@ -298,8 +347,8 @@ test('Windows app update falls back to direct .exe installer when ZToolsUpdater.
     webVersion: '1.0.0',
     fetchImpl: async () => new Response(payload, { status: 200 }),
     verifyWindowsInstallerImpl: async () => undefined,
-    runUpdaterImpl: async (executable, argumentsList, cwd) => {
-      launches.push({ executable, argumentsList, cwd })
+    runUpdaterImpl: async (executable, argumentsList, cwd, _signal, options) => {
+      launches.push({ executable, argumentsList, cwd, windowsHide: options?.windowsHide })
       return 0
     }
   })
@@ -312,6 +361,7 @@ test('Windows app update falls back to direct .exe installer when ZToolsUpdater.
   })
   assert.equal(directRes.success, true)
   assert.equal(launches.length, 1)
+  assert.equal(launches[0]?.windowsHide, true)
   assert.equal(path.extname(launches[0]?.executable ?? '').toLowerCase(), '.exe')
   assert.notEqual(path.basename(launches[0]?.executable ?? ''), 'ZToolsUpdater.exe')
   assert.deepEqual(launches[0]?.argumentsList, [
@@ -333,8 +383,8 @@ test('Windows app update falls back to direct .exe installer when ZToolsUpdater.
     webVersion: '1.0.0',
     fetchImpl: async () => new Response(payload, { status: 200 }),
     verifyWindowsInstallerImpl: async () => undefined,
-    runUpdaterImpl: async (executable, argumentsList, cwd) => {
-      launches.push({ executable, argumentsList, cwd })
+    runUpdaterImpl: async (executable, argumentsList, cwd, _signal, options) => {
+      launches.push({ executable, argumentsList, cwd, windowsHide: options?.windowsHide })
       if (path.basename(executable) === 'ZToolsUpdater.exe') {
         const err = Object.assign(new Error('spawn EACCES'), { code: 'EACCES' })
         throw err
@@ -352,6 +402,11 @@ test('Windows app update falls back to direct .exe installer when ZToolsUpdater.
   assert.equal(policyRes.success, true)
   assert.equal(launches.length, 2)
   assert.equal(path.basename(launches[0]?.executable ?? ''), 'ZToolsUpdater.exe')
+  assert.equal(launches[0]?.windowsHide, false)
+  assert.ok(launches[0]?.argumentsList.includes('--ui'))
+  assert.ok(launches[0]?.argumentsList.includes('--source-version=1.0.0'))
+  assert.ok(launches[0]?.argumentsList.includes('--target-version=2.0.1'))
+  assert.equal(launches[1]?.windowsHide, true)
   assert.deepEqual(launches[1]?.argumentsList, [
     '/S',
     `/D=${runtimePaths.installRoot}`,
@@ -784,4 +839,419 @@ test('Windows Authenticode 验签在启动更新器之前拦截未签名/篡改/
   assert.equal(okRes.success, true)
   assert.deepEqual(events, ['verify', 'runUpdater'])
   await verifiedService.stop()
+})
+
+test('Windows 更新交接给外部安装器期间收到应用退出信号时立即和平返回不死锁，且不回滚状态或误删运行中目录', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-update-handoff-exit-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const runtimePaths = runtimePathsForBusinessDataRoot(path.join(root, 'Data'))
+  await fs.mkdir(runtimePaths.installRoot, { recursive: true })
+  await fs.writeFile(path.join(runtimePaths.installRoot, 'ZToolsUpdater.exe'), 'updater')
+  const payload = Buffer.from('verified installer binary')
+  const checksum = createHash('sha256').update(payload).digest('hex')
+
+  // 1) 模拟真实 ZToolsUpdater.exe 启动后在 Quiesce 中向宿主发 WM_CLOSE 触发退出（不自行先退出）
+  let updaterStarted!: () => void
+  const updaterLaunched = new Promise<void>((resolve) => { updaterStarted = resolve })
+  let observedMaintenanceDir = ''
+  let observedSignalAborted = false
+  const handoffService = new UpdateService({
+    platform: 'win32',
+    runtimePaths,
+    appVersion: '1.0.0',
+    webVersion: '1.0.0',
+    fetchImpl: async () => new Response(payload, { status: 200 }),
+    verifyWindowsInstallerImpl: async () => undefined,
+    runUpdaterImpl: (_executable, _argumentsList, cwd, signal) => {
+      observedMaintenanceDir = cwd
+      updaterStarted()
+      return new Promise<number>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          observedSignalAborted = true
+          reject(new ZToolsError(errorCodes.appStopping, 'Application is exiting'))
+        }, { once: true })
+      })
+    }
+  })
+
+  const requestController = new AbortController()
+  const installPromise = handoffService.install({
+    type: 'app',
+    version: '2.0.0',
+    downloadUrl: 'https://cdn.example/ZToolsSetup-2.0.0.exe',
+    checksum,
+    fileSize: payload.length
+  }, requestController.signal)
+
+  await updaterLaunched
+  assert.equal(handoffService.isAppHandoffInProgress, true)
+
+  // 模拟 router.stop() 中止请求信号 + coreServices.stop() 调用 update.stop()
+  requestController.abort(errorCodes.appStopping)
+  const stopStartedAt = Date.now()
+  const [installResult] = await Promise.all([installPromise, handoffService.stop()])
+  const stopElapsedMs = Date.now() - stopStartedAt
+
+  assert.equal(installResult.success, true)
+  assert.equal(installResult.state, 'started')
+  assert.equal(installResult.restartRequired, true)
+  assert.equal(observedSignalAborted, true, '必须向外部更新器等待器传递停止信号避免泄露监听')
+  assert.ok(stopElapsedMs < 2000, `update.stop() 必须立即释放而非与 Quiesce 死锁，实际耗时 ${stopElapsedMs}ms`)
+  assert.equal(handoffService.isAppHandoffInProgress, true)
+
+  // 运行中的 maintenanceRoot 不得在交接退出时被删除
+  assert.ok((await fs.stat(path.join(observedMaintenanceDir, 'ZToolsUpdater.exe'))).isFile())
+  // 下载元数据保持 state = 'started'，供新版启动后由 cleanupConsumedDownloads 清理
+  const downloadRoot = path.join(runtimePaths.transactionRoot, 'Downloads')
+  const metaFiles = (await fs.readdir(downloadRoot)).filter((name) => name.endsWith('.json'))
+  assert.equal(metaFiles.length, 1)
+  const persistedMeta = JSON.parse(await fs.readFile(path.join(downloadRoot, metaFiles[0]!), 'utf8')) as { state: string }
+  assert.equal(persistedMeta.state, 'started')
+
+  // 2) 交接启动外部更新器之前（验签阶段）收到 APP_STOPPING，仍应正常抛 APP_STOPPING 并保持未交接状态
+  let verifyStarted!: () => void
+  const verifyInProgress = new Promise<void>((resolve) => { verifyStarted = resolve })
+  const preHandoffService = new UpdateService({
+    platform: 'win32',
+    runtimePaths,
+    appVersion: '1.0.0',
+    webVersion: '1.0.0',
+    fetchImpl: async () => new Response(payload, { status: 200 }),
+    verifyWindowsInstallerImpl: async (_installerPath, signal) => {
+      verifyStarted()
+      await new Promise<void>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+      })
+    },
+    runUpdaterImpl: async () => {
+      throw new Error('交接前中止不得启动更新器')
+    }
+  })
+  const preController = new AbortController()
+  const preInstall = preHandoffService.install({
+    type: 'app',
+    version: '2.0.1',
+    downloadUrl: 'https://cdn.example/ZToolsSetup-2.0.1.exe',
+    checksum,
+    fileSize: payload.length
+  }, preController.signal)
+  await verifyInProgress
+  preController.abort(errorCodes.appStopping)
+  await assert.rejects(
+    preInstall,
+    (error: unknown) => error instanceof ZToolsError && error.code === errorCodes.appStopping
+  )
+  assert.equal(preHandoffService.isAppHandoffInProgress, false)
+  await preHandoffService.stop()
+})
+
+test('发现已下载安装包/ZIP 且与线上包一致时跳过重复下载、推送 100% 进度并直接启动更新器', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-update-reuse-consistent-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const runtimePaths = runtimePathsForBusinessDataRoot(path.join(root, 'Data'))
+  const downloadRoot = path.join(runtimePaths.transactionRoot, 'Downloads')
+  await fs.mkdir(runtimePaths.installRoot, { recursive: true })
+  await fs.mkdir(downloadRoot, { recursive: true })
+  await fs.writeFile(path.join(runtimePaths.installRoot, 'ZToolsUpdater.exe'), 'updater')
+
+  // 场景 1：已有无元数据孤立 .exe 安装包，与线上 SHA-256/大小一致 -> 0 次下载、推送 100% 进度并直接启动更新器
+  const exePayload = Buffer.from('pre-downloaded-official-exe-payload-2.0.0')
+  const exeChecksum = createHash('sha256').update(exePayload).digest('hex')
+  const orphanExePath = path.join(downloadRoot, 'ZTools-2.0.0-windows-x64.exe')
+  await fs.writeFile(orphanExePath, exePayload)
+
+  let fetchCalls = 0
+  const launchedSources: string[] = []
+  const exeProgress: number[] = []
+  const exeService = new UpdateService({
+    platform: 'win32',
+    runtimePaths,
+    appVersion: '1.0.0',
+    webVersion: '1.0.0',
+    fetchImpl: async () => {
+      fetchCalls += 1
+      return new Response(exePayload, { status: 200 })
+    },
+    verifyWindowsInstallerImpl: async () => undefined,
+    runUpdaterImpl: async (_executable, argumentsList) => {
+      const sourceArg = argumentsList.find((arg) => arg.startsWith('--source='))
+      if (sourceArg) launchedSources.push(sourceArg.slice('--source='.length))
+      return 0
+    }
+  })
+  exeService.onProgress((event) => exeProgress.push(event.percent))
+  const exeResult = await exeService.install({
+    type: 'app',
+    version: '2.0.0',
+    downloadUrl: 'https://cdn.ztools.cn/client-v2/2.0.0/ZTools-2.0.0-windows-x64.exe',
+    checksum: exeChecksum,
+    fileSize: exePayload.length
+  })
+  assert.equal(exeResult.success, true)
+  assert.equal(fetchCalls, 0, '本地已有与线上一致的 .exe 时不得重复下载')
+  assert.equal(exeProgress.at(-1), 100, '命中本地包复用时必须推送 100% 进度供 UI 进入启动阶段')
+  assert.equal(launchedSources.length, 1)
+  assert.equal(path.resolve(launchedSources[0]!), path.resolve(orphanExePath))
+  await exeService.stop()
+
+  // 场景 2：已有无元数据孤立 .zip 更新包，与线上一致 -> 0 次下载直接启动更新器
+  const zipPayload = Buffer.from('pre-downloaded-official-zip-payload-2.0.1')
+  const zipChecksum = createHash('sha256').update(zipPayload).digest('hex')
+  const orphanZipPath = path.join(downloadRoot, 'ZTools-2.0.1-windows-x64.zip')
+  await fs.writeFile(orphanZipPath, zipPayload)
+
+  const zipProgress: number[] = []
+  const zipService = new UpdateService({
+    platform: 'win32',
+    runtimePaths,
+    appVersion: '1.0.0',
+    webVersion: '1.0.0',
+    fetchImpl: async () => {
+      fetchCalls += 1
+      return new Response(zipPayload, { status: 200 })
+    },
+    verifyWindowsInstallerImpl: async () => undefined,
+    runUpdaterImpl: async (_executable, argumentsList) => {
+      const sourceArg = argumentsList.find((arg) => arg.startsWith('--source='))
+      if (sourceArg) launchedSources.push(sourceArg.slice('--source='.length))
+      return 0
+    }
+  })
+  zipService.onProgress((event) => zipProgress.push(event.percent))
+  const zipResult = await zipService.install({
+    type: 'app',
+    version: '2.0.1',
+    downloadUrl: 'https://cdn.ztools.cn/client-v2/2.0.1/ZTools-2.0.1-windows-x64.zip',
+    checksum: zipChecksum,
+    fileSize: zipPayload.length
+  })
+  assert.equal(zipResult.success, true)
+  assert.equal(fetchCalls, 0, '本地已有与线上一致的 .zip 时不得重复下载')
+  assert.equal(zipProgress.at(-1), 100)
+  assert.equal(path.resolve(launchedSources.at(-1)!), path.resolve(orphanZipPath))
+  await zipService.stop()
+
+  // 场景 3：上次交接后残留 state='started' 且镜像 URL 改变/旧 fileSize=0，但真实文件与线上包一致 -> 重启后直接复用启动
+  const retryPayload = Buffer.from('interrupted-handoff-installer-2.0.2')
+  const retryChecksum = createHash('sha256').update(retryPayload).digest('hex')
+  const retryExePath = path.join(downloadRoot, 'app-2.0.2-prev-op.exe')
+  await fs.writeFile(retryExePath, retryPayload)
+  await fs.writeFile(retryExePath + '.json', JSON.stringify({
+    schemaVersion: 1,
+    state: 'started',
+    operationId: 'prev-op',
+    type: 'app',
+    version: '2.0.2',
+    downloadUrl: 'https://mirror-old.example/ZTools-2.0.2.exe',
+    checksum: retryChecksum,
+    fileSize: 0,
+    path: retryExePath
+  }))
+
+  const retryService = new UpdateService({
+    platform: 'win32',
+    runtimePaths,
+    appVersion: '1.0.0',
+    webVersion: '1.0.0',
+    fetchImpl: async () => {
+      fetchCalls += 1
+      return new Response(retryPayload, { status: 200 })
+    },
+    verifyWindowsInstallerImpl: async () => undefined,
+    runUpdaterImpl: async (_executable, argumentsList) => {
+      const sourceArg = argumentsList.find((arg) => arg.startsWith('--source='))
+      if (sourceArg) launchedSources.push(sourceArg.slice('--source='.length))
+      return 0
+    }
+  })
+  const retryResult = await retryService.install({
+    type: 'app',
+    version: '2.0.2',
+    downloadUrl: 'https://cdn.ztools.cn/client-v2/2.0.2/ZTools-2.0.2-windows-x64.exe',
+    checksum: retryChecksum,
+    fileSize: retryPayload.length
+  })
+  assert.equal(retryResult.success, true)
+  assert.equal(retryResult.operationId, 'prev-op')
+  assert.equal(fetchCalls, 0, '重启后历史 started 安装包若与线上一致应直接复用而不重复下载')
+  assert.equal(path.resolve(launchedSources.at(-1)!), path.resolve(retryExePath))
+  await retryService.stop()
+})
+
+test('本地已下载安装包/ZIP 与线上不一致或扩展名不匹配时自动清理失效包并重新下载', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-update-reuse-mismatch-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const runtimePaths = runtimePathsForBusinessDataRoot(path.join(root, 'Data'))
+  const downloadRoot = path.join(runtimePaths.transactionRoot, 'Downloads')
+  await fs.mkdir(runtimePaths.installRoot, { recursive: true })
+  await fs.mkdir(downloadRoot, { recursive: true })
+  await fs.writeFile(path.join(runtimePaths.installRoot, 'ZToolsUpdater.exe'), 'updater')
+
+  // 1) 同版本旧包被篡改/线上重新发包导致哈希不一致 -> 必须删除旧包并重新从线上下载后启动
+  const stalePayload = Buffer.from('stale-or-tampered-exe-payload')
+  const freshPayload = Buffer.from('fresh-online-exe-payload-2.1.0')
+  const freshChecksum = createHash('sha256').update(freshPayload).digest('hex')
+  const staleExePath = path.join(downloadRoot, 'app-2.1.0-stale.exe')
+  const staleMetaPath = staleExePath + '.json'
+  await fs.writeFile(staleExePath, stalePayload)
+  await fs.writeFile(staleMetaPath, JSON.stringify({
+    schemaVersion: 1,
+    state: 'downloaded',
+    operationId: 'stale-op',
+    type: 'app',
+    version: '2.1.0',
+    downloadUrl: 'https://cdn.ztools.cn/client-v2/2.1.0/ZTools-2.1.0-windows-x64.exe',
+    checksum: createHash('sha256').update(stalePayload).digest('hex'),
+    fileSize: stalePayload.length,
+    path: staleExePath
+  }))
+
+  let fetchCalls = 0
+  let launchedSource = ''
+  const service = new UpdateService({
+    platform: 'win32',
+    runtimePaths,
+    appVersion: '1.0.0',
+    webVersion: '1.0.0',
+    fetchImpl: async () => {
+      fetchCalls += 1
+      return new Response(freshPayload, { status: 200, headers: { 'content-length': String(freshPayload.length) } })
+    },
+    verifyWindowsInstallerImpl: async () => undefined,
+    runUpdaterImpl: async (_executable, argumentsList) => {
+      const sourceArg = argumentsList.find((arg) => arg.startsWith('--source='))
+      launchedSource = sourceArg ? sourceArg.slice('--source='.length) : ''
+      return 0
+    }
+  })
+
+  const res = await service.install({
+    type: 'app',
+    version: '2.1.0',
+    downloadUrl: 'https://cdn.ztools.cn/client-v2/2.1.0/ZTools-2.1.0-windows-x64.exe',
+    checksum: freshChecksum,
+    fileSize: freshPayload.length
+  })
+  assert.equal(res.success, true)
+  assert.equal(fetchCalls, 1, '本地包与线上不一致时必须重新下载')
+  assert.notEqual(path.resolve(launchedSource), path.resolve(staleExePath))
+  assert.equal(await fs.readFile(launchedSource, 'utf8'), freshPayload.toString('utf8'))
+  await assert.rejects(fs.access(staleExePath), '失效旧包应被清理')
+  await assert.rejects(fs.access(staleMetaPath), '失效旧包元数据应被清理')
+  await service.stop()
+
+  // 2) 本地仅存在同内容 .zip 但线上要求 .exe -> 不得跨扩展名误复用，必须下载 .exe
+  const crossPayload = Buffer.from('same-bytes-different-ext-2.2.0')
+  const crossChecksum = createHash('sha256').update(crossPayload).digest('hex')
+  const localZipPath = path.join(downloadRoot, 'ZTools-2.2.0-windows-x64.zip')
+  await fs.writeFile(localZipPath, crossPayload)
+
+  let crossFetches = 0
+  let crossLaunchedSource = ''
+  const crossService = new UpdateService({
+    platform: 'win32',
+    runtimePaths,
+    appVersion: '1.0.0',
+    webVersion: '1.0.0',
+    fetchImpl: async () => {
+      crossFetches += 1
+      return new Response(crossPayload, { status: 200, headers: { 'content-length': String(crossPayload.length) } })
+    },
+    verifyWindowsInstallerImpl: async () => undefined,
+    runUpdaterImpl: async (_executable, argumentsList) => {
+      const sourceArg = argumentsList.find((arg) => arg.startsWith('--source='))
+      crossLaunchedSource = sourceArg ? sourceArg.slice('--source='.length) : ''
+      return 0
+    }
+  })
+
+  const crossRes = await crossService.install({
+    type: 'app',
+    version: '2.2.0',
+    downloadUrl: 'https://cdn.ztools.cn/client-v2/2.2.0/ZTools-2.2.0-windows-x64.exe',
+    checksum: crossChecksum,
+    fileSize: crossPayload.length
+  })
+  assert.equal(crossRes.success, true)
+  assert.equal(crossFetches, 1, '扩展名不匹配时不得误复用 .zip 替代 .exe')
+  assert.equal(path.extname(crossLaunchedSource).toLowerCase(), '.exe')
+  await crossService.stop()
+})
+
+test('Windows 应用更新交接前触发 onBeforeAppHandoff 暂停索引重连，UAC 取消时触发 onAppHandoffAborted 恢复，正常交接退出时不误恢复', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-update-handoff-hooks-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }))
+  const runtimePaths = runtimePathsForBusinessDataRoot(path.join(root, 'Data'))
+  await fs.mkdir(runtimePaths.installRoot, { recursive: true })
+  await fs.writeFile(path.join(runtimePaths.installRoot, 'ZToolsUpdater.exe'), 'updater')
+  const payload = Buffer.from('signed-installer-payload-2.3.0')
+  const checksum = createHash('sha256').update(payload).digest('hex')
+
+  // 1) 用户取消 UAC（1223）：必须按 beforeHandoff -> runUpdater -> handoffAborted 顺序执行
+  const cancelEvents: string[] = []
+  const cancelService = new UpdateService({
+    platform: 'win32',
+    runtimePaths,
+    appVersion: '1.0.0',
+    webVersion: '1.0.0',
+    fetchImpl: async () => new Response(payload, { status: 200 }),
+    verifyWindowsInstallerImpl: async () => { cancelEvents.push('verify') },
+    onBeforeAppHandoff: async () => { cancelEvents.push('beforeHandoff') },
+    onAppHandoffAborted: async () => { cancelEvents.push('handoffAborted') },
+    runUpdaterImpl: async () => {
+      cancelEvents.push('runUpdater')
+      return 1223
+    }
+  })
+
+  await assert.rejects(
+    cancelService.install({
+      type: 'app',
+      version: '2.3.0',
+      downloadUrl: 'https://cdn.example/ZToolsSetup-2.3.0.exe',
+      checksum,
+      fileSize: payload.length
+    }),
+    (error: unknown) => error instanceof ZToolsError && error.code === errorCodes.cancelled
+  )
+  assert.deepEqual(cancelEvents, ['verify', 'beforeHandoff', 'runUpdater', 'handoffAborted'])
+  await cancelService.stop()
+
+  // 2) 正常交接给更新器后宿主收到 APP_STOPPING 退出：只触发 beforeHandoff，绝不触发 handoffAborted
+  const handoffEvents: string[] = []
+  let updaterReady!: () => void
+  const updaterReadyPromise = new Promise<void>((resolve) => { updaterReady = resolve })
+  const handoffService = new UpdateService({
+    platform: 'win32',
+    runtimePaths,
+    appVersion: '1.0.0',
+    webVersion: '1.0.0',
+    fetchImpl: async () => new Response(payload, { status: 200 }),
+    verifyWindowsInstallerImpl: async () => undefined,
+    onBeforeAppHandoff: async () => { handoffEvents.push('beforeHandoff') },
+    onAppHandoffAborted: async () => { handoffEvents.push('handoffAborted') },
+    runUpdaterImpl: (_executable, _args, _cwd, signal) => {
+      handoffEvents.push('runUpdater')
+      updaterReady()
+      return new Promise<number>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          reject(new ZToolsError(errorCodes.appStopping, 'Application is exiting'))
+        }, { once: true })
+      })
+    }
+  })
+
+  const controller = new AbortController()
+  const installPromise = handoffService.install({
+    type: 'app',
+    version: '2.3.1',
+    downloadUrl: 'https://cdn.example/ZToolsSetup-2.3.1.exe',
+    checksum,
+    fileSize: payload.length
+  }, controller.signal)
+  await updaterReadyPromise
+  controller.abort(errorCodes.appStopping)
+  const [res] = await Promise.all([installPromise, handoffService.stop()])
+  assert.equal(res.success, true)
+  assert.deepEqual(handoffEvents, ['beforeHandoff', 'runUpdater'])
 })

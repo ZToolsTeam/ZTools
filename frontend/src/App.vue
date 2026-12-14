@@ -229,32 +229,37 @@ onMounted(async () => {
     await cleanupDeprecatedFeatureHotkeys()
     if (isAppUnmounted) return
 
-    // 将更新通知方法挂到 window，供 main.js 的 IPC 回调调用
+    // 将更新通知与失败兜底方法挂到 window，供页面与宿主回调统一调用
     window.__showUpdateNotification = (type, data) => {
       if (updateNotificationRef.value) {
         updateNotificationRef.value.show(type, data)
+      }
+    }
+    window.__showUpdateFailure = (type, reason, data) => {
+      if (updateNotificationRef.value) {
+        updateNotificationRef.value.showFailure(type, reason, data)
       }
     }
 
     // Web 静默更新方法挂到 window，供 main.js 的 IPC 回调调用
     window.__silentWebUpdate = silentWebUpdate
 
-    // 更新完成回调（Delphi 原生窗体关闭后通过 IPC 通知前端）
-    // Web 更新完成后 Delphi 端会自动 LoadURL 刷新页面，前端无需处理刷新
-    // App 更新通知由 Delphi 端在新页面加载后自动推送，前端无需暂存
+    // 更新完成回调（兼容宿主异步更新完成通知；失败时统一汇聚到更新弹窗展示原因与官网下载兜底入口）
     window.__updateComplete = (type, success, message) => {
       if (type === 'web') {
         if (success) {
           window.__ztoolsToast?.('success', t('app.webUpdateDone'))
-          // Delphi 端会自动 LoadURL 刷新页面，无需前端 reload
         } else {
-          window.__ztoolsToast?.('error', message || t('app.webUpdateFailed'))
+          const reason = resolveErrorMessage(message, 'app.webUpdateFailed')
+          window.__showUpdateFailure?.('web', reason)
+          window.__ztoolsToast?.('error', reason)
         }
       } else if (type === 'app') {
         if (!success) {
-          window.__ztoolsToast?.('error', message || t('app.appUpdateFailed'))
+          const reason = resolveErrorMessage(message, 'app.appUpdateFailed')
+          window.__showUpdateFailure?.('app', reason)
+          window.__ztoolsToast?.('error', reason)
         }
-        // App 更新成功时不需要前端处理，安装程序会自动关闭 ZTools
       }
     }
 
@@ -269,11 +274,21 @@ onMounted(async () => {
             // 统一走 UpdateNotification 展示，force 标记由组件内部处理
             window.__showUpdateNotification?.('app', result.app)
           } else if (result.web) {
-            // Web 更新静默执行，不弹通知
-            silentWebUpdate(result.web).catch((error) => {
-              console.error('启动时 Web 更新失败:', error)
-              window.__ztoolsToast?.('error', t('app.webUpdateFailedWithReason', { reason: resolveErrorMessage(error, 'common.unknownError') }))
-            })
+            // Web 更新静默执行；若执行失败则弹出更新失败兜底弹窗并附带官网下载按钮
+            silentWebUpdate(result.web)
+              .then((started) => {
+                if (isAppUnmounted || started) return
+                const reason = t('modals.update.webIncomplete')
+                window.__showUpdateFailure?.('web', reason, result.web)
+                window.__ztoolsToast?.('error', reason)
+              })
+              .catch((error) => {
+                if (isAppUnmounted || error?.code === 'APP_STOPPING') return
+                console.error('启动时 Web 更新失败:', error)
+                const reason = resolveErrorMessage(error, 'common.unknownError')
+                window.__showUpdateFailure?.('web', reason, result.web)
+                window.__ztoolsToast?.('error', t('app.webUpdateFailedWithReason', { reason }))
+              })
           }
         }
       })
@@ -364,6 +379,7 @@ onBeforeUnmount(() => {
   events.destroy()
   if (!isLauncherWindow.value && !isPopoutWindow.value) {
     delete window.__showUpdateNotification
+    delete window.__showUpdateFailure
     delete window.__silentWebUpdate
     delete window.__updateComplete
     // 清理快捷键与极客模式事件监听

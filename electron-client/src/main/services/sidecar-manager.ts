@@ -1270,6 +1270,7 @@ export class SidecarManager {
   private indexerBinaryPath: string | null = null
   private indexerRecoveryPromise: Promise<boolean> | null = null
   private intentionallyStopped = false
+  private indexerPausedForUpdate = false
 
   // In-memory fallback dataset for degraded indexer mode
   private fallbackFiles: FileRecord[] = []
@@ -1343,7 +1344,7 @@ export class SidecarManager {
         this.indexerLastError = reason
       },
       onFallbackRequired: (reason) => {
-        if (this.intentionallyStopped || this.indexerSecurityBlocked) return
+        if (this.intentionallyStopped || this.indexerPausedForUpdate || this.indexerSecurityBlocked) return
         console.info('[SidecarManager] 索引服务运行期不可用，自动切换至本地侧车模式:', reason)
         this.indexerFallbackReason = reason
         void this.startLocalIndexerSidecar().catch((err) => {
@@ -1380,8 +1381,12 @@ export class SidecarManager {
   }
 
   private async startLocalIndexerSidecar(): Promise<void> {
+    if (this.intentionallyStopped || this.indexerPausedForUpdate) return
     await this.indexerProcess.start()
-    if (this.intentionallyStopped) return
+    if (this.intentionallyStopped || this.indexerPausedForUpdate) {
+      await this.indexerProcess.stop()
+      return
+    }
     if (this.indexerProcess.state === 'running') {
       this.indexerMode = 'sidecar'
       this.indexerDegradedAt = null
@@ -1394,12 +1399,16 @@ export class SidecarManager {
   }
 
   private async startIndexer(): Promise<void> {
+    if (this.indexerPausedForUpdate) return
     this.intentionallyStopped = false
     this.indexerBinaryPath = resolveSidecarBinaryPath('ztools-indexer', this.options.resolveContext)
 
     if (this.shouldUseServiceBridge() && this.indexerBinaryPath) {
       const bridgeResult = await this.indexerServiceClient.connect()
-      if (this.intentionallyStopped) return
+      if (this.intentionallyStopped || this.indexerPausedForUpdate) {
+        await this.indexerServiceClient.stop()
+        return
+      }
 
       if (bridgeResult.connected) {
         this.indexerMode = 'service'
@@ -1448,8 +1457,31 @@ export class SidecarManager {
     }
   }
 
+  /**
+   * 应用触发外部更新器交接前暂停索引服务桥接与本地侧车：
+   * 关闭桥进程并取消自动重连定时器，防止卸载器停止 ZToolsIndexerService 时被客户端再次按需唤醒。
+   */
+  public async pauseIndexerForAppUpdate(): Promise<void> {
+    this.indexerPausedForUpdate = true
+    await Promise.all([
+      this.indexerServiceClient.stop(),
+      this.indexerProcess.stop()
+    ])
+  }
+
+  /**
+   * 更新交接中止（如用户取消 UAC 或更新器异常退出）后恢复索引服务连接。
+   */
+  public async resumeIndexerAfterAppUpdate(): Promise<void> {
+    if (!this.indexerPausedForUpdate) return
+    this.indexerPausedForUpdate = false
+    if (this.intentionallyStopped) return
+    await this.startIndexer()
+  }
+
   public async stop(): Promise<SidecarManagerStopReport> {
     this.intentionallyStopped = true
+    this.indexerPausedForUpdate = false
     const usingServiceBridge =
       this.indexerMode === 'service' ||
       this.indexerServiceClient.serviceState === 'connected' ||
@@ -1525,7 +1557,7 @@ export class SidecarManager {
   }
 
   public async tryRecoverIndexerFromDegraded(force = false): Promise<boolean> {
-    if (this.intentionallyStopped) return false
+    if (this.intentionallyStopped || this.indexerPausedForUpdate) return false
     if (this.isIndexerRunning()) return true
     if (this.indexerSecurityBlocked && !force) return false
     if (this.indexerRecoveryPromise) return this.indexerRecoveryPromise
@@ -1539,7 +1571,10 @@ export class SidecarManager {
 
       if (this.shouldUseServiceBridge() && resolveSidecarBinaryPath('ztools-indexer', this.options.resolveContext)) {
         const res = await this.indexerServiceClient.tryRecoverFromDegraded(true)
-        if (this.intentionallyStopped) return false
+        if (this.intentionallyStopped || this.indexerPausedForUpdate) {
+          await this.indexerServiceClient.stop()
+          return false
+        }
         if (res.connected) {
           this.indexerMode = 'service'
           this.indexerSecurityBlocked = false
@@ -1567,7 +1602,10 @@ export class SidecarManager {
       }
 
       const recovered = await this.indexerProcess.tryRecoverFromDegraded(true)
-      if (this.intentionallyStopped) return false
+      if (this.intentionallyStopped || this.indexerPausedForUpdate) {
+        await this.indexerProcess.stop()
+        return false
+      }
       if (recovered && this.indexerProcess.state === 'running') {
         this.indexerMode = 'sidecar'
         this.indexerDegradedAt = null
@@ -1601,12 +1639,14 @@ export class SidecarManager {
       tasks.push(this.uiaccessProcess.probeHealth())
     }
 
-    if (this.canRecoverIndexerFromDegraded()) {
-      tasks.push(this.tryRecoverIndexerFromDegraded())
-    } else if (this.indexerMode === 'service' && this.indexerServiceClient.isConnected) {
-      tasks.push(this.indexerServiceClient.probeHealth())
-    } else if (this.indexerMode === 'sidecar' && this.indexerProcess.state === 'running') {
-      tasks.push(this.indexerProcess.probeHealth())
+    if (!this.indexerPausedForUpdate) {
+      if (this.canRecoverIndexerFromDegraded()) {
+        tasks.push(this.tryRecoverIndexerFromDegraded())
+      } else if (this.indexerMode === 'service' && this.indexerServiceClient.isConnected) {
+        tasks.push(this.indexerServiceClient.probeHealth())
+      } else if (this.indexerMode === 'sidecar' && this.indexerProcess.state === 'running') {
+        tasks.push(this.indexerProcess.probeHealth())
+      }
     }
 
     await Promise.allSettled(tasks)

@@ -182,6 +182,14 @@
               {{ currentFocusedItem.actionLabel || t('launcher.footOpen') }} <ShortcutKeys combo="Enter" />
             </button>
             <button
+              v-if="currentFocusedItem?.type === 'market-plugin' && !currentFocusedItem?.isBundledHidden"
+              type="button"
+              class="launcher-foot-hint"
+              @click="installMarketPluginFromLauncher(currentFocusedItem)"
+            >
+              {{ t('launcher.commandActions.install') }} <ShortcutKeys combo="Ctrl+Enter" />
+            </button>
+            <button
               v-if="currentFocusedItem?.type === 'file' && currentFocusedItem?.available !== false"
               type="button"
               class="launcher-foot-hint"
@@ -275,7 +283,8 @@ import { resolveItemGlyph, resolveKeywordGlyph } from '@/utils/brandIcons'
 import SearchResultRow from '@/components/SearchResultRow.vue'
 import { shortcutLabel, isMacOS, isPluginSupportedOnCurrentPlatform } from '@/utils/platform'
 import { win as nativeWin } from '@/api/apiserver'
-import { track } from '@edition'
+import { usePluginInstall } from '@/composables/usePluginInstall'
+import { auth, track } from '@edition'
 import { i18n, useAppI18n } from '@/i18n'
 import { SUPPORTED_LOCALES } from '@/utils/locale'
 import { resolveErrorMessage, resolveResponseMessage } from '@/utils/errorMessage'
@@ -432,8 +441,12 @@ const isUniformResultType = computed(() => {
 
 // 渲染用副本只在结果或分组判断变化时重建，避免每次悬停都给全部行传入新对象、整列重绘；执行和选中仍用原始 item
 // 类型标签（插件/应用/系统…）与来源名（子命令所属插件）在同一列：来源名由搜索层标记为 badgeKind='source'，降一档显示
+// 注意：未安装插件（type === 'market-plugin'）的「未安装 / 安装中」标签不在 TYPE_BADGE_KEYS 中，全同类时也始终保留
 const displayItems = computed(() =>
   visibleItems.value.map(item => {
+    if (item?.type === 'market-plugin' && pluginsStore.isInstalling?.(item.pluginId)) {
+      return { ...item, badge: t('common.installing') }
+    }
     if (isUniformResultType.value) return { ...item, badge: '' }
     if (item?.badge && item.badgeKind === 'source') return { ...item, badgeQuiet: true }
     return item
@@ -639,6 +652,60 @@ const activeItemActions = computed(() => {
     return calcActions
   }
 
+  if (item.type === 'market-plugin') {
+    const marketActions = [
+      {
+        type: 'Action',
+        props: {
+          title: item.isBundledHidden
+            ? t('launcher.commandActions.restoreAndOpen')
+            : t('launcher.commandActions.viewDetails'),
+          shortcut: { modifiers: [], key: 'Enter' },
+          onAction: () => {
+            actionPanelVisible.value = false
+            executeItem(item)
+          }
+        }
+      }
+    ]
+    if (!item.isBundledHidden) {
+      marketActions.push({
+        type: 'Action',
+        props: {
+          title: t('launcher.actionInstallPlugin'),
+          shortcut: { modifiers: ['Ctrl'], key: 'Enter' },
+          onAction: () => {
+            actionPanelVisible.value = false
+            void installMarketPluginFromLauncher(item)
+          }
+        }
+      })
+    }
+    if (query.value.trim()) {
+      marketActions.push({
+        type: 'Action',
+        props: {
+          title: t('search.marketSearchTitle', { keyword: query.value.trim() }),
+          onAction: () => {
+            actionPanelVisible.value = false
+            searchInMarket()
+          }
+        }
+      })
+    }
+    marketActions.push({
+      type: 'Action',
+      props: {
+        title: t('launcher.actionExpandFullWindow'),
+        onAction: () => {
+          actionPanelVisible.value = false
+          expandToDashboard()
+        }
+      }
+    })
+    return marketActions
+  }
+
   if (item.type === 'file') {
     const fileActions = [
       {
@@ -707,6 +774,18 @@ const activeItemActions = computed(() => {
       })
     }
     appendPinnedTileActions(fileActions, item)
+    if (query.value.trim()) {
+      fileActions.push({
+        type: 'Action',
+        props: {
+          title: t('search.marketSearchTitle', { keyword: query.value.trim() }),
+          onAction: () => {
+            actionPanelVisible.value = false
+            searchInMarket()
+          }
+        }
+      })
+    }
     fileActions.push({
       type: 'Action',
       props: {
@@ -804,6 +883,19 @@ const activeItemActions = computed(() => {
         onAction: () => {
           actionPanelVisible.value = false
           expandToDashboard(`/details/${item.pluginId}`)
+        }
+      }
+    })
+  }
+
+  if (query.value.trim()) {
+    actions.push({
+      type: 'Action',
+      props: {
+        title: t('search.marketSearchTitle', { keyword: query.value.trim() }),
+        onAction: () => {
+          actionPanelVisible.value = false
+          searchInMarket()
         }
       }
     })
@@ -1360,6 +1452,13 @@ useKeymap(KEYMAP_SCOPES.PAGE, {
     if (cur.type === 'file') {
       revealFocusedFile()
       return true
+    } else if (cur.type === 'market-plugin') {
+      if (cur.isBundledHidden) {
+        executeItem(cur)
+      } else {
+        void installMarketPluginFromLauncher(cur)
+      }
+      return true
     } else {
       executeItem(cur)
       return true
@@ -1418,6 +1517,17 @@ function handleKeyDown(e) {
 
 let fileActionPending = false
 let externalPluginPending = false
+let launcherUnmounted = false
+
+const { installWithFeedback } = usePluginInstall({
+  autoOpen: false,
+  isDisposed: () => launcherUnmounted,
+  feedback: {
+    success: (msg) => showNoViewFeedback(msg, false),
+    warning: (msg) => showNoViewFeedback(msg, true),
+    error: (msg) => showNoViewFeedback(msg, true)
+  }
+})
 
 function finishExternalLaunch(searchAtStart) {
   // 打开期间用户可能已经开始下一次搜索，旧请求不能清空或关闭新的搜索。
@@ -1525,6 +1635,20 @@ function executeItem(item) {
   if (!item.omitFromFrecencyTracking) {
     recordUsage(item.key || item.pluginId, item)
   }
+  if (item.type === 'market-search') {
+    searchInMarket()
+    return
+  }
+  if (item.type === 'market-plugin') {
+    const pid = String(item.pluginId || item.id || '').trim()
+    if (!pid) return
+    if (isBundledPlugin(pid) && pluginsStore.isBundledHidden?.(pid)) {
+      void restoreAndOpenHiddenBundled(pid, item)
+      return
+    }
+    expandToDashboard(routeUtils.toPluginDetails(pid))
+    return
+  }
   if (item.type === 'inline-calculator' || item.type === 'inline-color') {
     Promise.resolve(item.action?.()).then((ok) => {
       if (ok !== false) {
@@ -1557,6 +1681,47 @@ function executeItem(item) {
       isDeclarative: isDeclarativeTarget(item.pluginId, item)
     })
   }
+}
+
+async function restoreAndOpenHiddenBundled(pluginId, item) {
+  const pid = String(pluginId || '').trim()
+  if (!pid) return
+  const displayName = item?.name || item?.title || pid
+  try {
+    if (pluginsStore.isTogglingBundled?.(pid)) return
+    const res = await pluginsStore.restoreBundledPlugin?.(pid)
+    if (launcherUnmounted) return
+    if (res?.success !== false) {
+      showNoViewFeedback(t('launcher.bundledRestoredAndOpened', { name: displayName }), false)
+      await launchPlugin(pid, {
+        isDeclarative: isDeclarativeTarget(pid, item)
+      })
+    }
+  } catch (err) {
+    if (!launcherUnmounted) {
+      showNoViewFeedback(resolveErrorMessage(err, 'market.install.restoreFailed'), true)
+    }
+  }
+}
+
+async function installMarketPluginFromLauncher(item) {
+  const pid = String(item?.pluginId || item?.id || '').trim()
+  if (!pid) return
+  if (isBundledPlugin(pid) && pluginsStore.isBundledHidden?.(pid)) {
+    await restoreAndOpenHiddenBundled(pid, item)
+    return
+  }
+  await installWithFeedback(pid, async () => {
+    const canInstall = await auth.ensureCanInstall({
+      onUnauthenticated: () => {
+        showNoViewFeedback(t('launcher.installLoginRequired'), true)
+        expandToDashboard(routeUtils.toPluginDetails(pid))
+      }
+    })
+    if (!canInstall || launcherUnmounted) return false
+    track('plugin_clickinstall', pid)
+    return true
+  })
 }
 
 async function runNoViewCommand(item) {
@@ -1821,6 +1986,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  launcherUnmounted = true
   declarativeLoadToken++
   reorderGeneration++
   if (noViewStatusTimer) {

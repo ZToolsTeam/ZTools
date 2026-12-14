@@ -5,12 +5,18 @@ import { createPinia, setActivePinia } from 'pinia'
 
 const candidates = ref([])
 const filteredCandidates = ref(null)
-const mocks = vi.hoisted(() => ({ load: vi.fn(), noView: vi.fn(), error: vi.fn(), success: vi.fn(), setItemPinned: vi.fn(), highlightParts: vi.fn(item => [{ text: item?.name || '', hit: false }]), keys: {} }))
+const topCandidates = ref(null)
+const marketCandidates = ref([])
+const localCandidates = ref(null)
+const mocks = vi.hoisted(() => ({ load: vi.fn(), noView: vi.fn(), error: vi.fn(), warning: vi.fn(), success: vi.fn(), setItemPinned: vi.fn(), ensureCanInstall: vi.fn().mockResolvedValue(true), highlightParts: vi.fn(item => [{ text: item?.name || '', hit: false }]), keys: {} }))
 vi.mock('@/composables/useCommandSearch', async (importOriginal) => ({
   ...(await importOriginal()),
   useCommandSearch: () => ({
     query: ref(''),
     matchedPlugins: candidates,
+    topItems: topCandidates,
+    marketPlugins: marketCandidates,
+    localItems: localCandidates,
     filteredItems: filteredCandidates,
     search: vi.fn(),
     clearSearch: vi.fn(),
@@ -26,9 +32,15 @@ vi.mock('@/utils/keymap', async (importOriginal) => {
     return actual.useKeymap(scope, handlers)
   } }
 })
-vi.mock('@/composables/useToast', () => ({ useToast: () => ({ error: mocks.error, success: mocks.success }) }))
-vi.mock('@/utils/declarativePluginLoader', () => ({ clearDeclarativePluginCache: vi.fn(), loadInstalledDeclarativePlugin: mocks.load, executeDeclarativeNoViewCommand: mocks.noView }))
-vi.mock('@/utils/officialPlugins', () => ({
+vi.mock('@/composables/useToast', () => ({ useToast: () => ({ error: mocks.error, warning: mocks.warning, success: mocks.success, toastError: mocks.error, toastWarning: mocks.warning, toastSuccess: mocks.success }) }))
+vi.mock('@/utils/declarativePluginLoader', async (importOriginal) => ({
+  ...(await importOriginal()),
+  clearDeclarativePluginCache: vi.fn(),
+  loadInstalledDeclarativePlugin: mocks.load,
+  executeDeclarativeNoViewCommand: mocks.noView
+}))
+vi.mock('@/utils/officialPlugins', async (importOriginal) => ({
+  ...(await importOriginal()),
   OFFICIAL_PLUGIN_ALIASES: {},
   OFFICIAL_PLUGINS_MAP: {},
   getOfficialPluginsList: () => [],
@@ -39,10 +51,21 @@ vi.mock('@/router', async () => {
   const { createRouter, createMemoryHistory } = await import('vue-router')
   return { default: createRouter({ history: createMemoryHistory(), routes: [
     { path: '/', name: 'my', component: { template: '<div />' } },
+    { path: '/details/:pluginId', name: 'details', component: { template: '<div />' } },
     { path: '/declarative/:pluginId', name: 'declarative', component: { template: '<div />' } }
   ] }) }
 })
 
+vi.mock('@edition', async (importOriginal) => {
+  const actual = await importOriginal()
+  return {
+    ...actual,
+    auth: {
+      ...actual.auth,
+      ensureCanInstall: (...args) => mocks.ensureCanInstall(...args)
+    }
+  }
+})
 import router from '@/router'
 import { usePluginsStore } from '@/stores/plugins'
 import SearchBar from '../SearchBar.vue'
@@ -77,6 +100,9 @@ describe('工作台搜索子命令到宿主加载链路', () => {
     mocks.error.mockReset(); mocks.success.mockReset()
     mocks.setItemPinned.mockReset().mockResolvedValue({ success: true, pinned: true })
     store = usePluginsStore()
+    topCandidates.value = null
+    marketCandidates.value = []
+    localCandidates.value = null
     store.installedPlugins = [{ pluginId: 'regex-cron', entry: 'dist/index.js', isDeclarative: true }]
     store.markRecent = vi.fn().mockResolvedValue()
     await router.push('/')
@@ -475,5 +501,75 @@ describe('工作台搜索子命令到宿主加载链路', () => {
     } finally {
       currentGlobalWakeHotkey.value = prevWake
     }
+  })
+
+  it('未安装市场插件配额保护：本地超过 8 条时不截断未安装插件，Enter 跳详情、Ctrl+Enter 触发安装', async () => {
+    const localTop = Array.from({ length: 6 }, (_, i) => ({
+      key: `app-${i}`,
+      type: 'file',
+      isApplication: true,
+      name: `App ${i}`
+    }))
+    const localFiles = Array.from({ length: 4 }, (_, i) => ({
+      key: `file-${i}`,
+      type: 'file',
+      name: `doc-${i}.txt`
+    }))
+    const markets = [
+      { key: 'market-plugin:ocr-1', pluginId: 'ocr-1', type: 'market-plugin', name: 'OCR 一号', badge: '未安装' },
+      { key: 'market-plugin:ocr-2', pluginId: 'ocr-2', type: 'market-plugin', name: 'OCR 二号', badge: '未安装' }
+    ]
+    topCandidates.value = localTop
+    marketCandidates.value = markets
+    localCandidates.value = [...localTop, ...localFiles]
+    filteredCandidates.value = [...localTop, ...markets, ...localFiles]
+    store.installPlugin = vi.fn().mockResolvedValue({ success: true })
+
+    wrapper = mount(SearchBar, {
+      global: {
+        plugins: [router],
+        stubs: {
+          RcSquircle: true,
+          ShortcutKeys: true,
+          'a-input': {
+            props: ['value'],
+            emits: ['update:value', 'focus'],
+            template: '<input :value="value" @input="$emit(\'update:value\', $event.target.value)" @focus="$emit(\'focus\')" />'
+          }
+        }
+      }
+    })
+    await wrapper.find('input').trigger('focus')
+    await wrapper.find('input').setValue('ocr')
+    await flushPromises()
+
+    const rows = wrapper.findAll('.launcher-row')
+    // 5 条同步本地 + 2 条未安装市场插件 + 1 条文件 + 1 条末尾 market-search = 9 行
+    expect(rows.some((r) => r.text().includes('OCR 一号'))).toBe(true)
+    expect(rows.some((r) => r.text().includes('OCR 二号'))).toBe(true)
+    expect(rows[rows.length - 1].text()).toContain('在插件市场搜索')
+
+    // 选中第一个未安装插件按 Ctrl+P 不固定
+    const marketIdx = rows.findIndex((r) => r.text().includes('OCR 一号'))
+    for (let i = 0; i < marketIdx; i++) mocks.keys.search.ArrowDown()
+    expect(mocks.keys.search['Ctrl+P']()).toBe(false)
+    expect(mocks.setItemPinned).not.toHaveBeenCalled()
+
+    // Ctrl+Enter 触发立即安装（已登录/开源放行态）
+    mocks.ensureCanInstall.mockReset().mockResolvedValueOnce(true)
+    expect(mocks.keys.search['Ctrl+Enter']()).toBe(true)
+    await flushPromises()
+    expect(mocks.ensureCanInstall).toHaveBeenCalledOnce()
+    expect(store.installPlugin).toHaveBeenCalledWith('ocr-1', { autoOpen: true })
+
+    // Enter 跳转详情页（重新输入以重置 activeIndex 为 0）
+    await wrapper.find('input').trigger('focus')
+    await wrapper.find('input').setValue('')
+    await wrapper.find('input').setValue('ocr')
+    await flushPromises()
+    for (let i = 0; i < marketIdx; i++) mocks.keys.search.ArrowDown()
+    expect(mocks.keys.search.Enter()).toBe(true)
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/details/ocr-1')
   })
 })

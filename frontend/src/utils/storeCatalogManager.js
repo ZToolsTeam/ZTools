@@ -210,6 +210,71 @@ export class StoreCatalogManager {
     this.lastSource = '' // 最近一次目录数据的来源，见 _doSync
     this._revokedMap = {} // { [pluginId]: { revoked: true, reason: string } }
     this._inFlightPromise = null
+    this._snapshotPromise = null
+  }
+
+  /**
+   * 仅从本地快照与内置清单做零网络预热（不更新 _lastSyncTime，不阻塞后续远程同步）
+   * @returns {Promise<{ catalog: Array, source: string, loaded: boolean }>}
+   */
+  async ensureLocalSnapshotLoaded() {
+    if (this._catalog.length > 0 || this._lastSyncTime > 0) {
+      return { catalog: this._catalog, source: this.lastSource || 'memory', loaded: false }
+    }
+    if (this._snapshotPromise) {
+      return this._snapshotPromise
+    }
+
+    this._snapshotPromise = (async () => {
+      let rawList = null
+      let source = 'official_builtin'
+
+      try {
+        const local = await this.getLocalSnapshot()
+        if (Array.isArray(local) && local.length > 0) {
+          rawList = local
+          source = 'local_snapshot'
+        }
+      } catch (err) {
+        console.debug('[StoreCatalogManager] 本地快照预热读取失败，回退内置/静态清单:', err)
+      }
+
+      if ((!rawList || rawList.length === 0) && this.getStaticCatalog) {
+        try {
+          const staticRes = await Promise.resolve().then(() => this.getStaticCatalog())
+          if (Array.isArray(staticRes) && staticRes.length > 0) {
+            rawList = staticRes
+            source = 'decentralized_static'
+          } else if (staticRes && Array.isArray(staticRes.list) && staticRes.list.length > 0) {
+            rawList = staticRes.list
+            source = 'decentralized_static'
+          } else if (staticRes && Array.isArray(staticRes.plugins) && staticRes.plugins.length > 0) {
+            rawList = staticRes.plugins
+            source = 'decentralized_static'
+          }
+        } catch (err) {
+          console.debug('[StoreCatalogManager] 静态目录预热读取失败，回退内置清单:', err)
+        }
+      }
+
+      if (!rawList || rawList.length === 0) {
+        const official = this.getOfficialList()
+        rawList = Array.isArray(official) ? official : []
+        source = 'official_builtin'
+      }
+
+      // 并发保护：若磁盘读取期间远程同步已率先完成，绝不用旧快照反覆盖新目录
+      if (this._catalog.length > 0 || this._lastSyncTime > 0) {
+        return { catalog: this._catalog, source: this.lastSource || 'memory', loaded: false }
+      }
+
+      this._applyNormalizedCatalog(rawList, { source, isFallback: true, markSynced: false })
+      return { catalog: this._catalog, source, loaded: true }
+    })().finally(() => {
+      this._snapshotPromise = null
+    })
+
+    return this._snapshotPromise
   }
 
   /**
@@ -341,7 +406,29 @@ export class StoreCatalogManager {
       }
     }
 
-    // 5. 规范化并解析官方金标插件
+    // 5. 规范化并写入内存目录
+    this._applyNormalizedCatalog(rawList, { source, isFallback, markSynced: true })
+
+    // 若本次成功从远程拉取，异步持久化到本地存储
+    if (source === 'remote' && this._catalog.length > 0) {
+      this.saveLocalSnapshot(this._catalog).catch((err) => {
+        console.warn('[StoreCatalogManager] 保存本地快照失败:', err)
+      })
+    }
+
+    return {
+      catalog: this._catalog,
+      list: this._catalog,
+      isFallback,
+      source
+    }
+  }
+
+  /**
+   * 统一规范化原始插件目录并更新内存状态与 O(1) ID 索引
+   * @private
+   */
+  _applyNormalizedCatalog(rawList, { source, isFallback, markSynced = true }) {
     const officialList = this.getOfficialList() || []
     const officialMap = new Map()
     for (const off of officialList) {
@@ -506,24 +593,12 @@ export class StoreCatalogManager {
     this._catalogById = nextById
     this._catalogIndexSource = mergedList
     this._revokedMap = newRevokedMap
-    this._lastSyncTime = Date.now()
+    if (markSynced) {
+      this._lastSyncTime = Date.now()
+    }
     this._lastFallback = Boolean(isFallback)
     // 最近一次目录数据的来源（remote / local_snapshot / decentralized_static / official_builtin），内存缓存命中时沿用
     this.lastSource = source
-
-    // 若本次成功从远程拉取，异步持久化到本地存储
-    if (source === 'remote' && mergedList.length > 0) {
-      this.saveLocalSnapshot(mergedList).catch((err) => {
-        console.warn('[StoreCatalogManager] 保存本地快照失败:', err)
-      })
-    }
-
-    return {
-      catalog: this._catalog,
-      list: this._catalog,
-      isFallback,
-      source
-    }
   }
 
   /**

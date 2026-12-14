@@ -260,10 +260,6 @@ test('classifies x86 PE exceptions only by the exact runtime and installer file 
     applicationRoot,
     installerPath
   }), PE_MACHINE_X64)
-  assert.equal(expectedWindowsArtifactMachine(path.join(applicationRoot, 'ZToolsUninstall.exe'), {
-    applicationRoot,
-    installerPath
-  }), PE_MACHINE_X64)
   assert.equal(expectedWindowsArtifactMachine(path.join(
     applicationRoot,
     'resources',

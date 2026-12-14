@@ -31,6 +31,8 @@ import {
 import { openSettings } from '@/utils/internalPlugins'
 import { getOfficialPlugin } from '@/utils/officialPlugins'
 import { isPluginSupportedOnCurrentPlatform } from '@/utils/platform'
+import { isPluginVisible } from '@/utils/pluginVisibility'
+import { isOfficialPluginItem } from '@/utils/storeCatalogManager'
 import { switchWindowMode, WINDOW_MODES } from '@/utils/windowMode'
 import { resolveErrorMessage } from '@/utils/errorMessage'
 import {
@@ -310,6 +312,7 @@ export function buildPinPayload(item) {
     item.ephemeral ||
     item.type === 'inline-calculator' ||
     item.type === 'inline-color' ||
+    item.type === 'market-plugin' ||
     item.type === 'market-search' ||
     item.type === 'local-app' ||
     item.type === 'local' ||
@@ -1023,6 +1026,120 @@ function sameText(a, b) {
   return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase()
 }
 
+const MARKET_QUERY_HAN_RE = /\p{Script=Han}/u
+
+/**
+ * 未安装市场插件组内排序比较器：
+ * 匹配档位 > 匹配质量 > 官方标识 > 下载量 > 名称紧凑度 > 原索引
+ */
+function compareMarketPlugins(a, b) {
+  return b.tierScore - a.tierScore ||
+    b.qualityScore - a.qualityScore ||
+    b.isOfficial - a.isOfficial ||
+    b.downloads - a.downloads ||
+    a.length - b.length ||
+    a.index - b.index
+}
+
+/**
+ * 构建未安装的市场插件候选（过滤已安装、官方下架、不可见与当前平台不支持项；
+ * 已被假卸载隐藏的随包内置插件保留在未安装池中以便搜回还原）。
+ */
+function buildUninstalledMarketCandidates(pluginsStore) {
+  void pluginsStore.catalogRevision
+  const catalog = typeof pluginsStore.getCatalogItems === 'function'
+    ? pluginsStore.getCatalogItems()
+    : []
+  if (!Array.isArray(catalog) || catalog.length === 0) return []
+
+  const installedKeySet = new Set()
+  for (const id of pluginsStore.installedSet || []) {
+    const normalized = String(id || '').trim().toLowerCase()
+    if (normalized && !pluginsStore.isBundledHidden?.(normalized)) {
+      installedKeySet.add(normalized)
+    }
+  }
+  for (const p of pluginsStore.installedPlugins || []) {
+    const normalized = String(p?.pluginId || p?.id || '').trim().toLowerCase()
+    if (normalized && !pluginsStore.isBundledHidden?.(normalized)) {
+      installedKeySet.add(normalized)
+    }
+  }
+
+  const locale = getCurrentLocale()
+  const candidates = []
+  const seenKeys = new Set()
+
+  for (const item of catalog) {
+    if (!item || typeof item !== 'object') continue
+    const pid = String(item.pluginId || item.id || '').trim()
+    if (!pid) continue
+    const lowerPid = pid.toLowerCase()
+    if (seenKeys.has(lowerPid) || installedKeySet.has(lowerPid)) continue
+    seenKeys.add(lowerPid)
+
+    const isHiddenBundled = Boolean(pluginsStore.isBundledHidden?.(lowerPid))
+    const revokedBlocked =
+      item.revoked === true ||
+      Boolean(pluginsStore.isRevoked?.(pid)) ||
+      Boolean(pluginsStore.isRevokedAccessBlocked?.(item))
+    if (revokedBlocked) continue
+    if (!isPluginVisible(pid) || !isPluginVisible(item)) continue
+    if (!isPluginSupportedOnCurrentPlatform(item)) continue
+
+    const pluginName = getLocalizedPluginName(item, locale) || item.name || item.title || pid
+    const pluginDesc = getLocalizedPluginDescription(item, locale) || item.description || ''
+    const altNames = getLocalizedPluginAltNames(item, pluginName)
+    const baseKeywords = getLocalizedPluginKeywords(item, locale)
+
+    // 聚合插件声明的 features 触发词与功能说明，不单独展开子命令刷屏
+    const mergedKeywords = [...baseKeywords]
+    const seenKw = new Set(baseKeywords.map((kw) => String(kw || '').trim().toLowerCase()).filter(Boolean))
+    const pushKw = (raw) => {
+      const text = String(raw || '').trim()
+      const lower = text.toLowerCase()
+      if (!text || seenKw.has(lower)) return
+      seenKw.add(lower)
+      mergedKeywords.push(text)
+    }
+    for (const feat of normalizePluginFeatures(item, locale)) {
+      pushKw(feat.explain)
+      for (const cmd of feat.cmds || []) {
+        const label = typeof cmd === 'string'
+          ? cmd
+          : (cmd && typeof cmd === 'object' ? (cmd.label || cmd.value || cmd.name) : '')
+        pushKw(label)
+      }
+    }
+
+    candidates.push({
+      key: `market-plugin:${pid}`,
+      id: pid,
+      pluginId: pid,
+      type: 'market-plugin',
+      name: pluginName,
+      title: pluginName,
+      description: pluginDesc,
+      altNames,
+      keywords: mergedKeywords,
+      author: typeof item.author === 'string' ? item.author : '',
+      icon: item.icon || item.logo || '',
+      faIcon: item.faIcon || resolveCommandFaIcon(item.name || pluginName, item.category),
+      badge: t('launcher.badges.marketPlugin'),
+      badgeQuiet: true,
+      actionLabel: isHiddenBundled
+        ? t('launcher.commandActions.restoreAndOpen')
+        : t('launcher.commandActions.viewDetails'),
+      isOfficial: isOfficialPluginItem(item),
+      isBundledHidden: isHiddenBundled,
+      downloads: Number(item.downloads || item.downloadsCount || 0),
+      omitFromFrecencyTracking: true
+    })
+  }
+
+  return candidates
+}
+
 /** 已安装插件（过滤已下架或已禁用）、全部子命令与内置命令；只随插件列表变化重建 */
 function buildCommandCandidates(pluginsStore) {
   const installed = []
@@ -1391,11 +1508,15 @@ function restorePinnedEntryRecord(record, ctx) {
  * @param {boolean} [options.enableFileSearch=true] 是否启用本地文件搜索
  * @param {boolean} [options.enableApplications] 是否在本地匹配程序列表，默认与文件搜索一致
  * @param {number} [options.fileSearchLimit=12] 文件搜索候选条数上限
+ * @param {number} [options.marketSearchLimit=5] 未安装市场插件候选条数上限
  */
 export function useCommandSearch(options = {}) {
   const enableFileSearch = options.enableFileSearch !== false
   const enableApplications = options.enableApplications ?? enableFileSearch
   const fileSearchLimit = options.fileSearchLimit || 12
+  const marketSearchLimit = Number.isFinite(Number(options.marketSearchLimit)) && Number(options.marketSearchLimit) > 0
+    ? Math.floor(Number(options.marketSearchLimit))
+    : 5
 
   const pluginsStore = usePluginsStore()
   const query = ref('')
@@ -2073,6 +2194,11 @@ export function useCommandSearch(options = {}) {
       .map((item) => withPinState(item, pinKeys))
   })
 
+  const uninstalledMarketCandidates = computed(() => {
+    void i18n.global.locale.value
+    return buildUninstalledMarketCandidates(pluginsStore)
+  })
+
   /** 已安装程序：去掉与系统工具同名的那一份，并独立染色；随 iconVersion 响应最新解析图标 */
   const installedApps = computed(() => {
     void i18n.global.locale.value
@@ -2223,7 +2349,7 @@ export function useCommandSearch(options = {}) {
 
       const top = scoredEmpty.map((entry) => entry.item)
       const commands = top.filter((item) => !item.isApplication)
-      return { commands, top, files: [], ranges }
+      return { commands, top, marketPlugins: [], files: [], ranges }
     }
 
     const choicesSnapshot = getQueryChoicesSnapshot()
@@ -2310,21 +2436,60 @@ export function useCommandSearch(options = {}) {
     // Raycast rootSearch: 当输入命中有效算式/单位换算/汇率/日期/色值时，置顶展示临时结果卡片
     const inlineItem = evaluateInlineCommandItem(rawQuery)
     const prefixItems = inlineItem ? [inlineItem] : []
+
+    // 第 3 段（同步）：未安装市场插件推荐（至少 2 个 ASCII 字符或含汉字，且要求 INNER+ 强命中，避免单字母或纯描述噪声刷屏）
+    const marketMatches = []
+    if (q.length >= 2 || MARKET_QUERY_HAN_RE.test(q)) {
+      uninstalledMarketCandidates.value.forEach((item, index) => {
+        const match = matchItemWithQuery(item, q)
+        if (!match.matched || match.tier < MATCH_TIERS.INNER) return
+        marketMatches.push({
+          item,
+          range: match.range || null,
+          tierScore: match.tierScore ?? (match.tier * 100),
+          qualityScore: match.qualityScore ?? ((match.secondary ? 0 : 30) + (3 - match.field) * 10),
+          isOfficial: item.isOfficial ? 1 : 0,
+          downloads: Number(item.downloads) || 0,
+          length: String(item.name || item.title || '').length,
+          index
+        })
+      })
+      marketMatches.sort(compareMarketPlugins)
+    }
+    const slicedMarketEntries = marketMatches.slice(0, marketSearchLimit)
+    for (const entry of slicedMarketEntries) {
+      if (entry.range && entry.item.key) {
+        ranges.set(entry.item.key, entry.range)
+      }
+    }
+    const marketPlugins = slicedMarketEntries.map((entry) => entry.item)
+
     return {
       commands: [...prefixItems, ...commands],
       top: [...prefixItems, ...ranked],
+      marketPlugins,
       files: fileEntries.map((entry) => withPinState(localizeFileItem(mergeResolvedIcon(entry.item)), pinKeys)),
       ranges
     }
   })
 
-  /** 即时计算 + 插件、子命令与内置命令（不含程序与文件） */
+  /** 即时计算 + 插件、子命令与内置命令（不含程序、未安装市场插件与文件） */
   const matchedPlugins = computed(() => ranking.value.commands)
 
+  /** 同步本地高优候选（即时计算 + 系统工具 + 已安装程序 + 已安装插件/子命令 + 宿主内置指令） */
+  const topItems = computed(() => ranking.value.top)
+
+  /** 强命中的未安装市场插件列表 */
+  const marketPlugins = computed(() => ranking.value.marketPlugins)
+
+  /** 本地结果全集（同步高优候选 + 异步本地文件） */
+  const localItems = computed(() => [...ranking.value.top, ...ranking.value.files])
+
   /**
-   * 最终呈现的组合列表：即时计算置顶，程序与插件命令按匹配档统一混排，普通文件在后
+   * 最终呈现的四段式组合列表：
+   * 1. 即时计算置顶；2. 本地高优候选（程序/已装插件/系统工具）；3. 强命中的未安装市场插件；4. 异步普通文件
    */
-  const filteredItems = computed(() => [...ranking.value.top, ...ranking.value.files])
+  const filteredItems = computed(() => [...ranking.value.top, ...ranking.value.marketPlugins, ...ranking.value.files])
 
   /** 名称的高亮片段，命中区间在排序时已算好，渲染时不再重复匹配 */
   function highlightParts(item) {
@@ -2358,6 +2523,9 @@ export function useCommandSearch(options = {}) {
   return {
     query,
     matchedPlugins,
+    topItems,
+    marketPlugins,
+    localItems,
     fileResults,
     filteredItems,
     isSearching,

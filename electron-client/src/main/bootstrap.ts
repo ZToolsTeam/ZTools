@@ -36,11 +36,13 @@ import {
   configureSessionSecurity,
   createMainWindow,
   DEFAULT_ACCENT_THEME,
+  DEFAULT_MAIN_WINDOW_LOAD_TIMEOUT_MS,
   DEFAULT_THEME_SCHEME,
   dispatchRecorderKeyToWebContents,
   normalizeAccentTheme,
   normalizeThemeScheme,
   updateMainWindowTheme,
+  waitForMainWindowLoad,
   type AccentTheme,
   type ThemeScheme
 } from './windows/main-window.js'
@@ -783,6 +785,11 @@ function createMainWindowInstance(): BrowserWindow {
   window.on('close', (event) => {
     if (quitAllowed) return
     event.preventDefault()
+    if (services?.update.isAppHandoffInProgress) {
+      lifecycleLog('INFO', 'Main window close accepted immediately for app update handoff')
+      app.quit()
+      return
+    }
     void requestMainWindowClose('closeButton')
   })
   window.on('show', () => {
@@ -1084,7 +1091,12 @@ async function requestMainWindowClose(origin: CloseRequestOrigin): Promise<void>
 }
 
 if (!app.requestSingleInstanceLock()) {
-  lifecycleLog('WARN', 'Single-instance lock unavailable; exiting')
+  lifecycleLog('WARN', 'Single-instance lock unavailable; exiting', {
+    hasInstallSession: Boolean(initialLaunchIntent?.installSessionId)
+  })
+  if (initialLaunchIntent?.installSessionId) {
+    signalDeploymentFailure(initialLaunchIntent, new Error('SINGLE_INSTANCE_LOCK_BUSY'))
+  }
   app.quit()
 } else {
   app.on('window-all-closed', () => {
@@ -1470,11 +1482,12 @@ if (!app.requestSingleInstanceLock()) {
       serviceState: nativeRuntime.serviceClient?.diagnostics.state ?? 'unsupported',
       sidecars: createdServices.sidecars.getStatus()
     }))
+    let initialMainWindow: BrowserWindow | undefined
     await runLifecyclePhase('windows-and-tray.initialize', async () => {
       mainApplicationIcon = await loadApplicationIcon()
       initialMainWindowSize = await createdServices.config.getMainWindowSize().catch(() => undefined)
       if (!applicationLifecycle.canContinueStartup()) return
-      createMainWindowInstance()
+      initialMainWindow = createMainWindowInstance()
       if (!applicationLifecycle.canContinueStartup()) return
       launcher = new LauncherController({
         icon: mainApplicationIcon,
@@ -1523,6 +1536,30 @@ if (!app.requestSingleInstanceLock()) {
       // Windows 通知区域与 macOS 菜单栏都显示托盘图标，可在设置中关闭
       await applyTrayState(await readTrayState())
     })
+    if (!initialLaunchIntent?.autostart && initialMainWindow) {
+      const loadResult = await waitForMainWindowLoad(initialMainWindow, {
+        timeoutMs: DEFAULT_MAIN_WINDOW_LOAD_TIMEOUT_MS,
+        signal
+      })
+      if (loadResult.status === 'failed') {
+        const failureError = new Error(
+          `MAIN_WINDOW_LOAD_FAILED:${loadResult.errorCode}:${loadResult.errorDescription || 'unknown'}`
+        )
+        lifecycleLog('ERROR', 'Main window initial load failed; aborting deployment readiness', {
+          errorCode: loadResult.errorCode,
+          errorDescription: loadResult.errorDescription,
+          validatedURL: sanitizeUrlForLog(loadResult.validatedURL)
+        })
+        signalDeploymentFailure(initialLaunchIntent, failureError)
+        if (applicationLifecycle.cancellationRequested) return
+        throw failureError
+      }
+      if (loadResult.status === 'timeout') {
+        lifecycleLog('WARN', 'Main window initial load timed out; continuing deployment readiness', {
+          timeoutMs: DEFAULT_MAIN_WINDOW_LOAD_TIMEOUT_MS
+        })
+      }
+    }
     if (!applicationLifecycle.canContinueStartup()) return
     reportApplicationStartupAnalytics()
     launchIntentReady = true
@@ -1566,6 +1603,7 @@ if (!app.requestSingleInstanceLock()) {
     })
   }).catch(async (error: unknown) => {
     console.error('Electron readiness failed', error)
+    signalDeploymentFailure(initialLaunchIntent, error)
     await stopApplication().catch((stopError: unknown) => {
       console.error('Electron cleanup failed', stopError)
       lifecycleLog('ERROR', 'Electron cleanup after bootstrap failure failed', undefined, stopError)

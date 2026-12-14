@@ -161,6 +161,7 @@ export function createCoreServices(
       ? runtimeOptions.processorArchitew6432
       : process.env.PROCESSOR_ARCHITEW6432
   })
+  const sidecars = new SidecarManager()
   const update = new UpdateService({
     platform: effectivePlatform,
     arch: runtimeArch,
@@ -170,9 +171,10 @@ export function createCoreServices(
     updateSource,
     ...(runtimeOptions?.isPackaged !== undefined ? { isPackaged: runtimeOptions.isPackaged } : {}),
     ...(macUpdater ? { macUpdater } : {}),
-    ...(webResources ? { webResources } : {})
+    ...(webResources ? { webResources } : {}),
+    onBeforeAppHandoff: () => sidecars.pauseIndexerForAppUpdate(),
+    onAppHandoffAborted: () => sidecars.resumeIndexerAfterAppUpdate()
   })
-  const sidecars = new SidecarManager()
   const frecency = new FrecencyRankingService({
     storageFilePath: path.join(dataRoot, 'frecency_ranking.json')
   })

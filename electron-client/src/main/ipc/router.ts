@@ -5635,7 +5635,7 @@ export class IpcRouter {
   async #handleReferenceCancel(event: IpcMainInvokeEvent, value: unknown): Promise<ZToolsResponse> {
     let messageId = requestMessageId(value)
     try {
-      if (this.#stopping) throw new ZToolsError(errorCodes.appStopping, 'Application is exiting')
+      if (this.#stopping) throw createAppStoppingError()
       const context = getTrustedSdkLaneContext(this.registry, event)
       if (!context || context.lane !== 2) {
         throw new ZToolsError(errorCodes.permissionDenied, 'Invalid caller identity or page')
@@ -5663,7 +5663,7 @@ export class IpcRouter {
   async #handleRuntimeCapabilityRequestCancel(event: IpcMainInvokeEvent, value: unknown): Promise<ZToolsResponse> {
     let messageId = requestMessageId(value)
     try {
-      if (this.#stopping) throw new ZToolsError(errorCodes.appStopping, 'Application is exiting')
+      if (this.#stopping) throw createAppStoppingError()
       const context = getTrustedSdkLaneContext(this.registry, event)
       if (!context || context.caller.type !== 'plugin') {
         throw new ZToolsError(errorCodes.permissionDenied, 'Invalid caller for screen capture permission cancellation')
@@ -5692,7 +5692,7 @@ export class IpcRouter {
     value: unknown
   ): Promise<{ success: true; data: SystemIndexerStatusResult } | { success: false; error: ReturnType<typeof toLocalizedPublicError> }> {
     try {
-      if (this.#stopping) throw new ZToolsError(errorCodes.appStopping, 'Application is exiting')
+      if (this.#stopping) throw createAppStoppingError()
       const caller = this.registry.get(event.sender.id)
       if (!caller) throw new ZToolsError(errorCodes.permissionDenied, 'Caller is not registered')
       validateCallerWebContents(caller, event.sender)
@@ -5709,7 +5709,7 @@ export class IpcRouter {
     value: unknown
   ): Promise<{ success: true; data: SystemIndexerRebuildResult } | { success: false; error: ReturnType<typeof toLocalizedPublicError> }> {
     try {
-      if (this.#stopping) throw new ZToolsError(errorCodes.appStopping, 'Application is exiting')
+      if (this.#stopping) throw createAppStoppingError()
       const caller = this.registry.get(event.sender.id)
       if (!caller) throw new ZToolsError(errorCodes.permissionDenied, 'Caller is not registered')
       validateCallerWebContents(caller, event.sender)
@@ -5725,7 +5725,7 @@ export class IpcRouter {
     value: unknown,
     legacyDrop: FileDropService
   ): Promise<unknown> {
-    if (this.#stopping) throw new ZToolsError(errorCodes.appStopping, 'Application is exiting')
+    if (this.#stopping) throw createAppStoppingError()
     const caller = this.registry.get(event.sender.id)
     if (!caller) return legacyDrop.accept(event.sender.id, value)
     let lane: number | undefined
@@ -5761,7 +5761,7 @@ export class IpcRouter {
     value: unknown,
     legacyDrop: FileDropService
   ): Promise<unknown> {
-    if (this.#stopping) throw new ZToolsError(errorCodes.appStopping, 'Application is exiting')
+    if (this.#stopping) throw createAppStoppingError()
     return legacyDrop.acceptPaste(event.sender.id, value)
   }
 
@@ -5834,7 +5834,7 @@ export class IpcRouter {
         if (controller.signal.aborted) {
           const code = controller.signal.reason
           if (code === errorCodes.requestTimeout) throw new ZToolsError(errorCodes.requestTimeout, 'Request timed out')
-          if (code === errorCodes.appStopping) throw new ZToolsError(errorCodes.appStopping, 'Application is exiting')
+          if (code === errorCodes.appStopping) throw createAppStoppingError()
           throw new ZToolsError(errorCodes.callerDestroyed, 'Caller has been destroyed')
         }
         const result = await handler(request.params, caller, controller.signal)
@@ -5849,7 +5849,11 @@ export class IpcRouter {
             if (code === errorCodes.requestTimeout) {
               reject(new ZToolsError(errorCodes.requestTimeout, 'Request timed out'))
             } else if (code === errorCodes.appStopping) {
-              reject(new ZToolsError(errorCodes.appStopping, 'Application is exiting'))
+              // 应用更新已交接给外部安装器后，安装器触发宿主退出属于预期终态，交由 update_install_start 自身和平返回成功
+              if (request.method === 'update_install_start' && this.#services.update.isAppHandoffInProgress) {
+                return
+              }
+              reject(createAppStoppingError())
             } else {
               reject(new ZToolsError(errorCodes.callerDestroyed, 'Caller has been destroyed'))
             }
@@ -5891,14 +5895,23 @@ function requestMessageId(value: unknown): string {
     : 'invalid'
 }
 
+function createAppStoppingError(): ZToolsError {
+  return new ZToolsError(errorCodes.appStopping, 'Application is exiting', {
+    i18nKey: 'error.APP_STOPPING'
+  })
+}
+
 function failedResponse(
   value: unknown,
   code: typeof errorCodes[keyof typeof errorCodes],
   message: string
 ): ZToolsResponse {
+  const error = code === errorCodes.appStopping
+    ? createAppStoppingError()
+    : new ZToolsError(code, message)
   return {
     messageId: requestMessageId(value),
     success: false,
-    error: toLocalizedPublicError(new ZToolsError(code, message))
+    error: toLocalizedPublicError(error)
   }
 }

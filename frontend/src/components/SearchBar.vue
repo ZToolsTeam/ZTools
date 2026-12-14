@@ -1,18 +1,23 @@
 <script setup>
 import { CircleXIcon, SearchIcon, XIcon } from '@lucide/vue'
 import { ref, watch, onMounted, onUnmounted, computed, nextTick } from 'vue'
+import { useRouter } from 'vue-router'
 import ShortcutKeys from '@/components/base/ShortcutKeys.vue'
 import { useUIStore } from '@/stores/ui'
 import { usePluginsStore } from '@/stores/plugins'
 import { useCommandSearch, canPinItem } from '@/composables/useCommandSearch'
+import { usePluginInstall } from '@/composables/usePluginInstall'
 import { useToast } from '@/composables/useToast'
 import { useKeymap, KEYMAP_SCOPES } from '@/utils/keymap'
 import { matchesShellShortcut } from '@/utils/shellShortcuts'
 import { switchWindowMode, WINDOW_MODES } from '@/utils/windowMode'
+import { routeUtils } from '@/router/routes'
+import { isBundledPlugin } from '@/utils/bundledPlugins'
 import { RcButton } from '@/components/base'
 import SearchResultRow from '@/components/SearchResultRow.vue'
 import { currentGlobalWakeHotkey } from '@/utils/globalWakeHotkey'
 import { executeDeclarativeNoViewCommand } from '@/utils/declarativePluginLoader'
+import { auth, track } from '@edition'
 import { useAppI18n } from '@/i18n'
 import { resolveErrorMessage, resolveResponseMessage } from '@/utils/errorMessage'
 
@@ -24,8 +29,10 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue', 'search'])
 
 const { t } = useAppI18n()
+const router = useRouter()
 const uiStore = useUIStore()
 const pluginsStore = usePluginsStore()
+const { installWithFeedback } = usePluginInstall()
 const { success: toastSuccess, error: toastError } = useToast()
 
 const localValue = ref(props.modelValue || '')
@@ -40,6 +47,9 @@ const commandSearch = useCommandSearch({ enableFileSearch: true })
 const {
   query: searchQuery,
   matchedPlugins,
+  topItems,
+  marketPlugins,
+  localItems,
   filteredItems,
   search,
   clearSearch,
@@ -50,19 +60,44 @@ const {
 const setItemPinned = commandSearch.setItemPinned
   || ((item, pinned) => (Boolean(pinned) !== Boolean(item?.pinned) ? commandSearch.toggleItemPin?.(item) : Promise.resolve({ success: true, pinned: Boolean(pinned) })))
 
-// 候选命令列表：最多前 8 条（插件命令、本地应用与文件），最后一条固定是「在插件市场搜索」
+// 候选命令列表：有未安装市场插件命中时分配保底配额（同步本地<=5 + 未安装插件<=3 + 剩余补文件，上限 8 条），末尾固定「在插件市场搜索」
 const candidateCommands = computed(() => {
-  const source = filteredItems?.value ?? matchedPlugins?.value ?? []
+  const fallbackSource = filteredItems?.value ?? matchedPlugins?.value ?? []
   const keyword = localValue.value.trim()
-  if (!keyword) return source.slice(0, 8)
+  if (!keyword) return fallbackSource.slice(0, 8)
+
+  const marketList = Array.isArray(marketPlugins?.value) ? marketPlugins.value : []
+  let selectedItems
+  if (marketList.length > 0 && (topItems?.value || localItems?.value)) {
+    const topList = Array.isArray(topItems?.value) ? topItems.value : []
+    const topKeySet = new Set(topList.map((item) => item?.key || item?.pluginId).filter(Boolean))
+    const fileList = Array.isArray(localItems?.value)
+      ? localItems.value.filter((item) => !topKeySet.has(item?.key || item?.pluginId))
+      : []
+    const pickedTop = topList.slice(0, 5)
+    const pickedMarket = marketList.slice(0, 3)
+    const remainingSlots = Math.max(0, 8 - pickedTop.length - pickedMarket.length)
+    selectedItems = [...pickedTop, ...pickedMarket, ...fileList.slice(0, remainingSlots)]
+  } else {
+    selectedItems = fallbackSource.slice(0, 8)
+  }
+
+  const mapped = selectedItems.map((item) => {
+    if (item?.type === 'market-plugin' && pluginsStore.isInstalling?.(item.pluginId)) {
+      return { ...item, badge: t('common.installing') }
+    }
+    return item
+  })
+
   return [
-    ...source.slice(0, 8),
+    ...mapped,
     {
       key: 'market-search',
       type: 'market-search',
       name: t('search.marketSearchTitle', { keyword }),
       description: t('search.marketSearchDesc'),
       badge: t('search.marketSearchBadge'),
+      badgeQuiet: true,
       actionLabel: t('common.search'),
       faIcon: 'fa-search',
       omitFromFrecencyTracking: true
@@ -138,10 +173,15 @@ const onFocus = () => {
   isFocused.value = true
   uiStore.setSearchInputActive(true)
   uiStore.focusSearch()
+  void pluginsStore.warmCatalogForSearch?.()
   if (localValue.value && localValue.value.trim()) {
     isDropdownOpen.value = true
   }
 }
+
+onMounted(() => {
+  void pluginsStore.warmCatalogForSearch?.()
+})
 
 const onBlur = () => {
   isFocused.value = false
@@ -200,6 +240,27 @@ async function executeCandidate(item) {
   if (item.type === 'market-search') {
     isDropdownOpen.value = false
     emit('search', localValue.value)
+    return
+  }
+  if (item.type === 'market-plugin') {
+    const pid = String(item.pluginId || item.id || '').trim()
+    isDropdownOpen.value = false
+    if (!pid) return
+    if (isBundledPlugin(pid) && pluginsStore.isBundledHidden?.(pid)) {
+      try {
+        const res = await pluginsStore.restoreBundledPlugin?.(pid)
+        if (res?.success !== false) {
+          toastSuccess?.(t('launcher.bundledRestoredAndOpened', { name: item.name || item.title || pid }))
+          const openRes = await pluginsStore.openPlugin(pid)
+          if (openRes?.isDeclarative) uiStore.focusDeclarative()
+          else uiStore.focusGrid()
+        }
+      } catch (error) {
+        toastError?.(resolveErrorMessage(error, 'market.install.restoreFailed'))
+      }
+      return
+    }
+    await router.push(routeUtils.toPluginDetails(pid))
     return
   }
   if (!item.omitFromFrecencyTracking) {
@@ -300,6 +361,24 @@ useKeymap(KEYMAP_SCOPES.SEARCH, {
     const item = candidateCommands.value[activeIndex.value]
     if (!canPinItem(item)) return false
     void handleToggleCandidatePin(item)
+    return true
+  },
+  'Ctrl+Enter': () => {
+    if (!isFocused.value || !isDropdownOpen.value || candidateCommands.value.length === 0) return false
+    const item = candidateCommands.value[activeIndex.value]
+    if (item?.type !== 'market-plugin') return false
+    const pid = String(item.pluginId || item.id || '').trim()
+    if (!pid) return false
+    isDropdownOpen.value = false
+    if (isBundledPlugin(pid) && pluginsStore.isBundledHidden?.(pid)) {
+      void executeCandidate(item)
+      return true
+    }
+    void installWithFeedback(pid, async () => {
+      if (!(await auth.ensureCanInstall())) return false
+      track('plugin_clickinstall', pid)
+      return true
+    })
     return true
   },
   'Enter': () => {

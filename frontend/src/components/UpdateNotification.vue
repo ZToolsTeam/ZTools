@@ -1,9 +1,9 @@
 <template>
   <RcDialog
     v-model:open="visible"
-    :title="t('modals.update.title')"
-    :aria-label="t('modals.update.title')"
-    :description="`${updateType === 'app' ? t('modals.update.appUpdate') : t('modals.update.webUpdate')} · v${version}`"
+    :title="dialogTitle"
+    :aria-label="dialogTitle"
+    :description="dialogDescription"
     :width="480"
     :closable="!force && !updating"
     :keyboard="!force && !updating"
@@ -13,17 +13,18 @@
     @cancel="dismiss"
   >
     <template #icon>
-      <CircleArrowUpIcon class="update-heading-icon" aria-hidden="true" />
+      <CircleAlertIcon v-if="failureOnly" class="update-heading-icon update-heading-icon-error" aria-hidden="true" />
+      <CircleArrowUpIcon v-else class="update-heading-icon" aria-hidden="true" />
     </template>
 
     <div class="update-body">
-      <div class="update-notes-scroll">
+      <div v-if="!failureOnly" class="update-notes-scroll">
         <div v-if="activeChangelog" class="update-changelog" v-html="formattedChangelog"></div>
         <p v-else class="update-empty">{{ t('modals.update.emptyChangelog') }}</p>
       </div>
 
-      <div v-if="showStatusArea" class="update-status">
-        <p v-if="!updating && updateType === 'app'" class="update-install-hint">
+      <div v-if="showStatusArea" class="update-status" :class="{ 'update-status-standalone': failureOnly }">
+        <p v-if="!failureOnly && !updating && updateType === 'app'" class="update-install-hint">
           {{ t('modals.update.restartHint') }}
         </p>
 
@@ -37,21 +38,40 @@
           </div>
         </div>
 
-        <p v-if="updateError" class="update-error" role="alert">{{ updateError }}</p>
+        <div v-if="updateError" class="update-error-panel" role="alert">
+          <p class="update-error">{{ updateError }}</p>
+          <p class="update-fallback-hint">{{ t('modals.update.manualDownloadHint') }}</p>
+        </div>
       </div>
     </div>
 
     <template #footer>
-      <div v-if="!updating" class="update-actions">
+      <div v-if="failureOnly" class="update-actions">
+        <div class="update-primary-actions">
+          <RcButton variant="secondary" size="md" class="update-btn-ghost" @click="dismiss">
+            {{ t('common.close') }}
+          </RcButton>
+          <RcButton variant="primary" size="md" class="update-btn-download" :icon="ExternalLinkIcon" @click="openOfficialDownload">
+            {{ t('modals.update.downloadFromWebsite') }}
+          </RcButton>
+        </div>
+      </div>
+      <div v-else-if="!updating" class="update-actions">
         <button v-if="!force && !updating" type="button" class="update-skip" @click="skipVersion">{{ t('modals.update.skipVersion') }}</button>
         <div class="update-primary-actions">
-          <RcButton v-if="!force && !updating" variant="secondary" size="md" class="update-btn-ghost" @click="remindLater">{{ t('modals.update.remindLater') }}</RcButton>
+          <RcButton v-if="!force && !updating && !updateError" variant="secondary" size="md" class="update-btn-ghost" @click="remindLater">{{ t('modals.update.remindLater') }}</RcButton>
+          <RcButton v-if="updateError" variant="secondary" size="md" class="update-btn-download" :icon="ExternalLinkIcon" @click="openOfficialDownload">
+            {{ t('modals.update.downloadFromWebsite') }}
+          </RcButton>
           <RcButton variant="primary" size="md" class="update-btn-primary" :loading="updating" @click="doUpdate">
             {{ t('modals.update.updateNow') }}
           </RcButton>
         </div>
       </div>
       <div v-else class="update-actions">
+        <RcButton v-if="updateError" variant="secondary" size="md" class="update-btn-download" :icon="ExternalLinkIcon" @click="openOfficialDownload">
+          {{ t('modals.update.downloadFromWebsite') }}
+        </RcButton>
         <RcButton v-if="progress < 100" variant="secondary" size="md" class="update-btn-ghost" :disabled="cancelling" @click="cancelInProgress">{{ t('modals.update.cancelUpdate') }}</RcButton>
         <span v-else class="update-install-hint" role="status">{{ t('modals.update.preparingInstall') }}</span>
       </div>
@@ -61,7 +81,7 @@
 
 <script setup>
 import { RcButton, RcDialog } from '@/components/base'
-import { CircleArrowUpIcon } from '@lucide/vue'
+import { CircleAlertIcon, CircleArrowUpIcon, ExternalLinkIcon } from '@lucide/vue'
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useUpdateStore } from '@/stores/update'
 import { useAppUpdate } from '@/composables/useAppUpdate'
@@ -78,6 +98,8 @@ const REMIND_AFTER_KEY = 'update:remindAfter'
 const SYSTEM_PLUGIN_ID = '__system__'
 // 稍后提醒间隔：3天（毫秒）
 const REMIND_LATER_MS = 3 * 24 * 60 * 60 * 1000
+// 官网手动下载兜底地址
+const OFFICIAL_DOWNLOAD_URL = 'https://www.ztools.cn/download.html'
 
 const visible = ref(false)
 const version = ref('')
@@ -90,6 +112,20 @@ const progress = ref(0)
 const updateError = ref('')
 const operationId = ref('')
 const cancelling = ref(false)
+const failureOnly = ref(false)
+
+const dialogTitle = computed(() =>
+  failureOnly.value ? t('modals.update.failedTitle') : t('modals.update.title')
+)
+
+const dialogDescription = computed(() => {
+  if (failureOnly.value) {
+    return version.value
+      ? `${updateType.value === 'app' ? t('modals.update.appUpdate') : t('modals.update.webUpdate')} · v${version.value}`
+      : t('modals.update.failedDesc')
+  }
+  return `${updateType.value === 'app' ? t('modals.update.appUpdate') : t('modals.update.webUpdate')} · v${version.value}`
+})
 
 // 按当前响应式 locale 优先读取 changelogI18n，缺失时安全回退默认 changelog
 const activeChangelog = computed(() =>
@@ -104,7 +140,7 @@ const formattedChangelog = computed(() => renderMarkdown(String(activeChangelog.
 
 // 更新进度、错误与重启提示固定在滚动区外，避免浏览长更新说明时被滚出视口。
 const showStatusArea = computed(() =>
-  updating.value || Boolean(updateError.value) || updateType.value === 'app'
+  failureOnly.value || updating.value || Boolean(updateError.value) || updateType.value === 'app'
 )
 
 const updateStore = useUpdateStore()
@@ -192,6 +228,7 @@ async function show(type, data) {
   // 检查是否应该展示
   if (updating.value || !(await shouldShowNotification(ver, isForce)) || updating.value) return
 
+  failureOnly.value = false
   updateType.value = type
   actionRevision += 1
   version.value = ver
@@ -207,12 +244,81 @@ async function show(type, data) {
   visible.value = true
 }
 
+/**
+ * 统一接收来自任意入口（弹窗内、异步事件、检查更新、静默更新）的更新失败结果，
+ * 确保在更新弹窗内呈现具体失败原因并提供前往官网下载的兜底按钮。
+ */
+function showFailure(type, reason, data = null) {
+  const normalizedType = type === 'web' ? 'web' : 'app'
+  const errReason = resolveErrorMessage(reason, normalizedType === 'web' ? 'modals.update.webIncomplete' : 'common.unknownError')
+
+  // 若弹窗当前已打开且持有待更新版本数据，直接保留当前上下文并原地呈现失败信息，同时使旧异步任务失效
+  if (visible.value && pendingData && !failureOnly.value) {
+    actionRevision += 1
+    updating.value = false
+    updateError.value = errReason
+    return
+  }
+
+  actionRevision += 1
+  updateType.value = normalizedType
+  updating.value = false
+  progress.value = 0
+  operationId.value = ''
+  updateError.value = errReason
+
+  if (data && typeof data === 'object' && (data.downloadUrl || data.url)) {
+    failureOnly.value = false
+    version.value = data.version || ''
+    changelog.value = data.changelog || ''
+    changelogI18n.value = data.changelogI18n || data.changelog_i18n || null
+    force.value = Boolean(data.force)
+    pendingType = normalizedType
+    pendingData = data
+  } else {
+    failureOnly.value = true
+    version.value = data && typeof data === 'object' ? (data.version || '') : ''
+    changelog.value = ''
+    changelogI18n.value = null
+    force.value = false
+    pendingType = null
+    pendingData = null
+  }
+  visible.value = true
+}
+
 function dismiss() {
   if (updating.value) return
   actionRevision += 1
   visible.value = false
+  failureOnly.value = false
+  updateError.value = ''
   pendingType = null
   pendingData = null
+}
+
+async function openOfficialDownload() {
+  try {
+    if (window.ztools?.shell?.openExternal) {
+      await window.ztools.shell.openExternal(OFFICIAL_DOWNLOAD_URL)
+      return
+    }
+    window.open(OFFICIAL_DOWNLOAD_URL, '_blank', 'noopener,noreferrer')
+  } catch (error) {
+    console.error('打开官网下载页失败:', error)
+    const reason = resolveErrorMessage(error, 'modals.update.openWebsiteFailed')
+    updateError.value = reason
+    window.__ztoolsToast?.('error', reason)
+  }
+}
+
+function handleUpdateComplete(envelope) {
+  const payload = envelope?.payload || envelope || {}
+  if (payload.success !== false) return
+  if (operationId.value && payload.operationId && payload.operationId !== operationId.value) return
+  const type = payload.type === 'web' ? 'web' : 'app'
+  const reason = resolveErrorMessage(payload.message || payload, type === 'web' ? 'modals.update.webIncomplete' : 'common.unknownError')
+  showFailure(type, reason, payload.version ? { version: payload.version } : null)
 }
 
 function handleUpdateProgress(envelope) {
@@ -310,6 +416,14 @@ async function doUpdate() {
     } catch (err) {
       if (cancellationTask) await cancellationTask
       if (revision !== actionRevision) return
+      // 应用正在退出（外部更新安装器要求旧客户端退出或用户主动退出），避免在关闭窗口前误报红色更新失败提示
+      if (err?.code === 'APP_STOPPING') {
+        updating.value = false
+        visible.value = false
+        pendingType = null
+        pendingData = null
+        return
+      }
       updating.value = false
       const errReason = resolveErrorMessage(err, 'common.unknownError')
       updateError.value = errReason
@@ -321,12 +435,25 @@ async function doUpdate() {
       )
     }
   } else {
+    updating.value = true
+    updateError.value = ''
     try {
       const started = await silentWebUpdate(data)
-      if (!started) window.__ztoolsToast?.('error', t('modals.update.webIncomplete'))
+      if (revision !== actionRevision) return
+      updating.value = false
+      if (!started) {
+        const reason = t('modals.update.webIncomplete')
+        updateError.value = reason
+        window.__ztoolsToast?.('error', reason)
+      }
     } catch (err) {
+      if (revision !== actionRevision) return
+      updating.value = false
+      if (err?.code === 'APP_STOPPING') return
+      const errReason = resolveErrorMessage(err, 'common.unknownError')
+      updateError.value = errReason
       console.error('Web 更新失败:', err)
-      window.__ztoolsToast?.('error', t('modals.update.webFailed', { reason: resolveErrorMessage(err, 'common.unknownError') }))
+      window.__ztoolsToast?.('error', t('modals.update.webFailed', { reason: errReason }))
     }
   }
 }
@@ -337,19 +464,28 @@ onMounted(() => {
   Promise.resolve(events.subscribe?.('update_download_progress')).catch(error => {
     console.warn('[update] 订阅下载进度失败:', error)
   })
+  Promise.resolve(events.subscribe?.('update_complete')).catch(error => {
+    console.warn('[update] 订阅更新完成事件失败:', error)
+  })
   events.on?.('update_download_progress', handleUpdateProgress)
+  events.on?.('update_complete', handleUpdateComplete)
 })
 
 onBeforeUnmount(() => {
   window.ztools?.events?.off?.('update_download_progress', handleUpdateProgress)
+  window.ztools?.events?.off?.('update_complete', handleUpdateComplete)
 })
 
-defineExpose({ show, dismiss })
+defineExpose({ show, showFailure, dismiss })
 </script>
 
 <style scoped>
 .update-heading-icon {
   color: var(--rc-accent);
+}
+
+.update-heading-icon-error {
+  color: var(--rc-error);
 }
 
 /* 让对话框正文区成为 Flex 容器，使 .update-body 精确承接剩余视口高度，避免 header/footer 折行引发双重滚动条。 */
@@ -450,9 +586,34 @@ defineExpose({ show, dismiss })
   transition: width var(--rc-dur-fast) var(--rc-ease-out);
 }
 
+.update-status-standalone {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+
+.update-error-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--rc-radius-md);
+  background: var(--rc-surface);
+  border: 1px solid var(--rc-border);
+}
+
 .update-error {
   margin: 0;
   color: var(--rc-error);
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.update-fallback-hint {
+  margin: 0;
+  color: var(--rc-text-muted);
+  font-size: var(--rc-fs-small);
+  line-height: 1.5;
 }
 
 .update-actions {
@@ -473,7 +634,8 @@ defineExpose({ show, dismiss })
 }
 
 .update-btn-primary,
-.update-btn-ghost {
+.update-btn-ghost,
+.update-btn-download {
   flex-shrink: 0;
   white-space: nowrap;
 }

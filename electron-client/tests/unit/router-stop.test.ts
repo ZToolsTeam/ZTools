@@ -278,7 +278,7 @@ async function verifyPluginRevokeIdempotency(
 // 独立 Node 子进程隔离 Electron 替身，不启动 Electron、原生辅助进程或系统剪贴板。
 async function stopFixture(
   failFolderCleanup: boolean,
-  mode: 'none' | 'window-close' | 'hotkey-integration' | 'plugin-revoke' = 'none'
+  mode: 'none' | 'window-close' | 'hotkey-integration' | 'plugin-revoke' | 'update-handoff' = 'none'
 ): Promise<void> {
   const modules = require('node:module') as { _load: (name: string, ...args: unknown[]) => unknown }
   const load = modules._load
@@ -339,6 +339,22 @@ async function stopFixture(
         async configureMouseTrigger(cfg: unknown) { mouseConfigs.push(cfg) }
       }
     : undefined
+  const updateHandoffState = { inProgress: false }
+  let notifyUpdateInstallEntered: () => void = () => {}
+  const updateInstallEntered = new Promise<void>(resolve => { notifyUpdateInstallEntered = resolve })
+  const updateServiceStub = {
+    get isAppHandoffInProgress() { return updateHandoffState.inProgress },
+    onProgress() { return () => {} },
+    async install(_params: unknown, signal?: AbortSignal) {
+      updateHandoffState.inProgress = true
+      notifyUpdateInstallEntered()
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) { resolve(); return }
+        signal?.addEventListener('abort', () => resolve(), { once: true })
+      })
+      return { success: true as const, operationId: 'op-handoff-1', state: 'started' as const, restartRequired: true }
+    }
+  }
   const services = {
     dataRoot, runtimePaths: runtimePathsForBusinessDataRoot(dataRoot), appVersion: 'test', webVersion: 'test',
     config: {
@@ -349,7 +365,7 @@ async function stopFixture(
     user: {}, analytics: { stop() {} }, clipboardHistory: { useImageThumbnailer() {} }, nativeHost,
     ...(nativeInput ? { nativeInput } : {}),
     serviceClient: null,
-    update: { onProgress() { return () => {} } }, async stop() {}
+    update: updateServiceStub, async stop() {}
   } as unknown as CoreServices
   const options = {
     toggleMainWindow() {}, closeConfirmationResolved() {},
@@ -391,6 +407,49 @@ async function stopFixture(
     } else if (mode === 'plugin-revoke') {
       router.register()
       await verifyPluginRevokeIdempotency(registry, handlers)
+    } else if (mode === 'update-handoff') {
+      const { setLocale } = require('../../src/main/i18n/index.js') as typeof import('../../src/main/i18n/index.js')
+      setLocale('zh-CN', 'zh-CN')
+      router.register()
+      const main = new FixtureContents(31)
+      registry.registerMain(main as unknown as WebContents)
+      const invoke = handlers.get('ztools:call')
+      assert.ok(invoke)
+      const installCall = invoke(
+        { sender: main },
+        {
+          messageId: 'upd-handoff-1',
+          method: 'update_install_start',
+          params: {
+            type: 'app',
+            version: '2.0.0',
+            downloadUrl: 'https://cdn.example/ZTools-2.0.0.exe',
+            checksum: 'a'.repeat(64),
+            fileSize: 1024
+          },
+          timeoutMs: 'infinite'
+        }
+      ) as Promise<ZToolsResponse>
+      await updateInstallEntered
+      const stopTask = router.stop()
+      const installRes = await installCall
+      assert.equal(installRes.success, true, '更新交接期间退出不得对 update_install_start 返回 APP_STOPPING 失败')
+      assert.deepEqual(installRes.data, {
+        success: true,
+        operationId: 'op-handoff-1',
+        state: 'started',
+        restartRequired: true
+      })
+      const afterStopRes = await invoke(
+        { sender: main },
+        { messageId: 'upd-after-stop', method: 'update_get_version', params: {} }
+      ) as ZToolsResponse
+      assert.equal(afterStopRes.success, false)
+      assert.equal(afterStopRes.error?.code, 'APP_STOPPING')
+      assert.equal(afterStopRes.error?.message, '应用正在退出，操作已取消')
+      releaseFolder()
+      await stopTask
+      return
     }
     const pending = router.stop()
     assert.equal(router.stop(), pending, '重复停止必须共用同一清理任务')
@@ -421,7 +480,9 @@ if (process.argv[2] === '--router-stop-fixture') {
       ? 'hotkey-integration'
       : arg === 'plugin-revoke'
         ? 'plugin-revoke'
-        : 'none'
+        : arg === 'update-handoff'
+          ? 'update-handoff'
+          : 'none'
   void stopFixture(arg === 'failure', mode).catch(error => { console.error(error); process.exitCode = 1 })
 } else {
   for (const scenario of ['success', 'failure']) {
@@ -437,5 +498,8 @@ if (process.argv[2] === '--router-stop-fixture') {
   })
   test('真实路由：plugin_revoke 幂等守卫在状态与原因未变时跳过重复落盘与卸载扫描', async () => {
     await promisify(execFile)(process.execPath, [__filename, '--router-stop-fixture', 'plugin-revoke'], { timeout: 15000 })
+  })
+  test('真实路由：应用更新交接期间 router.stop() 放行 update_install_start 成功返回且普通请求返回本地化 APP_STOPPING', async () => {
+    await promisify(execFile)(process.execPath, [__filename, '--router-stop-fixture', 'update-handoff'], { timeout: 15000 })
   })
 }

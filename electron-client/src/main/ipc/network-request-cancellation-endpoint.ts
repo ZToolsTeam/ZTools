@@ -33,7 +33,9 @@ export class NetworkRequestCancellationEndpoint {
   async cancel(event: SdkLaneIpcEvent, value: unknown): Promise<ZToolsResponse> {
     let messageId = requestMessageId(value)
     try {
-      if (this.isStopping()) throw new ZToolsError(errorCodes.appStopping, 'Application is exiting')
+      if (this.isStopping()) {
+        throw new ZToolsError(errorCodes.appStopping, 'Application is exiting', { i18nKey: 'error.APP_STOPPING' })
+      }
       const context = getTrustedSdkLaneContext(this.registry, event)
       if (!context || (context.lane !== 1 && context.lane !== 2) || !canCall('network_http_request', context.caller)) {
         throw new ZToolsError(errorCodes.permissionDenied, 'Invalid caller for network request cancellation')

@@ -431,6 +431,243 @@ export function createNormalBoundsPersistController(options: {
   }
 }
 
+export const DEFAULT_MAIN_WINDOW_LOAD_TIMEOUT_MS = 3000
+export const MAIN_FRAME_ABORTED_ERROR_CODE = -3
+
+export type MainWindowDidFailLoadListener = (
+  event: unknown,
+  errorCode: number,
+  errorDescription: string,
+  validatedURL: string,
+  isMainFrame: boolean
+) => void
+
+export interface MainWindowWebContentsLoadLike {
+  isDestroyed?(): boolean
+  isLoadingMainFrame?(): boolean
+  on?(event: 'did-finish-load', listener: () => void): unknown
+  on?(event: 'did-fail-load', listener: MainWindowDidFailLoadListener): unknown
+  once?(event: 'did-finish-load', listener: () => void): unknown
+  once?(event: 'did-fail-load', listener: MainWindowDidFailLoadListener): unknown
+  removeListener?(event: 'did-finish-load', listener: () => void): unknown
+  removeListener?(event: 'did-fail-load', listener: MainWindowDidFailLoadListener): unknown
+}
+
+export interface MainWindowLoadTarget {
+  isDestroyed(): boolean
+  once?(event: 'closed', listener: () => void): unknown
+  on?(event: 'closed', listener: () => void): unknown
+  removeListener?(event: 'closed', listener: () => void): unknown
+  webContents: MainWindowWebContentsLoadLike
+}
+
+export type MainWindowLoadResult =
+  | { status: 'loaded' }
+  | { status: 'timeout' }
+  | { status: 'aborted' }
+  | {
+      status: 'failed'
+      errorCode: number
+      errorDescription: string
+      validatedURL: string
+    }
+
+type InitialLoadState =
+  | { status: 'pending' }
+  | { status: 'loaded' }
+  | {
+      status: 'failed'
+      errorCode: number
+      errorDescription: string
+      validatedURL: string
+    }
+
+const initialLoadStates = new WeakMap<object, InitialLoadState>()
+
+/** 追踪由 createMainWindow 创建的窗口首帧加载状态，避免异步初始化期间错过早到的成功或失败事件 */
+function trackInitialMainWindowLoad(window: MainWindowLoadTarget): void {
+  initialLoadStates.set(window, { status: 'pending' })
+  const webContents = window.webContents
+  const cleanup = (): void => {
+    webContents.removeListener?.('did-finish-load', onDidFinishLoad)
+    webContents.removeListener?.('did-fail-load', onDidFailLoad)
+    window.removeListener?.('closed', onClosed)
+  }
+  const onDidFinishLoad = (): void => {
+    if (initialLoadStates.get(window)?.status === 'pending') {
+      initialLoadStates.set(window, { status: 'loaded' })
+    }
+    cleanup()
+  }
+  const onDidFailLoad: MainWindowDidFailLoadListener = (
+    _event,
+    errorCode,
+    errorDescription,
+    validatedURL,
+    isMainFrame
+  ) => {
+    if (!isMainFrame || errorCode === MAIN_FRAME_ABORTED_ERROR_CODE) return
+    if (initialLoadStates.get(window)?.status === 'pending') {
+      initialLoadStates.set(window, {
+        status: 'failed',
+        errorCode,
+        errorDescription,
+        validatedURL
+      })
+    }
+    cleanup()
+  }
+  const onClosed = (): void => {
+    if (initialLoadStates.get(window)?.status === 'pending') {
+      initialLoadStates.set(window, {
+        status: 'failed',
+        errorCode: -1,
+        errorDescription: 'MAIN_WINDOW_CLOSED',
+        validatedURL: ''
+      })
+    }
+    cleanup()
+  }
+  if (typeof webContents.on === 'function') {
+    webContents.on('did-finish-load', onDidFinishLoad)
+    webContents.on('did-fail-load', onDidFailLoad)
+  } else {
+    webContents.once?.('did-finish-load', onDidFinishLoad)
+    webContents.once?.('did-fail-load', onDidFailLoad)
+  }
+  if (typeof window.once === 'function') {
+    window.once('closed', onClosed)
+  } else {
+    window.on?.('closed', onClosed)
+  }
+}
+
+/**
+ * 等待主窗口主框架首屏加载完成或失败，最多等待 timeoutMs（默认 3000ms）。
+ * 结束时自动清理所有事件监听器和定时器，防止内存泄漏；
+ * 仅主框架且非 ERR_ABORTED(-3) 的 did-fail-load 判定为失败。
+ */
+export function waitForMainWindowLoad(
+  window: MainWindowLoadTarget | null | undefined,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {}
+): Promise<MainWindowLoadResult> {
+  if (!window) {
+    return Promise.resolve({
+      status: 'failed',
+      errorCode: -1,
+      errorDescription: 'MAIN_WINDOW_UNAVAILABLE',
+      validatedURL: ''
+    })
+  }
+  const tracked = initialLoadStates.get(window)
+  if (tracked?.status === 'loaded') {
+    return Promise.resolve({ status: 'loaded' })
+  }
+  if (tracked?.status === 'failed') {
+    return Promise.resolve(tracked)
+  }
+  if (window.isDestroyed() || window.webContents.isDestroyed?.()) {
+    return Promise.resolve({
+      status: 'failed',
+      errorCode: -1,
+      errorDescription: 'MAIN_WINDOW_DESTROYED',
+      validatedURL: ''
+    })
+  }
+  if (options.signal?.aborted) {
+    return Promise.resolve({ status: 'aborted' })
+  }
+  if (typeof window.webContents.isLoadingMainFrame === 'function' && !window.webContents.isLoadingMainFrame()) {
+    return Promise.resolve({ status: 'loaded' })
+  }
+
+  const rawTimeout = options.timeoutMs ?? DEFAULT_MAIN_WINDOW_LOAD_TIMEOUT_MS
+  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.round(rawTimeout) : DEFAULT_MAIN_WINDOW_LOAD_TIMEOUT_MS
+  const webContents = window.webContents
+
+  return new Promise<MainWindowLoadResult>((resolve) => {
+    let settled = false
+    let timer: NodeJS.Timeout | undefined
+
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      webContents.removeListener?.('did-finish-load', onDidFinishLoad)
+      webContents.removeListener?.('did-fail-load', onDidFailLoad)
+      window.removeListener?.('closed', onClosed)
+      options.signal?.removeEventListener('abort', onAbort)
+    }
+
+    const settle = (result: MainWindowLoadResult): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(result)
+    }
+
+    const onDidFinishLoad = (): void => {
+      settle({ status: 'loaded' })
+    }
+
+    const onDidFailLoad: MainWindowDidFailLoadListener = (
+      _event,
+      errorCode,
+      errorDescription,
+      validatedURL,
+      isMainFrame
+    ) => {
+      // 忽略子框架加载错误以及主动中止/重定向导致的 ERR_ABORTED(-3)
+      if (!isMainFrame || errorCode === MAIN_FRAME_ABORTED_ERROR_CODE) return
+      settle({
+        status: 'failed',
+        errorCode,
+        errorDescription,
+        validatedURL
+      })
+    }
+
+    const onClosed = (): void => {
+      const latestTracked = initialLoadStates.get(window)
+      if (latestTracked?.status === 'failed') {
+        settle(latestTracked)
+        return
+      }
+      settle({
+        status: 'failed',
+        errorCode: -1,
+        errorDescription: 'MAIN_WINDOW_CLOSED',
+        validatedURL: ''
+      })
+    }
+
+    const onAbort = (): void => {
+      settle({ status: 'aborted' })
+    }
+
+    timer = setTimeout(() => {
+      settle({ status: 'timeout' })
+    }, timeoutMs)
+
+    if (typeof webContents.on === 'function') {
+      webContents.on('did-finish-load', onDidFinishLoad)
+      webContents.on('did-fail-load', onDidFailLoad)
+    } else {
+      webContents.once?.('did-finish-load', onDidFinishLoad)
+      webContents.once?.('did-fail-load', onDidFailLoad)
+    }
+
+    if (typeof window.once === 'function') {
+      window.once('closed', onClosed)
+    } else {
+      window.on?.('closed', onClosed)
+    }
+
+    options.signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export function createMainWindow(options: MainWindowOptions): BrowserWindow {
   const primaryDisplay = typeof screen?.getPrimaryDisplay === 'function' ? screen.getPrimaryDisplay() : undefined
   const workArea = primaryDisplay?.workArea ?? { x: 0, y: 0, width: 1920, height: 1080 }
@@ -546,6 +783,7 @@ export function createMainWindow(options: MainWindowOptions): BrowserWindow {
       window.show()
     })
   }
+  trackInitialMainWindowLoad(window)
   void window.loadURL('ztools://web/index.html').catch((error: unknown) => {
     console.error('Main renderer load failed', error)
     if (!window.isDestroyed()) window.destroy()

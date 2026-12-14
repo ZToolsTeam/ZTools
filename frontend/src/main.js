@@ -161,7 +161,17 @@ if (!isAuxiliaryWindow) {
         window.__showUpdateNotification?.('app', msgData.app)
       } else if (msgData.web) {
         // console.log(`[update] 发现 Web 更新: ${msgData.web.version}，静默执行`)
-        window.__silentWebUpdate?.(msgData.web)
+        Promise.resolve(window.__silentWebUpdate?.(msgData.web))
+          .then((started) => {
+            if (started === false) {
+              window.__showUpdateFailure?.('web', null, msgData.web)
+            }
+          })
+          .catch((error) => {
+            if (error?.code === 'APP_STOPPING') return
+            console.error('[update] Web 更新失败:', error)
+            window.__showUpdateFailure?.('web', error, msgData.web)
+          })
       }
     } else if (msgType === 'update.checkError') {
       console.error('[update] 检查更新失败:', msgData.error)

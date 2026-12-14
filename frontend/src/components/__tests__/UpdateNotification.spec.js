@@ -147,7 +147,9 @@ describe('更新通知的真实 SDK 链路', () => {
     let finishDownload
     window.ztools.events = {
       subscribe: vi.fn().mockResolvedValue(true),
-      on: (_name, handler) => { progressHandler = handler },
+      on: (name, handler) => {
+        if (name === 'update_download_progress') progressHandler = handler
+      },
       off: vi.fn()
     }
     transport.call.mockImplementationOnce(() => new Promise((_resolve, reject) => { failDownload = reject }))
@@ -278,5 +280,101 @@ describe('更新通知的真实 SDK 链路', () => {
     await flushPromises()
     expect(body().find('.update-notes-scroll .update-empty').exists()).toBe(true)
     expect(body().find('.update-status').exists()).toBe(false)
+  })
+
+  it('应用退出交接导致 update_install_start 返回 APP_STOPPING 时静默收尾，不弹出更新失败错误提示', async () => {
+    transport.call.mockImplementation(async method => {
+      if (method === 'update_install_start') {
+        throw Object.assign(new Error('Application is exiting'), { code: 'APP_STOPPING' })
+      }
+      return { success: true }
+    })
+    await show({ ...macInfo, manualUpdate: false, downloadUrl: 'https://cdn.ztools.cn/client-v2/1.1.8.3/ZTools-1.1.8.3-windows-x64.exe' })
+    await body().get('.update-btn-primary').trigger('click')
+    await flushPromises()
+    expect(window.__ztoolsToast).not.toHaveBeenCalled()
+    expect(body().find('.update-error').exists()).toBe(false)
+  })
+
+  it('App 更新失败时在更新弹窗内展示失败原因与官网下载按钮，点击可打开官网下载页', async () => {
+    transport.call.mockImplementation(async method => {
+      if (method === 'update_install_start') throw new Error('安装包数字签名校验失败')
+      return { success: true }
+    })
+    await show({ ...macInfo, manualUpdate: false, downloadUrl: 'https://cdn.ztools.cn/client-v2/1.1.8.3/ZTools-1.1.8.3-windows-x64.exe' })
+    expect(body().find('.update-btn-download').exists()).toBe(false)
+
+    await body().get('.update-btn-primary').trigger('click')
+    await flushPromises()
+
+    expect(body().get('.update-error').text()).toContain('安装包数字签名校验失败')
+    expect(body().get('.update-fallback-hint').text()).toContain('官网')
+    const downloadBtn = body().get('.update-btn-download')
+    expect(downloadBtn.text()).toContain('前往官网下载')
+
+    await downloadBtn.trigger('click')
+    await flushPromises()
+    expect(transport.call).toHaveBeenCalledWith('shell_open_external', { url: 'https://www.ztools.cn/download.html' })
+  })
+
+  it('Web 更新失败与主进程 update_complete 异步失败事件均在更新弹窗展示并显示官网下载按钮', async () => {
+    const listeners = {}
+    window.ztools.events = {
+      subscribe: vi.fn().mockResolvedValue(true),
+      on: (name, handler) => { listeners[name] = handler },
+      off: vi.fn()
+    }
+    window.ztools.sys = {
+      getAppVersion: vi.fn().mockResolvedValue('1.3.0.3'),
+      performUpdate: vi.fn().mockRejectedValue(new Error('资源包解压校验失败'))
+    }
+    wrapper = mount(UpdateNotification, { attachTo: document.body })
+    await wrapper.vm.show('web', {
+      version: '1.3.0.4',
+      changelog: '界面修复',
+      downloadUrl: 'https://cdn.ztools.cn/web-1.3.0.4.zip',
+      checksum: 'b'.repeat(64),
+      fileSize: 2048
+    })
+    await flushPromises()
+
+    await body().get('.update-btn-primary').trigger('click')
+    await flushPromises()
+    expect(body().get('.update-error').text()).toContain('资源包解压校验失败')
+    expect(body().find('.update-btn-download').exists()).toBe(true)
+
+    // 关闭弹窗后收到宿主异步推送的 update_complete 失败事件（仅含 version 无下载地址），自动进入纯失败兜底弹窗
+    await wrapper.vm.dismiss()
+    await flushPromises()
+    listeners.update_complete({
+      payload: { type: 'web', success: false, version: '1.3.0.4', message: '主界面健康检查超时，已自动回滚' }
+    })
+    await flushPromises()
+    expect(body().text()).toContain('更新失败')
+    expect(body().text()).toContain('v1.3.0.4')
+    expect(body().get('.update-error').text()).toContain('主界面健康检查超时，已自动回滚')
+    expect(body().find('.update-btn-primary').exists()).toBe(false)
+    expect(body().get('.update-btn-download').text()).toContain('前往官网下载')
+  })
+
+  it('showFailure 纯失败兜底模式直接打开弹窗展示错误，并处理打开官网外链异常', async () => {
+    transport.call.mockImplementation(async method => {
+      if (method === 'shell_open_external') throw new Error('系统浏览器未配置')
+      return { success: true }
+    })
+    wrapper = mount(UpdateNotification, { attachTo: document.body })
+    wrapper.vm.showFailure('app', '网络超时，无法连接更新服务器')
+    await flushPromises()
+
+    expect(body().text()).toContain('更新失败')
+    expect(body().get('.update-error').text()).toContain('网络超时，无法连接更新服务器')
+    expect(body().find('.update-btn-primary').exists()).toBe(false)
+    const downloadBtn = body().get('.update-btn-download')
+    expect(downloadBtn.text()).toContain('前往官网下载')
+
+    await downloadBtn.trigger('click')
+    await flushPromises()
+    expect(body().get('.update-error').text()).toContain('系统浏览器未配置')
+    expect(window.__ztoolsToast).toHaveBeenCalledWith('error', '系统浏览器未配置')
   })
 })

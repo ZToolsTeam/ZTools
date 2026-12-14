@@ -389,3 +389,49 @@ describe('StoreCatalogManager O(1) 索引、TTL 状态、单趟来源计数与�
     expect(await manager.queryCategoryOverview([], 8)).toEqual({ groups: [], total: 3 })
   })
 })
+
+describe('StoreCatalogManager 本地快照零延迟预热与并发保护', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('ensureLocalSnapshotLoaded 优先加载本地快照且不标记远程已同步，不阻断后续远程拉取', async () => {
+    const fetchRemote = vi.fn().mockResolvedValue({
+      plugins: [{ id: 'remote-fresh', name: '远程新插件', downloads: 99 }]
+    })
+    const manager = new StoreCatalogManager({
+      fetchRemote,
+      getLocalSnapshot: async () => [{ id: 'snap-tool', name: '快照插件', downloads: 10 }],
+      getOfficialList: () => []
+    })
+
+    const snap = await manager.ensureLocalSnapshotLoaded()
+    expect(snap.loaded).toBe(true)
+    expect(snap.source).toBe('local_snapshot')
+    expect(manager._catalog.map((p) => p.pluginId)).toEqual(['snap-tool'])
+    expect(manager.hasFreshCatalog()).toBe(false)
+    expect(fetchRemote).not.toHaveBeenCalled()
+
+    const synced = await manager.ensureCatalog(false)
+    expect(fetchRemote).toHaveBeenCalledOnce()
+    expect(synced.source).toBe('remote')
+    expect(manager._catalog.map((p) => p.pluginId)).toEqual(['remote-fresh'])
+    expect(manager.hasFreshCatalog()).toBe(true)
+  })
+
+  it('[并发竞态] 慢磁盘本地快照晚于远程同步返回时，绝不覆盖刚拉取的新目录', async () => {
+    let resolveSnapshot
+    const manager = new StoreCatalogManager({
+      fetchRemote: async () => ({ plugins: [{ id: 'remote-win', name: '远程胜出' }] }),
+      getLocalSnapshot: () => new Promise((resolve) => { resolveSnapshot = resolve }),
+      getOfficialList: () => []
+    })
+
+    const snapPromise = manager.ensureLocalSnapshotLoaded()
+    await manager.ensureCatalog(true)
+    expect(manager._catalog.map((p) => p.pluginId)).toEqual(['remote-win'])
+
+    resolveSnapshot([{ id: 'stale-snap', name: '陈旧快照' }])
+    const snapRes = await snapPromise
+    expect(snapRes.loaded).toBe(false)
+    expect(manager._catalog.map((p) => p.pluginId)).toEqual(['remote-win'])
+  })
+})

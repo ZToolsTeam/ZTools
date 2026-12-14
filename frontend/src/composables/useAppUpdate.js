@@ -113,7 +113,9 @@ export function useAppUpdate() {
       if (result?.success !== true) throw new Error(resolveErrorMessage(result, 'modals.update.installerNotStarted'))
       return result
     } catch (error) {
-      updateStore.setError(resolveErrorMessage(error, 'modals.update.installerNotStarted'))
+      if (error?.code !== 'APP_STOPPING') {
+        updateStore.setError(resolveErrorMessage(error, 'modals.update.installerNotStarted'))
+      }
       throw error
     }
   }
