@@ -181,12 +181,23 @@ describe('最低客户端版本（minAppVersion）', () => {
     for (const method of ['browser_bookmarks_mutate', 'browser_history_mutate']) {
       const dir = makePlugin({ 'dist/logic.js': `transport.call('${method}', {})` })
       t.after(() => removeTempDir(dir))
-      assert.equal(resolvePluginMinAppVersion(dir).minAppVersion, '1.3.2.0', method)
+      assert.equal(resolvePluginMinAppVersion(dir).minAppVersion, '1.3.3.2', method)
       assert.equal(
-        resolvePluginMinAppVersion(dir, { minAppVersion: '1.3.0.2' }).minAppVersion,
-        '1.3.2.0',
+        resolvePluginMinAppVersion(dir, { minAppVersion: '1.3.2.0' }).minAppVersion,
+        '1.3.3.2',
         method
       )
+      // macOS 尚未提供写回接口：双端 targets 时必须阻断 macOS 端发布
+      const dual = resolvePluginTargetMinAppVersions(dir, {
+        targets: [
+          { id: 'windows-electron-any', platform: 'windows', runtime: 'electron', arch: 'any' },
+          { id: 'macos-electron-any', platform: 'macos', runtime: 'electron', arch: 'any' }
+        ]
+      })
+      assert.equal(dual.targets.windows.minAppVersion, '1.3.3.2', method)
+      assert.deepEqual(dual.unsupported, [
+        { platform: 'macos', targetId: 'macos-electron-any', api: method }
+      ])
     }
     const methods1304 = [
       'tool_archive_list',
