@@ -353,4 +353,82 @@ describe('ListRenderer 分组折叠、排序与分组头轻量操作单元测试
     expect(onSectionReorder).toHaveBeenCalledTimes(2)
     expect(sec1El.classes()).not.toContain('is-section-dragging')
   })
+
+  it('6. sectionLayout="cards" 渲染独立平台卡片网格、钳制单卡视口高度并支持左右跨卡片导航', async () => {
+    const descriptor = List(
+      {
+        sectionLayout: 'cards',
+        sectionCardVisibleItems: 10
+      },
+      [
+        List.Section({ id: 'weibo', title: '微博热搜', subtitle: '前 20 条' }, [
+          List.Item({ id: 'w-1', title: '1. 微博热搜一' }),
+          List.Item({ id: 'w-2', title: '2. 微博热搜二' })
+        ]),
+        List.Section({ id: 'zhihu', title: '知乎热榜', subtitle: '前 20 条' }, [
+          List.Item({ id: 'z-1', title: '1. 知乎热榜一' }),
+          List.Item({ id: 'z-2', title: '2. 知乎热榜二' })
+        ]),
+        List.Section({ id: 'failed', title: '失败平台', subtitle: '刷新失败：网络超时', keepWhenEmpty: true }, [])
+      ]
+    )
+
+    const wrapper = mountList(descriptor)
+    await nextTick()
+
+    const listbox = wrapper.find('[data-decl-listbox]')
+    expect(listbox.attributes('data-decl-section-layout')).toBe('cards')
+    expect(listbox.classes()).toContain('decl-section-cards-grid')
+
+    const weiboCard = wrapper.find('[data-decl-section-id="weibo"]')
+    const zhihuCard = wrapper.find('[data-decl-section-id="zhihu"]')
+    const failedCard = wrapper.find('[data-decl-section-id="failed"]')
+    expect(weiboCard.classes()).toContain('is-card')
+    expect(weiboCard.classes()).toContain('is-card-active')
+    expect(zhihuCard.classes()).toContain('is-card')
+    expect(zhihuCard.classes()).not.toContain('is-card-active')
+    expect(failedCard.find('[data-decl-section-card-empty]').text()).toContain('刷新失败：网络超时')
+
+    // 10 条 × 34px + 8px padding = 348px max-height
+    const cardBody = weiboCard.find('[data-decl-section-card-body]')
+    expect(cardBody.attributes('style')).toContain('max-height: 348px')
+
+    // 向下移到微博第 2 条，再向右跨卡片应跳到知乎第 2 条并切换激活卡片边框
+    wrapper.vm.focusNextItem()
+    await nextTick()
+    expect(wrapper.vm.getSelectedItem()?.props?.id).toBe('w-2')
+
+    expect(wrapper.vm.focusAdjacentSection(1)).toBe(true)
+    await nextTick()
+    expect(wrapper.vm.getSelectedItem()?.props?.id).toBe('z-2')
+    expect(zhihuCard.classes()).toContain('is-card-active')
+    expect(weiboCard.classes()).not.toContain('is-card-active')
+
+    // 向左跨卡片回到微博第 2 条
+    expect(wrapper.vm.focusAdjacentSection(-1)).toBe(true)
+    await nextTick()
+    expect(wrapper.vm.getSelectedItem()?.props?.id).toBe('w-2')
+  })
+
+  it('7. sectionLayout="cards" 与 subList 互斥时自动回退列表模式，且非法 visibleItems 自动钳制', async () => {
+    const clampedDesc = List({ sectionLayout: 'cards', sectionCardVisibleItems: 99 }, [
+      List.Section({ id: 's1', title: '分组一' }, [List.Item({ id: 'i1', title: '条目 1' })])
+    ])
+    const wClamped = mountList(clampedDesc)
+    await nextTick()
+    // 上限钳制到 20 条：20 * 34 + 8 = 688px
+    expect(wClamped.find('[data-decl-section-card-body]').attributes('style')).toContain('max-height: 688px')
+
+    const subListDesc = List(
+      {
+        sectionLayout: 'cards',
+        subList: { title: '右栏', items: [List.Item({ id: 'sub-1', title: '右栏条目' })] }
+      },
+      [List.Section({ id: 'nav-1', title: '左栏' }, [List.Item({ id: 'n1', title: '导航 1' })])]
+    )
+    const wSub = mountList(subListDesc)
+    await nextTick()
+    expect(wSub.find('[data-decl-listbox]').attributes('data-decl-section-layout')).toBe('list')
+    expect(wSub.find('[data-decl-section-id="nav-1"]').classes()).not.toContain('is-card')
+  })
 })

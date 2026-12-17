@@ -183,8 +183,22 @@
           <span class="truncate max-w-[160px] min-w-0">{{ resolveActionTitle(secondaryAction) }}</span>
         </RcButton>
 
+        <RcSelect
+          v-if="footerTertiarySubmenu"
+          size="small"
+          class="decl-foot-submenu flex-shrink-0"
+          placement="topRight"
+          :dropdown-match-select-width="false"
+          label-in-value
+          :value="footerTertiarySubmenuValue"
+          :options="footerTertiarySubmenu.options"
+          :aria-label="footerTertiarySubmenu.title"
+          data-decl-tertiary-submenu
+          @select="handleFooterSubmenuSelect"
+        />
+
         <RcButton
-          v-if="visibleTertiaryAction"
+          v-else-if="visibleTertiaryAction"
           :variant="isDestructiveAction(visibleTertiaryAction) ? 'danger' : 'secondary'"
           size="sm"
           class="decl-foot-btn min-w-0"
@@ -255,7 +269,7 @@ let activeFileInputOwnerId = 0;
 <script setup>
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
 import ShortcutKeys from '@/components/base/ShortcutKeys.vue'
-import { RcButton } from '@/components/base'
+import { RcButton, RcSelect } from '@/components/base'
 
 import "./style/declarative-fluent.css";
 import DeclEmptyState from "./components/DeclEmptyState.vue";
@@ -970,7 +984,74 @@ const tertiaryAction = computed(() => {
   );
 });
 
-const visibleTertiaryAction = computed(() => (isWideFooter.value ? tertiaryAction.value : null));
+const rawFooterSubmenu = computed(() => {
+  if (isFormView.value) return null;
+  const desc = currentDescriptor.value;
+  if (!desc) return null;
+  const selected = resolvedSelectedItem.value;
+  const panel = selected?.props?.actions || desc.props?.actions;
+  if (!panel) return null;
+
+  let directSeen = 0;
+  let found = null;
+  function collectLeaves(node, out) {
+    if (!node) return;
+    if (node.type === "Action" || (typeof node.type === "string" && node.type.startsWith("Action."))) {
+      out.push(node);
+      return;
+    }
+    for (const child of node.children || []) {
+      collectLeaves(child, out);
+    }
+  }
+  function walk(node) {
+    if (!node || found) return;
+    if (node.type === "ActionPanel" || node.type === "ActionPanel.Section") {
+      for (const child of node.children || []) walk(child);
+    } else if (node.type === "ActionPanel.Submenu") {
+      if (directSeen <= 2) {
+        const leaves = [];
+        collectLeaves(node, leaves);
+        if (leaves.length >= 2) {
+          found = {
+            title: cleanUiText(node.props?.title || ""),
+            actions: leaves,
+            options: leaves.map((act, idx) => ({
+              value: String(idx),
+              label: resolveActionTitle(act)
+            }))
+          };
+        }
+      }
+    } else if (node.type && (node.type === "Action" || node.type.startsWith("Action."))) {
+      directSeen += 1;
+    }
+  }
+  walk(panel);
+  return found;
+});
+
+const footerTertiarySubmenu = computed(() => (isWideFooter.value ? rawFooterSubmenu.value : null));
+
+const footerTertiarySubmenuValue = computed(() =>
+  footerTertiarySubmenu.value
+    ? { value: "__submenu_trigger__", label: footerTertiarySubmenu.value.title }
+    : undefined
+);
+
+function handleFooterSubmenuSelect(selected) {
+  const submenu = footerTertiarySubmenu.value;
+  if (!submenu) return;
+  const rawVal = selected && typeof selected === "object" ? selected.value : selected;
+  const idx = Number(rawVal);
+  if (Number.isInteger(idx) && idx >= 0 && idx < submenu.actions.length) {
+    void executeAction(submenu.actions[idx]);
+  }
+}
+
+const visibleTertiaryAction = computed(() =>
+  isWideFooter.value && !footerTertiarySubmenu.value ? tertiaryAction.value : null
+);
 
 const tertiaryShortcutCombo = computed(() => {
   if (!visibleTertiaryAction.value) return "";
@@ -1481,7 +1562,7 @@ useKeymap(KEYMAP_SCOPES.DECLARATIVE, {
     }
     return false;
   },
-  // 布局二：焦点不在输入框时 ← / → 切换左栏导航与右栏明细；列表右侧详情预览获焦时 ← 回到搜索框
+  // 布局二：焦点不在输入框时 ← / → 切换左栏导航与右栏明细；卡片模式在相邻卡片间横向切换；列表右侧详情预览获焦时 ← 回到搜索框
   'ArrowLeft': (e, { inInput }) => {
     if (actionPanelVisible.value || !isEventForThisView(e)) return false;
     if (currentDescriptor.value?.type !== "List") return false;
@@ -1490,13 +1571,15 @@ useKeymap(KEYMAP_SCOPES.DECLARATIVE, {
       return true;
     }
     if (inInput || isInteractiveControlTarget(e.target, rootRef.value)) return false;
-    return listRendererRef.value?.setActivePane?.("nav") === true;
+    if (listRendererRef.value?.setActivePane?.("nav") === true) return true;
+    return listRendererRef.value?.focusAdjacentSection?.(-1) === true;
   },
   'ArrowRight': (e, { inInput }) => {
     if (actionPanelVisible.value || !isEventForThisView(e)) return false;
     if (inInput || currentDescriptor.value?.type !== "List") return false;
     if (isInteractiveControlTarget(e.target, rootRef.value)) return false;
     if (listRendererRef.value?.setActivePane?.("sub") === true) return true;
+    if (listRendererRef.value?.focusAdjacentSection?.(1) === true) return true;
     return listRendererRef.value?.focusListDetail?.() === true;
   },
   'PageDown': (e) => {

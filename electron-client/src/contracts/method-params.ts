@@ -9,8 +9,12 @@ import { parseHotkeyProbeRequest } from './hotkey-probe.js'
 import { validateHostsRequest } from './hosts-manager.js'
 import { validateFolderSyncRequest } from './folder-sync.js'
 import { validateFontRequest } from './font-manager.js'
-import { validateBookmarkRequest } from './browser-bookmarks.js'
-import { validateBrowserHistoryCancel, validateBrowserHistoryQuery } from './browser-history.js'
+import { validateBookmarkMutateRequest, validateBookmarkRequest } from './browser-bookmarks.js'
+import {
+  validateBrowserHistoryCancel,
+  validateBrowserHistoryMutate,
+  validateBrowserHistoryQuery
+} from './browser-history.js'
 import { validateKeyboardLockRequest } from './keyboard-lock.js'
 import { validateDockerRequest } from './docker-manager.js'
 import { validateEnvironmentRequest } from './environment-manager.js'
@@ -3092,6 +3096,9 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
     case 'browser_bookmarks_cancel':
       validateBookmarkRequest(params)
       return
+    case 'browser_bookmarks_mutate':
+      validateBookmarkMutateRequest(params)
+      return
     case 'downloads_manager':
       validateDownloadsManagerRequest(params)
       return
@@ -3235,6 +3242,9 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       return
     case 'browser_history_cancel':
       validateBrowserHistoryCancel(params)
+      return
+    case 'browser_history_mutate':
+      validateBrowserHistoryMutate(params)
       return
     case 'tool_media_probe':
       rejectUnknownKeys(params, ['inputs'])

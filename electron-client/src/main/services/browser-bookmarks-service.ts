@@ -1,9 +1,17 @@
 import { Worker } from 'node:worker_threads'
 import { pathToFileURL } from 'node:url'
-import { validateBookmarkRequest, validateBookmarkScan, type BookmarkScan } from '../../contracts/browser-bookmarks.js'
+import {
+  validateBookmarkMutateRequest,
+  validateBookmarkRequest,
+  validateBookmarkScan,
+  type BookmarkScan,
+  type BrowserBookmarkMutateResult
+} from '../../contracts/browser-bookmarks.js'
 import type { CallerIdentity } from '../../contracts/capabilities.js'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
 import { bookmarkEnvironment, type BookmarkEnvironment } from './bookmark-discovery.js'
+import { mutateBrowserBookmark } from './bookmark-writer.js'
+import { isSqliteLockError, type BrowserProcessChecker } from './browser-process-guard.js'
 import { t } from '../i18n/index.js'
 
 /** bookmark-discovery.errorMessage 对 EACCES/EPERM 固定输出以 “Permission denied” 开头的原因；告警格式为 “浏览器 / 配置: 原因” */
@@ -42,14 +50,94 @@ export function parseUnreadableWarnings(message: string): string[] | null {
 function owner(caller: CallerIdentity) { return JSON.stringify([caller.webContentsId, caller.pluginId, caller.pluginInstanceId, caller.attributedPlugin?.sessionId]) }
 export class BrowserBookmarksService {
   #jobs = new Map<string, { id: string; abort: () => void; done: Promise<BookmarkScan> }>()
+  #mutatingOwners = new Set<string>()
+  #activeMutations = new Set<Promise<unknown>>()
   #stopped = false
-  constructor(private readonly environment = bookmarkEnvironment(), private readonly timeoutMs = 15000) {}
-  stop() { this.#stopped = true; for (const job of this.#jobs.values()) job.abort(); return Promise.allSettled([...this.#jobs.values()].map(job => job.done)).then(() => {}) }
+  constructor(
+    private readonly environment = bookmarkEnvironment(),
+    private readonly timeoutMs = 15000,
+    private readonly processChecker?: BrowserProcessChecker
+  ) {}
+  stop() {
+    this.#stopped = true
+    for (const job of this.#jobs.values()) job.abort()
+    return Promise.allSettled([
+      ...[...this.#jobs.values()].map(job => job.done),
+      ...this.#activeMutations
+    ]).then(() => {})
+  }
   cancel(value: unknown, caller: CallerIdentity) {
     validateBookmarkRequest(value)
     const job = this.#jobs.get(owner(caller)), found = job?.id === value.operationId
     if (found) job!.abort()
     return { success: true, cancelRequested: found }
+  }
+  /** 真实浏览器书签写回（增删改），单调用方互斥写锁与结构化错误映射 */
+  async mutate(value: unknown, caller: CallerIdentity, signal: AbortSignal): Promise<BrowserBookmarkMutateResult> {
+    const req = validateBookmarkMutateRequest(value)
+    if (this.#stopped) {
+      throw new ZToolsError(errorCodes.appStopping, 'Bookmark reader service has stopped')
+    }
+    if (signal.aborted) {
+      throw new ZToolsError(errorCodes.cancelled, 'Bookmark mutation cancelled')
+    }
+    const key = owner(caller)
+    if (this.#mutatingOwners.has(key)) {
+      throw new ZToolsError(errorCodes.pluginBusy, t('browserBookmarks.error.busy'), {
+        i18nKey: 'browserBookmarks.error.busy'
+      })
+    }
+    this.#mutatingOwners.add(key)
+    const runPromise = (async () => {
+      try {
+        // 让出一次微任务，确保并发调用可观察到写锁并响应即时取消
+        await Promise.resolve()
+        if (this.#stopped) {
+          throw new ZToolsError(errorCodes.appStopping, 'Bookmark reader service has stopped')
+        }
+        if (signal.aborted) {
+          throw new ZToolsError(errorCodes.cancelled, 'Bookmark mutation cancelled')
+        }
+        return mutateBrowserBookmark(req, this.environment, this.processChecker)
+      } catch (error) {
+        if (error instanceof ZToolsError) throw error
+        const errCode = (error as NodeJS.ErrnoException | undefined)?.code
+        if (errCode === 'EACCES' || errCode === 'EPERM') {
+          const hostCode = this.environment.platform === 'darwin' ? 'FULL_DISK_ACCESS_REQUIRED' : 'BOOKMARK_PERMISSION_DENIED'
+          const i18nKey = this.environment.platform === 'darwin'
+            ? 'browserBookmarks.error.fullDiskAccessRequired'
+            : 'browserBookmarks.error.permissionDenied'
+          const browsers = req.browser ?? 'Browser'
+          throw new ZToolsError(errorCodes.permissionDenied, t(i18nKey, { browsers }), {
+            hostCode,
+            i18nKey,
+            i18nParams: { browsers },
+            public: { hostCode }
+          })
+        }
+        if (isSqliteLockError(error)) {
+          const browser = req.browser ?? 'Browser'
+          throw new ZToolsError(errorCodes.databaseLocked, t('browserData.error.dbLocked', { browser }), {
+            hostCode: 'BROWSER_DB_LOCKED',
+            i18nKey: 'browserData.error.dbLocked',
+            i18nParams: { browser },
+            public: { hostCode: 'BROWSER_DB_LOCKED', browser }
+          })
+        }
+        throw new ZToolsError(
+          errorCodes.nativeHostError,
+          (error instanceof Error ? error.message : String(error)).slice(0, 2000)
+        )
+      } finally {
+        this.#mutatingOwners.delete(key)
+      }
+    })()
+    this.#activeMutations.add(runPromise)
+    try {
+      return await runPromise
+    } finally {
+      this.#activeMutations.delete(runPromise)
+    }
   }
   /** 读取失败的原因（权限、超时、繁忙）必须是带错误码的 ZToolsError 交给插件；普通 Error 经 IPC 会被统一成“宿主内部错误” */
   async scan(value: unknown, caller: CallerIdentity, signal: AbortSignal): Promise<BookmarkScan> {

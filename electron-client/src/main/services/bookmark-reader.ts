@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { parse as parsePlist } from 'plist'
-import { validateBookmarkScan, type BookmarkScan } from '../../contracts/browser-bookmarks.js'
+import { validateBookmarkScan, type BookmarkScan, type BookmarkSourceSummary } from '../../contracts/browser-bookmarks.js'
 import { discoverBookmarks, errorMessage, readBookmarkFile, type BookmarkEnvironment } from './bookmark-discovery.js'
 import { parseBookmarkTree, parseFirefoxRows, type BookmarkSource } from './bookmark-parser.js'
 
@@ -66,13 +66,15 @@ export function readBookmarkSource(source: BookmarkSource) {
 }
 export function scanBrowserBookmarks(env: BookmarkEnvironment): BookmarkScan {
   const { sources, warnings } = discoverBookmarks(env)
-  const result: BookmarkScan = { success: true, bookmarks: [], warnings, sourcesRead: 0 }
+  const availableSources: BookmarkSourceSummary[] = []
+  const result: BookmarkScan = { success: true, bookmarks: [], warnings, sourcesRead: 0, availableSources }
   let size = 0
   for (const source of sources) {
     try {
       const items = readBookmarkSource(source), bytes = Buffer.byteLength(JSON.stringify(items))
       if (result.bookmarks.length + items.length > 20000 || size + bytes > 7 * 1024 * 1024) throw new Error('Total bookmark result exceeds 20000 items or 7 MiB; profile skipped')
       result.bookmarks.push(...items); size += bytes; result.sourcesRead++
+      availableSources.push({ browser: source.browser, browserLabel: source.browserLabel, profile: source.profile })
     } catch (error) { warnings.push(`${source.browserLabel} / ${source.profile}: ${errorMessage(error, source.browser)}`) }
   }
   return validateBookmarkScan(result)

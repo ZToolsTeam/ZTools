@@ -36,10 +36,11 @@ import {
   resolvePlatformMinAppVersion,
   resolveRawPlatformMinAppVersion
 } from '@/utils/platform'
-import { cloudSync, pluginLifecycle, track } from '@edition'
+import { cloudSync, pluginLifecycle, pluginStats, track } from '@edition'
 import {
   StoreCatalogManager,
-  isOfficialPluginItem
+  isOfficialPluginItem,
+  normalizeCatalogSort
 } from '@/utils/storeCatalogManager'
 import {
   clearDeclarativePluginCache,
@@ -62,6 +63,7 @@ import {
   setDevLocalPluginIds
 } from '@/utils/pluginVisibility'
 import { getLocalizedPluginField, mergePluginI18n } from '@/utils/pluginI18n'
+import { isHostDevBuild } from '@/utils/hostDevTools'
 import { runPluginInstall } from '@/utils/pluginInstallOperation'
 import { resolveErrorMessage } from '@/utils/errorMessage'
 import { t } from '@/i18n'
@@ -448,6 +450,7 @@ export const usePluginsStore = defineStore('plugins', {
     keyword: '',
     category: '',
     sourceFilter: 'all', // 'all' | 'official' (官方) | 'community' (社区)
+    marketSort: 'default', // 'default' | 'downloads' | 'users' | 'name' | 'date'
     favorites: new Set(),
     // 收藏时间：{ [pluginId]: 毫秒时间戳 }，用于按最新收藏排序（本地持久化）
     favoriteAddedAt: {},
@@ -470,6 +473,9 @@ export const usePluginsStore = defineStore('plugins', {
     installErrorMap: {}, // { [pluginId]: string } 安装失败具体错误信息
     revokedMap: {}, // { [pluginId]: { revoked: true, reason: string } } 官方下架状态映射
     devAllowRevoked: false, // 仅非打包开发测试模式为 true：允许访问已下架插件（系统不支持仍拦截，下架标识仍保留）
+    hostDevBuild: false, // 宿主是否为非打包研发/测试态客户端（来自 window.ztools.sys.isDev）
+    _hostDevBuildChecked: false,
+    _hostDevBuildPromise: null,
     _downloadTimers: {}, // 下载超时定时器（内部使用）
     favoritePluginsList: [], // 收藏插件的完整信息列表
     favoritePluginsLoaded: false, // 收藏详情是否已加载过一次（成功或回填都算）；之前收藏数只能看 favorites
@@ -516,6 +522,9 @@ export const usePluginsStore = defineStore('plugins', {
     isFavorite: (state) => (pluginId) => {
       return state.favorites.has(normalizePluginId(pluginId))
     },
+
+    // 是否处于研发/测试态客户端：该模式下市场全部显示（含已下架与草稿插件），正式打包版一律隐藏
+    isDevMarketMode: (state) => Boolean(state.devAllowRevoked || state.hostDevBuild),
 
     // 插件是否被官方下架（或目录新版本不支持当前系统），用于展示「已下架 / 不支持当前系统」标识
     isRevoked: (state) => (pluginId) => {
@@ -844,11 +853,34 @@ export const usePluginsStore = defineStore('plugins', {
             }
           },
           getOfficialList: () => [...getBundledPluginEntries(), ...getOfficialPluginsList()],
-          isPlatformSupported: (item) => isPluginVisible(item) && isPluginSupportedOnCurrentPlatform(item),
+          getFilterMode: () => this.isDevMarketMode,
+          isPlatformSupported: (item, allowUnreleased = this.isDevMarketMode) =>
+            isPluginVisible(item, { allowUnreleased }) &&
+            isPluginSupportedOnCurrentPlatform(item),
           ttlMs: 5 * 60 * 1000
         }))
       }
       return this._catalogManager
+    },
+
+    /** 探测宿主是否为非打包研发/测试态客户端（仅首次触发 IPC，其余直接复用缓存） */
+    async _ensureHostDevBuildChecked() {
+      if (this._hostDevBuildChecked) return this.hostDevBuild
+      if (this._hostDevBuildPromise) return this._hostDevBuildPromise
+      this._hostDevBuildPromise = (async () => {
+        const isDev = await isHostDevBuild()
+        const prevMode = this.isDevMarketMode
+        this.hostDevBuild = Boolean(isDev)
+        this._hostDevBuildChecked = true
+        if (this.isDevMarketMode !== prevMode && this._catalogManager) {
+          // 研发态开关变化时使旧过滤目录失效，确保重新规范化时能完整展示草稿/已下架插件
+          this._catalogManager._lastSyncTime = 0
+        }
+        return this.hostDevBuild
+      })().finally(() => {
+        this._hostDevBuildPromise = null
+      })
+      return this._hostDevBuildPromise
     },
 
     /** 内存目录是否已加载且在 TTL 有效期内 */
@@ -867,6 +899,7 @@ export const usePluginsStore = defineStore('plugins', {
      */
     async warmCatalogForSearch() {
       if (this._catalogWarmPromise) return this._catalogWarmPromise
+      await this._ensureHostDevBuildChecked()
       const manager = this._getCatalogManager()
       if (manager.hasFreshCatalog()) {
         this._syncCatalogDerivedState(manager._catalog)
@@ -911,7 +944,8 @@ export const usePluginsStore = defineStore('plugins', {
         !catalogRefChanged &&
         rawThis._lastDerivedInstalledRev === this._installedRevision &&
         rawThis._lastDerivedInstalledPluginsRef === installedRef &&
-        rawThis._lastDerivedInstalledSetRef === installedSetRef
+        rawThis._lastDerivedInstalledSetRef === installedSetRef &&
+        rawThis._lastDerivedDevMarketMode === this.isDevMarketMode
       ) {
         return
       }
@@ -925,12 +959,24 @@ export const usePluginsStore = defineStore('plugins', {
       rawThis._lastDerivedInstalledRev = this._installedRevision
       rawThis._lastDerivedInstalledPluginsRef = toRaw(this.installedPlugins)
       rawThis._lastDerivedInstalledSetRef = toRaw(this.installedSet)
+      rawThis._lastDerivedDevMarketMode = this.isDevMarketMode
     },
 
     setSourceFilter(filter) {
       const valid = ['all', 'official', 'community']
       this.sourceFilter = valid.includes(filter) ? filter : 'all'
       return this.load()
+    },
+
+    setMarketSort(sort) {
+      const normalized = normalizeCatalogSort(sort)
+      // 开源版不连后台统计，屏蔽依赖云端统计的排序维度
+      if (!pluginStats.enabled && (normalized === 'downloads' || normalized === 'users')) {
+        this.marketSort = 'default'
+        return this.marketSort
+      }
+      this.marketSort = normalized
+      return this.marketSort
     },
 
     async load() {
@@ -969,7 +1015,8 @@ export const usePluginsStore = defineStore('plugins', {
         installedSet: this.installedSet,
         favoritesSet: this.favorites,
         favoriteAddedAt: this.favoriteAddedAt,
-        isRevoked: (pid) => this.isRevoked(pid)
+        isRevoked: (pid) => this.isRevoked(pid),
+        includeHidden: this.isDevMarketMode
       }
     },
 
@@ -980,15 +1027,23 @@ export const usePluginsStore = defineStore('plugins', {
      * @returns {Promise<{list: Array, total: number, page: number, pageSize: number}>}
      */
     async loadWithCache(params = {}, forceRefresh = false) {
+      await this._ensureHostDevBuildChecked()
       const manager = this._getCatalogManager()
       if (forceRefresh) {
         await manager.ensureCatalog(true)
       }
 
+      const basePriorityCtx = this._buildPriorityContext()
+      const mergedPriorityCtx = params?.priorityContext
+        ? { ...params.priorityContext, includeHidden: this.isDevMarketMode }
+        : basePriorityCtx
       const queryParams = {
         sourceType: this.sourceFilter,
-        priorityContext: this._buildPriorityContext(),
-        ...params
+        sort: this.marketSort,
+        ...(pluginStats.enabled ? { stats: pluginStats.summaries } : {}),
+        ...params,
+        includeHidden: this.isDevMarketMode,
+        priorityContext: mergedPriorityCtx
       }
 
       const result = await manager.query(queryParams)
@@ -999,17 +1054,26 @@ export const usePluginsStore = defineStore('plugins', {
     },
 
     /**
-     * 分类概览单趟聚合查询：一次遍历返回全部分类预览分组与去重目录总数
+     * 分类概览单趟聚合查询：一次遍历返回全部分类预览分组与去重目录总数，与 loadWithCache 共用同一套排序逻辑
      * @param {Array<string|object>} [categories=[]]
      * @param {number} [limit=8]
+     * @param {{ sort?: string, direction?: 'asc'|'desc', stats?: object|null }} [options={}]
      * @returns {Promise<{ groups: Array<object>, total: number }>}
      */
-    async loadCategoryOverview(categories = [], limit = 8) {
+    async loadCategoryOverview(categories = [], limit = 8, options = {}) {
+      await this._ensureHostDevBuildChecked()
       const manager = this._getCatalogManager()
+      const overviewOptions = {
+        sort: options?.sort ?? this.marketSort,
+        direction: options?.direction,
+        stats: options?.stats ?? (pluginStats.enabled ? pluginStats.summaries : null),
+        includeHidden: this.isDevMarketMode
+      }
       const result = await manager.queryCategoryOverview(
         categories,
         limit,
-        this._buildPriorityContext()
+        this._buildPriorityContext(),
+        overviewOptions
       )
       this._syncCatalogDerivedState(manager._catalog)
       return result
@@ -1021,23 +1085,35 @@ export const usePluginsStore = defineStore('plugins', {
      * @param {{ category?: string, keyword?: string, ids?: string[] }} params
      */
     async countPluginsBySource(params = {}) {
+      await this._ensureHostDevBuildChecked()
       const manager = this._getCatalogManager()
+      const basePriorityCtx = this._buildPriorityContext()
+      const mergedPriorityCtx = params?.priorityContext
+        ? { ...params.priorityContext, includeHidden: this.isDevMarketMode }
+        : basePriorityCtx
+      const countParams = {
+        ...params,
+        includeHidden: this.isDevMarketMode,
+        priorityContext: mergedPriorityCtx
+      }
       if (typeof manager.countBySource === 'function') {
-        return manager.countBySource(params)
+        return manager.countBySource(countParams)
       }
       const types = ['all', 'official', 'community']
       const results = await Promise.all(
-        types.map((sourceType) => manager.query({ ...params, sourceType, page: 1, pageSize: 1 }))
+        types.map((sourceType) => manager.query({ ...countParams, sourceType, page: 1, pageSize: 1 }))
       )
       return Object.fromEntries(types.map((type, index) => [type, results[index].total]))
     },
 
-    /** 按标准 categoryId 主键统计目录里的插件数（目录已按当前系统过滤，已下架的不计） */
+    /** 按标准 categoryId 主键统计目录里的插件数（正式态排除草稿与已下架，研发/测试态全部计入） */
     _updateCategoryCounts(catalog) {
       if (!Array.isArray(catalog)) return
       const counts = {}
+      const showHidden = this.isDevMarketMode
       for (const item of catalog) {
-        if (!item || item.draft || item.revoked || this.isRevoked?.(item.pluginId || item.id)) continue
+        if (!item) continue
+        if (!showHidden && (item.draft || item.revoked || this.isRevoked?.(item.pluginId || item.id))) continue
         for (const id of normalizeCategoryIds(item.categoryId || item.category)) {
           counts[id] = (counts[id] || 0) + 1
         }
@@ -1056,6 +1132,7 @@ export const usePluginsStore = defineStore('plugins', {
     /** 侧栏等不经过市场列表的地方，主动拉一次目录来统计分类 */
     async refreshCategoryCounts() {
       try {
+        await this._ensureHostDevBuildChecked()
         const { catalog } = await this._getCatalogManager().ensureCatalog()
         this._syncCatalogDerivedState(catalog)
       } catch (error) {

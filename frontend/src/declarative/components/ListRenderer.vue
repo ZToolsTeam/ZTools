@@ -125,7 +125,7 @@
           :key="act.id || act.label || act.title"
           type="button"
           :disabled="act.disabled"
-          class="decl-global-action-btn px-2 py-0.5 rounded-md text-[length:var(--rc-fs-caption)] font-medium transition-all flex items-center gap-1"
+          class="decl-global-action-btn px-2 py-0.5 rounded-md text-[length:var(--rc-fs-caption)] font-medium transition-all flex items-center gap-1 whitespace-nowrap"
           :class="{
             'opacity-40 cursor-not-allowed': act.disabled
           }"
@@ -318,7 +318,8 @@
         <!-- 分组遍历 (仅在未启用 workbenchPanelData 时展示左侧导航列表，避免参数面板下方重复堆砌) -->
         <div
           v-if="!workbenchPanelData"
-          class="space-y-2.5"
+          :class="isCardSectionLayout && sections.length > 0 ? 'decl-section-cards-grid' : 'space-y-2.5'"
+          :data-decl-section-layout="isCardSectionLayout ? 'cards' : 'list'"
           role="listbox"
           :aria-label="subListData ? t('declarative.list.navAriaLabel') : t('declarative.list.resultsAriaLabel')"
           data-decl-listbox
@@ -327,8 +328,11 @@
             v-for="(sec, sIdx) in sections"
             :key="sec.id ?? sIdx"
             :data-decl-section-id="sec.id || undefined"
-            class="decl-section space-y-0.5 relative"
+            class="decl-section relative"
             :class="{
+              'space-y-0.5': !isCardSectionLayout,
+              'is-card': isCardSectionLayout,
+              'is-card-active': isCardSectionLayout && isSectionSelected(sec),
               'is-section-dragging': Boolean(sec.id && draggingSectionId === sec.id),
               'is-drop-before': Boolean(sec.id && dropTargetSection?.id === sec.id && dropTargetSection?.position === 'before'),
               'is-drop-after': Boolean(sec.id && dropTargetSection?.id === sec.id && dropTargetSection?.position === 'after')
@@ -470,8 +474,14 @@
               </div>
             </div>
 
-            <!-- Items 遍历（折叠时隐藏，不进入键盘序列） -->
-            <template v-if="!sec.collapsed">
+            <!-- Items 遍历（折叠时隐藏，不进入键盘序列；卡片模式下在固定视口高度容器内独立滚动） -->
+            <div
+              v-if="!sec.collapsed"
+              class="decl-section-items"
+              :class="isCardSectionLayout ? 'decl-section-card-body declarative-scrollbar' : 'space-y-0.5'"
+              :style="cardBodyStyle"
+              :data-decl-section-card-body="isCardSectionLayout ? 'true' : undefined"
+            >
               <div
                 v-for="(item, iIdx) in sec.items"
                 :key="item.props?.id ?? item.key ?? `${sIdx}-${iIdx}`"
@@ -481,6 +491,7 @@
                 :data-decl-row-active="item.props?.active ? 'true' : undefined"
                 class="decl-row flex items-center justify-between pl-2 pr-2.5 py-2 rounded-[var(--rc-radius-md)] text-sm cursor-pointer transition-colors duration-100"
                 :class="{
+                  'is-card-row': isCardSectionLayout,
                   'is-selected': selectedItem === item,
                   'is-active': Boolean(item.props?.active),
                   'is-dim': selectedItem === item && hasNavPane && !isNavPaneActive
@@ -609,7 +620,14 @@
                   </svg>
                 </button>
               </div>
-            </template>
+              <div
+                v-if="isCardSectionLayout && sec.items.length === 0"
+                class="decl-section-card-empty"
+                data-decl-section-card-empty
+              >
+                {{ sec.subtitle ? cleanUiText(sec.subtitle) : t('declarative.empty.noItems') }}
+              </div>
+            </div>
           </div>
 
           <!-- 插件用 List.EmptyView 声明了空状态时用它的图标、标题和说明；加载中仍先显示转圈，不下结论 -->
@@ -1161,6 +1179,55 @@ const subListItems = computed(() => {
 const hasNavPane = computed(() => Boolean(subListData.value) && !workbenchPanelData.value);
 const isNavPaneActive = computed(() => hasNavPane.value && activePane.value === "nav");
 
+// 分组卡片网格模式：仅在单栏全宽模式下生效，与布局二/三及右侧 Detail 预览互斥
+const CARD_ROW_PITCH_PX = 34;
+const CARD_BODY_VERTICAL_PADDING_PX = 8;
+const isCardSectionLayout = computed(
+  () =>
+    props.descriptor.props?.sectionLayout === "cards" &&
+    !subListData.value &&
+    !workbenchPanelData.value &&
+    !(props.descriptor.props?.isShowingDetail && selectedItem.value?.props?.detail)
+);
+const cardVisibleItems = computed(() => {
+  const raw = props.descriptor.props?.sectionCardVisibleItems;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 10;
+  return Math.min(20, Math.max(4, Math.trunc(raw)));
+});
+const cardBodyStyle = computed(() => {
+  if (!isCardSectionLayout.value) return undefined;
+  const maxHeightPx = cardVisibleItems.value * CARD_ROW_PITCH_PX + CARD_BODY_VERTICAL_PADDING_PX;
+  return { maxHeight: `${maxHeightPx}px` };
+});
+
+function isSectionSelected(sec) {
+  return Boolean(selectedItem.value && Array.isArray(sec?.items) && sec.items.includes(selectedItem.value));
+}
+
+/** 卡片模式下按 ← / → 在相邻非空卡片之间横向切换选中项 */
+function focusAdjacentSection(delta) {
+  if (!isCardSectionLayout.value) return false;
+  const step = delta < 0 ? -1 : 1;
+  const activeSections = sections.value.filter((sec) => !sec.collapsed && sec.items.length > 0);
+  if (activeSections.length <= 1) return false;
+  markKeyboardNav();
+  const currSecIdx = activeSections.findIndex((sec) => sec.items.includes(selectedItem.value));
+  const currRowIdx = currSecIdx >= 0 ? Math.max(0, activeSections[currSecIdx].items.indexOf(selectedItem.value)) : 0;
+  const targetSecIdx =
+    currSecIdx === -1
+      ? step > 0
+        ? 0
+        : activeSections.length - 1
+      : (currSecIdx + step + activeSections.length) % activeSections.length;
+  const targetSec = activeSections[targetSecIdx];
+  const targetItem = targetSec.items[Math.min(currRowIdx, targetSec.items.length - 1)];
+  if (!targetItem) return false;
+  pendingResetToFirst = false;
+  selectItem(targetItem);
+  scrollToSelected();
+  return true;
+}
+
 /** 把当前栏的选中项告诉宿主，底栏黄金三键与 ⌘K 面板跟着它走 */
 function emitActiveSelection() {
   const item = subListData.value && !isNavPaneActive.value ? selectedSubItem.value : selectedItem.value;
@@ -1225,7 +1292,10 @@ function collectLeafActions(node, out = []) {
 const listHasActions = computed(() => hasActionNode(props.descriptor.props?.actions));
 const listFallbackActions = computed(() => collectLeafActions(props.descriptor.props?.actions));
 const canShowInlineRowActions = computed(
-  () => !subListData.value && !(props.descriptor.props?.isShowingDetail && selectedItem.value?.props?.detail)
+  () =>
+    !isCardSectionLayout.value &&
+    !subListData.value &&
+    !(props.descriptor.props?.isShowingDetail && selectedItem.value?.props?.detail)
 );
 
 function hasRowActions(item) {
@@ -1270,6 +1340,10 @@ function handleSearchArrow(e, pane) {
   if (inputMode.value !== "keyboard" && !atEdge) return;
   if (hasNavPane.value) {
     if (setActivePane(pane)) e.preventDefault();
+    return;
+  }
+  if (isCardSectionLayout.value) {
+    if (focusAdjacentSection(pane === "nav" ? -1 : 1)) e.preventDefault();
     return;
   }
   if (pane === "sub" && focusListDetail()) {
@@ -1453,7 +1527,7 @@ const visibleGlobalActions = computed(() => {
   const filtered = (subListData.value || workbenchPanelData.value)
     ? actions.filter((a) => !isRedundantBatchPrimaryAction(a))
     : actions;
-  return (filtered.length > 0 ? filtered : actions.slice(-1)).slice(0, 3);
+  return (filtered.length > 0 ? filtered : actions.slice(-1)).slice(0, 4);
 });
 
 const visibleFilterGroups = computed(() => {
@@ -2038,6 +2112,7 @@ defineExpose({
   focusFirstItem,
   focusLastItem,
   focusPageItems,
+  focusAdjacentSection,
   getSelectedItem: () => (subListData.value && !isNavPaneActive.value ? selectedSubItem.value || selectedItem.value : selectedItem.value),
   getActivePane: () => (isNavPaneActive.value ? "nav" : "sub"),
   setActivePane,
@@ -2470,6 +2545,59 @@ defineExpose({
 .decl-section-action-btn:disabled {
   opacity: 0.35;
   cursor: not-allowed;
+}
+
+/* 分组卡片网格模式（sectionLayout="cards"）：自适应 2~3 列，每张卡片头部与独立滚动正文分区清晰 */
+.decl-section-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 10px;
+  align-items: start;
+}
+
+.decl-section.is-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--rc-radius-lg);
+  border: 1px solid var(--rc-card-border);
+  background: var(--rc-surface-subtle);
+  box-shadow: var(--rc-card-shadow);
+  overflow: hidden;
+  transition: border-color var(--rc-dur-fast) ease, box-shadow var(--rc-dur-fast) ease;
+}
+
+.decl-section.is-card.is-card-active {
+  border-color: var(--rc-btn-soft-border);
+}
+
+.decl-section.is-card > .decl-section-title {
+  padding: 7px 10px;
+  background: var(--rc-surface-hover);
+  border-bottom: 1px solid var(--rc-border-subtle);
+  color: var(--rc-text-primary);
+  font-weight: 600;
+}
+
+.decl-section-card-body {
+  overflow-y: auto;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.decl-row.is-card-row {
+  min-height: 32px;
+  padding: 5px 8px 5px 6px;
+}
+
+.decl-section-card-empty {
+  padding: 16px 10px;
+  text-align: center;
+  font-size: var(--rc-fs-caption);
+  color: var(--rc-text-muted);
+  line-height: 1.45;
+  word-break: break-word;
 }
 
 .no-scrollbar {

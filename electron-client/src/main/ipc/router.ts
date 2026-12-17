@@ -5011,6 +5011,10 @@ export class IpcRouter {
         await requirePluginPermission(caller, 'fs', plugins)
         return browserBookmarks.scan(params, caller, signal)
       },
+      async browser_bookmarks_mutate(params, caller, signal) {
+        await requirePluginPermission(caller, 'fs', plugins)
+        return browserBookmarks.mutate(params, caller, signal)
+      },
       async downloads_manager(params, caller, signal) {
         await requirePluginPermission(caller, 'fs', plugins)
         const input = params as { action: 'discover' | 'validate'; customDirs?: string[]; dirPath?: string }
@@ -5126,6 +5130,10 @@ export class IpcRouter {
       async browser_history_cancel(params, caller) {
         await requirePluginPermission(caller, 'fs', plugins)
         return browserHistory.cancel(params, caller)
+      },
+      async browser_history_mutate(params, caller, signal) {
+        await requirePluginPermission(caller, 'fs', plugins)
+        return browserHistory.mutate(params, caller, signal)
       },
       async media_metadata(params, caller, signal) {
         return mediaMetadata.execute(params, caller, signal)

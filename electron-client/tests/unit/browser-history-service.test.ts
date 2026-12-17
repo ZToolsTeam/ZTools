@@ -5,9 +5,11 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import type { CallerIdentity } from '../../src/contracts/capabilities.js'
+import { createHash } from 'node:crypto'
 import {
   MAX_HISTORY_LIMIT,
   validateBrowserHistoryCancel,
+  validateBrowserHistoryMutate,
   validateBrowserHistoryQuery
 } from '../../src/contracts/browser-history.js'
 import {
@@ -375,5 +377,435 @@ test('macOS 上 Chrome 被 TCC 拒绝同样返回完全磁盘访问指引；Wind
       ;(fs as { copyFileSync: typeof fs.copyFileSync }).copyFileSync = origCopyFileSync
       fs.rmSync(root, { recursive: true, force: true })
     }
+  }
+})
+
+test('多浏览器查询支持 browsers 白名单与 perBrowserLimit 分组配额（保留 totalMatched）', async () => {
+  const root = makeTempRoot('ztools-hist-per-browser-')
+  const tempDir = path.join(root, 'tmp')
+  const localAppData = path.join(root, 'LocalAppData')
+  const appData = path.join(root, 'AppData')
+  const chromeDir = path.join(localAppData, 'Google', 'Chrome', 'User Data', 'Default')
+  const edgeDir = path.join(localAppData, 'Microsoft', 'Edge', 'User Data', 'Default')
+  const ffDir = path.join(appData, 'Mozilla', 'Firefox', 'Profiles', 'p1.default')
+  for (const dir of [chromeDir, edgeDir, ffDir, tempDir]) fs.mkdirSync(dir, { recursive: true })
+
+  const nowMs = Date.UTC(2026, 4, 20, 12, 0, 0)
+  const chromeDb = new DatabaseSync(path.join(chromeDir, 'History'))
+  chromeDb.exec('CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);')
+  for (let i = 1; i <= 4; i++) {
+    chromeDb.prepare('INSERT INTO urls VALUES (?, ?, ?, ?, ?)').run(i, `https://chrome.test/${i}`, `Chrome ${i}`, 1, unixMsToWebKitUs(nowMs - i * 1000))
+  }
+  chromeDb.close()
+
+  const edgeDb = new DatabaseSync(path.join(edgeDir, 'History'))
+  edgeDb.exec('CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);')
+  for (let i = 1; i <= 3; i++) {
+    edgeDb.prepare('INSERT INTO urls VALUES (?, ?, ?, ?, ?)').run(i, `https://edge.test/${i}`, `Edge ${i}`, 1, unixMsToWebKitUs(nowMs - i * 10_000))
+  }
+  edgeDb.close()
+
+  const ffDb = new DatabaseSync(path.join(ffDir, 'places.sqlite'))
+  ffDb.exec('CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_date INTEGER);')
+  for (let i = 1; i <= 3; i++) {
+    ffDb.prepare('INSERT INTO moz_places VALUES (?, ?, ?, ?, ?)').run(i, `https://ff.test/${i}`, `FF ${i}`, 1, (nowMs - i * 100_000) * 1000)
+  }
+  ffDb.close()
+
+  try {
+    const service = new BrowserHistoryService({
+      environment: { platform: 'win32', home: root, localAppData, appData, tempDir },
+      now: () => nowMs
+    })
+    const res = await service.query(
+      { browsers: ['chrome', 'firefox'], perBrowserLimit: 2, timeRange: '24h' },
+      CALLER,
+      new AbortController().signal
+    )
+    assert.equal(res.totalMatched, 7)
+    assert.equal(res.items.length, 4)
+    assert.equal(res.items.filter((i) => i.browser === 'chrome').length, 2)
+    assert.equal(res.items.filter((i) => i.browser === 'firefox').length, 2)
+    assert.equal(res.items.filter((i) => i.browser === 'edge').length, 0)
+    // 确认结果合并后按 visitedAt 降序
+    for (let i = 1; i < res.items.length; i++) {
+      assert.ok(res.items[i - 1]!.visitedAt >= res.items[i]!.visitedAt)
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Chromium History 真实写回：update/delete/deleteByDomain、子表级联清理、URL 冲突与进程护栏', async () => {
+  const root = makeTempRoot('ztools-hist-chrome-mutate-')
+  const tempDir = path.join(root, 'tmp')
+  const localAppData = path.join(root, 'LocalAppData')
+  const appData = path.join(root, 'AppData')
+  const chromeDir = path.join(localAppData, 'Google', 'Chrome', 'User Data', 'Default')
+  fs.mkdirSync(chromeDir, { recursive: true })
+  fs.mkdirSync(tempDir, { recursive: true })
+
+  const nowMs = Date.UTC(2026, 4, 20, 12, 0, 0)
+  const historyPath = path.join(chromeDir, 'History')
+  const db = new DatabaseSync(historyPath)
+  db.exec(`
+    CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL, visit_count INTEGER NOT NULL, last_visit_time INTEGER NOT NULL);
+    CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER NOT NULL REFERENCES urls(id));
+    CREATE TABLE visit_source (id INTEGER PRIMARY KEY REFERENCES visits(id), source INTEGER);
+    CREATE TABLE keyword_search_terms (keyword_id INTEGER, url_id INTEGER REFERENCES urls(id), term TEXT);
+    CREATE TABLE content_annotations (visit_id INTEGER PRIMARY KEY REFERENCES visits(id), annotation TEXT);
+    CREATE TABLE context_annotations (visit_id INTEGER PRIMARY KEY REFERENCES visits(id), context TEXT);
+    CREATE TABLE segments (id INTEGER PRIMARY KEY, name TEXT, url_id INTEGER REFERENCES urls(id));
+  `)
+  db.prepare('INSERT INTO urls VALUES (?, ?, ?, ?, ?)').run(1, 'https://alpha.example.com/a', 'Alpha A', 2, unixMsToWebKitUs(nowMs - 1000))
+  db.prepare('INSERT INTO urls VALUES (?, ?, ?, ?, ?)').run(2, 'https://alpha.example.com/b', 'Alpha B', 1, unixMsToWebKitUs(nowMs - 2000))
+  db.prepare('INSERT INTO urls VALUES (?, ?, ?, ?, ?)').run(3, 'https://sub.alpha.example.com/c', 'Sub Alpha', 1, unixMsToWebKitUs(nowMs - 3000))
+  db.prepare('INSERT INTO urls VALUES (?, ?, ?, ?, ?)').run(4, 'https://keep.example.org/k', 'Keep', 3, unixMsToWebKitUs(nowMs - 4000))
+  for (const id of [1, 2, 3, 4]) {
+    db.prepare('INSERT INTO visits VALUES (?, ?)').run(id * 10, id)
+    db.prepare('INSERT INTO visit_source VALUES (?, 0)').run(id * 10)
+    db.prepare('INSERT INTO keyword_search_terms VALUES (1, ?, ?)').run(id, 'term')
+    db.prepare('INSERT INTO content_annotations VALUES (?, ?)').run(id * 10, 'ann')
+    db.prepare('INSERT INTO context_annotations VALUES (?, ?)').run(id * 10, 'ctx')
+    db.prepare('INSERT INTO segments VALUES (?, ?, ?)').run(id * 100, `seg_${id}`, id)
+  }
+  db.close()
+
+  let running = false
+  const env: BrowserHistoryEnvironment = { platform: 'win32', home: root, localAppData, appData, tempDir }
+  const service = new BrowserHistoryService({
+    environment: env,
+    now: () => nowMs,
+    processChecker: () => running
+  })
+
+  try {
+    const initial = await service.query({ timeRange: 'all' }, CALLER, new AbortController().signal)
+    const item1 = initial.items.find((i) => i.url === 'https://alpha.example.com/a')!
+    const item4 = initial.items.find((i) => i.url === 'https://keep.example.org/k')!
+
+    // 1. 浏览器运行中拦截写入且数据库字节零变化
+    running = true
+    const beforeHash = createHash('sha256').update(fs.readFileSync(historyPath)).digest('hex')
+    await assert.rejects(
+      service.mutate(
+        { action: 'delete', id: item1.id, expectedUrl: item1.url },
+        CALLER,
+        new AbortController().signal
+      ),
+      (err: unknown) =>
+        (err as { code?: string; details?: { hostCode?: string } }).code === 'DATABASE_LOCKED' &&
+        (err as { details?: { hostCode?: string } }).details?.hostCode === 'BROWSER_RUNNING'
+    )
+    assert.equal(createHash('sha256').update(fs.readFileSync(historyPath)).digest('hex'), beforeHash)
+    running = false
+
+    // 2. CAS 校验失败抛出 HISTORY_CONFLICT
+    await assert.rejects(
+      service.mutate(
+        { action: 'delete', id: item1.id, expectedUrl: 'https://wrong.example.com/' },
+        CALLER,
+        new AbortController().signal
+      ),
+      (err: unknown) =>
+        (err as { details?: { hostCode?: string } }).details?.hostCode === 'HISTORY_CONFLICT'
+    )
+
+    // 3. update 改为已存在 URL 抛出 HISTORY_URL_CONFLICT
+    await assert.rejects(
+      service.mutate(
+        {
+          action: 'update',
+          id: item1.id,
+          expectedUrl: item1.url,
+          title: 'Dup',
+          url: 'https://alpha.example.com/b'
+        },
+        CALLER,
+        new AbortController().signal
+      ),
+      (err: unknown) =>
+        (err as { details?: { hostCode?: string } }).details?.hostCode === 'HISTORY_URL_CONFLICT'
+    )
+
+    // 4. 正常 update 标题与网址
+    const upd = await service.mutate(
+      {
+        action: 'update',
+        id: item1.id,
+        expectedUrl: item1.url,
+        title: 'Updated Alpha',
+        url: 'https://alpha.example.com/a-v2'
+      },
+      CALLER,
+      new AbortController().signal
+    )
+    assert.equal(upd.affectedCount, 1)
+
+    // 5. delete 单条（id=4）级联清理全部关联子表
+    const delOne = await service.mutate(
+      { action: 'delete', id: item4.id, expectedUrl: item4.url },
+      CALLER,
+      new AbortController().signal
+    )
+    assert.equal(delOne.affectedCount, 1)
+
+    // 6. deleteByDomain 精确按 alpha.example.com 删除（保留 sub.alpha.example.com）
+    const delDomain = await service.mutate(
+      { action: 'deleteByDomain', browser: 'chrome', hostname: 'alpha.example.com' },
+      CALLER,
+      new AbortController().signal
+    )
+    assert.equal(delDomain.affectedCount, 2)
+
+    const verifyDb = new DatabaseSync(historyPath, { readOnly: true })
+    try {
+      const urls = verifyDb.prepare('SELECT id, url FROM urls').all() as Array<{ id: number; url: string }>
+      assert.equal(urls.length, 1)
+      assert.equal(urls[0]!.url, 'https://sub.alpha.example.com/c')
+      assert.equal((verifyDb.prepare('SELECT COUNT(*) AS c FROM visits').get() as { c: number }).c, 1)
+      assert.equal((verifyDb.prepare('SELECT COUNT(*) AS c FROM visit_source').get() as { c: number }).c, 1)
+      assert.equal((verifyDb.prepare('SELECT COUNT(*) AS c FROM keyword_search_terms').get() as { c: number }).c, 1)
+      assert.equal((verifyDb.prepare('SELECT COUNT(*) AS c FROM content_annotations').get() as { c: number }).c, 1)
+      assert.equal((verifyDb.prepare('SELECT COUNT(*) AS c FROM context_annotations').get() as { c: number }).c, 1)
+      assert.equal((verifyDb.prepare('SELECT COUNT(*) AS c FROM segments').get() as { c: number }).c, 1)
+    } finally {
+      verifyDb.close()
+    }
+  } finally {
+    await service.stop()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Firefox places.sqlite 历史写回严格保护被书签引用的记录（foreign_count > 0 绝不删或改坏书签）', async () => {
+  const root = makeTempRoot('ztools-hist-ff-bookmark-protect-')
+  const tempDir = path.join(root, 'tmp')
+  const appData = path.join(root, 'AppData')
+  const ffDir = path.join(appData, 'Mozilla', 'Firefox', 'Profiles', 'main.default')
+  fs.mkdirSync(ffDir, { recursive: true })
+  fs.mkdirSync(tempDir, { recursive: true })
+
+  const nowMs = Date.UTC(2026, 4, 20, 12, 0, 0)
+  const dbPath = path.join(ffDir, 'places.sqlite')
+  const db = new DatabaseSync(dbPath)
+  db.exec(`
+    CREATE TABLE moz_places (
+      id INTEGER PRIMARY KEY,
+      url TEXT NOT NULL UNIQUE,
+      title TEXT,
+      rev_host TEXT,
+      visit_count INTEGER DEFAULT 0,
+      hidden INTEGER DEFAULT 0,
+      typed INTEGER DEFAULT 0,
+      frecency INTEGER DEFAULT -1,
+      last_visit_date INTEGER,
+      guid TEXT,
+      foreign_count INTEGER DEFAULT 0,
+      url_hash INTEGER DEFAULT 0
+    );
+    CREATE TABLE moz_bookmarks (
+      id INTEGER PRIMARY KEY,
+      type INTEGER NOT NULL,
+      fk INTEGER REFERENCES moz_places(id),
+      parent INTEGER NOT NULL,
+      title TEXT
+    );
+    CREATE TABLE moz_historyvisits (
+      id INTEGER PRIMARY KEY,
+      place_id INTEGER NOT NULL REFERENCES moz_places(id),
+      visit_date INTEGER
+    );
+    INSERT INTO moz_places(id, url, title, rev_host, visit_count, last_visit_date, guid, foreign_count) VALUES
+      (1, 'https://shared.ff.test/bookmarked-1', 'Bookmarked 1', 'tset.ff.derahs.', 5, ${nowMs * 1000}, 'guid00000001', 1),
+      (2, 'https://shared.ff.test/bookmarked-2', 'Bookmarked 2', 'tset.ff.derahs.', 3, ${(nowMs - 1000) * 1000}, 'guid00000002', 1),
+      (3, 'https://shared.ff.test/history-only', 'History Only', 'tset.ff.derahs.', 2, ${(nowMs - 2000) * 1000}, 'guid00000003', 0),
+      (4, 'https://plain.ff.test/editable', 'Plain Editable', 'tset.ff.nialp.', 4, ${(nowMs - 3000) * 1000}, 'guid00000004', 0);
+    INSERT INTO moz_bookmarks(id, type, fk, parent, title) VALUES
+      (10, 1, 1, 0, '重要书签1'),
+      (11, 1, 2, 0, '重要书签2');
+    INSERT INTO moz_historyvisits(id, place_id, visit_date) VALUES
+      (100, 1, ${nowMs * 1000}),
+      (101, 2, ${(nowMs - 1000) * 1000}),
+      (102, 3, ${(nowMs - 2000) * 1000}),
+      (103, 4, ${(nowMs - 3000) * 1000});
+  `)
+  db.close()
+
+  const service = new BrowserHistoryService({
+    environment: { platform: 'win32', home: root, localAppData: root, appData, tempDir },
+    now: () => nowMs,
+    processChecker: () => false
+  })
+
+  try {
+    const initial = await service.query({ timeRange: 'all' }, CALLER, new AbortController().signal)
+    const bm1 = initial.items.find((i) => i.url === 'https://shared.ff.test/bookmarked-1')!
+    const plain = initial.items.find((i) => i.url === 'https://plain.ff.test/editable')!
+
+    // 1. 修改被书签引用记录的 URL：必须保留原 moz_places(id=1) 的 URL 给书签，并将历史访问迁移到新行
+    await service.mutate(
+      {
+        action: 'update',
+        id: bm1.id,
+        expectedUrl: bm1.url,
+        title: 'Migrated History',
+        url: 'https://migrated.ff.test/new-url'
+      },
+      CALLER,
+      new AbortController().signal
+    )
+
+    // 2. 修改未被书签引用记录的 URL：直接原地更新且更新 rev_host
+    await service.mutate(
+      {
+        action: 'update',
+        id: plain.id,
+        expectedUrl: plain.url,
+        title: 'Plain Updated',
+        url: 'https://plain2.ff.test/edited'
+      },
+      CALLER,
+      new AbortController().signal
+    )
+
+    // 3. 按域名 shared.ff.test 删除历史：书签行 id=2 仅清零历史不删行，纯历史行 id=3 物理删除
+    const delDomain = await service.mutate(
+      { action: 'deleteByDomain', browser: 'firefox', hostname: 'shared.ff.test' },
+      CALLER,
+      new AbortController().signal
+    )
+    assert.equal(delDomain.affectedCount, 2)
+
+    const verify = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      // 书签 10、11 所指向的 moz_places 行必须完好存在且 URL 未被篡改
+      const p1 = verify.prepare('SELECT url, foreign_count, visit_count, last_visit_date FROM moz_places WHERE id = 1').get() as {
+        url: string; foreign_count: number; visit_count: number; last_visit_date: number | null
+      }
+      assert.equal(p1.url, 'https://shared.ff.test/bookmarked-1')
+      assert.equal(p1.foreign_count, 1)
+      assert.equal(p1.visit_count, 0)
+      assert.equal(p1.last_visit_date, null)
+
+      const p2 = verify.prepare('SELECT url, foreign_count, visit_count, last_visit_date FROM moz_places WHERE id = 2').get() as {
+        url: string; foreign_count: number; visit_count: number; last_visit_date: number | null
+      }
+      assert.equal(p2.url, 'https://shared.ff.test/bookmarked-2')
+      assert.equal(p2.foreign_count, 1)
+      assert.equal(p2.visit_count, 0)
+      assert.equal(p2.last_visit_date, null)
+
+      // 纯历史行 id=3 必须已物理删除
+      assert.equal(verify.prepare('SELECT id FROM moz_places WHERE id = 3').get(), undefined)
+
+      // 迁移生成的新行应承接原 visit(id=100)
+      const migrated = verify.prepare('SELECT id, title, foreign_count FROM moz_places WHERE url = ?').get('https://migrated.ff.test/new-url') as {
+        id: number; title: string; foreign_count: number
+      }
+      assert.ok(migrated)
+      assert.equal(migrated.title, 'Migrated History')
+      assert.equal(migrated.foreign_count, 0)
+      const migratedVisit = verify.prepare('SELECT place_id FROM moz_historyvisits WHERE id = 100').get() as { place_id: number }
+      assert.equal(migratedVisit.place_id, migrated.id)
+
+      // 原地更新的纯历史行 id=4 应已更新 rev_host
+      const p4 = verify.prepare('SELECT url, title, rev_host FROM moz_places WHERE id = 4').get() as {
+        url: string; title: string; rev_host: string
+      }
+      assert.equal(p4.url, 'https://plain2.ff.test/edited')
+      assert.equal(p4.title, 'Plain Updated')
+      assert.equal(p4.rev_host, 'tset.ff.2nialp.')
+    } finally {
+      verify.close()
+    }
+  } finally {
+    await service.stop()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Safari History.db 真实写回（update/delete/URL 冲突）与非法写回参数拒绝', async () => {
+  for (const bad of [
+    null,
+    {},
+    { action: 'truncate' },
+    { action: 'delete', id: 'chrome:short:1', expectedUrl: 'https://a.com' },
+    { action: 'update', id: 'safari:0123456789abcdef:1', expectedUrl: 'https://a.com', title: 'ok', url: 'javascript:alert(1)' },
+    { action: 'deleteByDomain', browser: 'safari', hostname: 'bad host' }
+  ]) {
+    assert.throws(() => validateBrowserHistoryMutate(bad))
+  }
+
+  const root = makeTempRoot('ztools-hist-safari-mutate-')
+  const tempDir = path.join(root, 'tmp')
+  const home = path.join(root, 'home')
+  const safariDir = path.join(home, 'Library', 'Safari')
+  fs.mkdirSync(safariDir, { recursive: true })
+  fs.mkdirSync(tempDir, { recursive: true })
+
+  const nowMs = Date.UTC(2026, 4, 20, 12, 0, 0)
+  const dbPath = path.join(safariDir, 'History.db')
+  const db = new DatabaseSync(dbPath)
+  db.exec(`
+    CREATE TABLE history_items (id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, visit_count INTEGER);
+    CREATE TABLE history_visits (id INTEGER PRIMARY KEY, history_item INTEGER NOT NULL REFERENCES history_items(id), title TEXT, visit_time REAL);
+  `)
+  db.prepare('INSERT INTO history_items VALUES (?, ?, ?)').run(10, 'https://webkit.org/a', 2)
+  db.prepare('INSERT INTO history_items VALUES (?, ?, ?)').run(11, 'https://webkit.org/b', 1)
+  db.prepare('INSERT INTO history_visits VALUES (?, ?, ?, ?)').run(1, 10, 'WebKit A', unixMsToSafariSec(nowMs - 1000))
+  db.prepare('INSERT INTO history_visits VALUES (?, ?, ?, ?)').run(2, 11, 'WebKit B', unixMsToSafariSec(nowMs - 2000))
+  db.close()
+
+  const service = new BrowserHistoryService({
+    environment: { platform: 'darwin', home, localAppData: home, appData: home, tempDir },
+    now: () => nowMs,
+    processChecker: () => false
+  })
+
+  try {
+    const initial = await service.query({ browser: 'safari', timeRange: 'all' }, CALLER, new AbortController().signal)
+    const itemA = initial.items.find((i) => i.url === 'https://webkit.org/a')!
+    const itemB = initial.items.find((i) => i.url === 'https://webkit.org/b')!
+
+    // 重复 URL 冲突
+    await assert.rejects(
+      service.mutate(
+        { action: 'update', id: itemA.id, expectedUrl: itemA.url, title: 'Dup', url: itemB.url },
+        CALLER,
+        new AbortController().signal
+      ),
+      (err: unknown) =>
+        (err as { details?: { hostCode?: string } }).details?.hostCode === 'HISTORY_URL_CONFLICT'
+    )
+
+    // 正常 update
+    await service.mutate(
+      { action: 'update', id: itemA.id, expectedUrl: itemA.url, title: 'WebKit A New', url: 'https://webkit.org/a2' },
+      CALLER,
+      new AbortController().signal
+    )
+
+    // 正常 delete
+    await service.mutate(
+      { action: 'delete', id: itemB.id, expectedUrl: itemB.url },
+      CALLER,
+      new AbortController().signal
+    )
+
+    const after = await service.query({ browser: 'safari', timeRange: 'all' }, CALLER, new AbortController().signal)
+    assert.equal(after.items.length, 1)
+    assert.equal(after.items[0]!.url, 'https://webkit.org/a2')
+    assert.equal(after.items[0]!.title, 'WebKit A New')
+
+    const verify = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      assert.equal((verify.prepare('SELECT COUNT(*) AS c FROM history_visits WHERE history_item = 11').get() as { c: number }).c, 0)
+    } finally {
+      verify.close()
+    }
+  } finally {
+    await service.stop()
+    fs.rmSync(root, { recursive: true, force: true })
   }
 })

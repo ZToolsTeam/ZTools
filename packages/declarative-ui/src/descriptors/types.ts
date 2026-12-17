@@ -358,6 +358,10 @@ export interface ListProps extends BaseProps {
   onSearchTextChange?: (text: string) => void;
   navigationTitle?: string;
   isShowingDetail?: boolean;
+  /** 分组排列模式：默认 "list"（纵向分组列表）；"cards" 将每个 List.Section 渲染为独立卡片网格（仅单栏全宽模式生效） */
+  sectionLayout?: "list" | "cards";
+  /** 卡片模式下的单卡默认可见条数（默认 10 条，超出条数可在卡片内部滚动查看）；仅 sectionLayout="cards" 生效 */
+  sectionCardVisibleItems?: number;
   selectedItemId?: string;
   onSelectionChange?: (id: string | null) => void;
   onSectionReorder?: (fromSectionId: string, toSectionId: string, position: "before" | "after") => void;

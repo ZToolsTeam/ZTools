@@ -1204,16 +1204,20 @@ export class SystemRegistryHostPluginHandler {
       normalizedAction === 'volumedown'
     ) {
       if (process.platform === 'win32') {
-        const keyChar =
-          normalizedAction === 'volumeup' ? 175 : normalizedAction === 'volumedown' ? 174 : 173
-        // $ErrorActionPreference = 'Stop'：创建 COM 对象或发送按键失败时不再继续输出 OK
+        // 使用 user32.dll 原生 keybd_event 发送硬件媒体虚拟键码（VK_VOLUME_MUTE=0xAD / VK_VOLUME_DOWN=0xAE / VK_VOLUME_UP=0xAF），
+        // 避免 WScript.Shell.SendKeys([char]...) 在中文输入法（如搜狗拼音）下向当前聚焦搜索框注入 '?' 等乱码字符。
+        const vk =
+          normalizedAction === 'volumeup' ? 0xaf : normalizedAction === 'volumedown' ? 0xae : 0xad
+        const psScript = [
+          `$ErrorActionPreference = 'Stop'`,
+          `Add-Type -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);' -Name ZToolsVolumeKey -Namespace Win32`,
+          `[Win32.ZToolsVolumeKey]::keybd_event(${vk}, 0, 1, [UIntPtr]::Zero)`,
+          `[Win32.ZToolsVolumeKey]::keybd_event(${vk}, 0, 3, [UIntPtr]::Zero)`,
+          `Write-Output 'OK'`
+        ].join('; ')
         let out: string
         try {
-          out = await this.#sys.runPowerShell(
-            `$ErrorActionPreference = 'Stop'; $wsh = New-Object -ComObject WScript.Shell; $wsh.SendKeys([char]${keyChar}); Write-Output 'OK'`,
-            5_000,
-            signal
-          )
+          out = await this.#sys.runPowerShell(psScript, 5_000, signal)
         } catch (err) {
           return { action: rawAction, ...SystemRegistryHostPluginHandler.#psFailure(err, 'ACTION_FAILED', t('hostPlugin.sys.tools.volumeKeyFailed')) }
         }

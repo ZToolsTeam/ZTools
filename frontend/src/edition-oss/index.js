@@ -115,6 +115,17 @@ export const pluginRatings = Object.freeze({
 })
 
 /**
+ * 插件统计汇总：开源版不连官方后台，汇总始终为空、不发请求
+ * - summaries：{ [pluginId]: { downloads, users } }
+ * - loadAll()：空操作返回 null
+ */
+export const pluginStats = Object.freeze({
+  enabled: false,
+  summaries: Object.freeze({}),
+  loadAll: async () => null
+})
+
+/**
  * 云同步：开源版不提供，全部为空操作，公共代码可直接调用
  * - pullFavorites(pluginsStore)：拉取云端收藏覆盖本地
  * - pullHomeLayout(ctx)：「我的」页面拉取云端固定与排序

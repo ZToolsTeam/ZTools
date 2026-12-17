@@ -10,9 +10,10 @@ import { build as buildPlist } from 'plist'
 import { BrowserBookmarksService, parseUnreadableWarnings, unreadableSourcesError } from '../../src/main/services/browser-bookmarks-service.js'
 import { toLocalizedPublicError } from '../../src/main/ipc/error-localizer.js'
 import { scanBrowserBookmarks, readBookmarkSource } from '../../src/main/services/bookmark-reader.js'
+import { computeChromiumBookmarksChecksum } from '../../src/main/services/bookmark-writer.js'
 import { discoverBookmarks, errorMessage, type BookmarkEnvironment } from '../../src/main/services/bookmark-discovery.js'
 import { parseBookmarkTree, type BookmarkSource } from '../../src/main/services/bookmark-parser.js'
-import { validateBookmarkRequest, validateBookmarkScan } from '../../src/contracts/browser-bookmarks.js'
+import { validateBookmarkMutateRequest, validateBookmarkRequest, validateBookmarkScan } from '../../src/contracts/browser-bookmarks.js'
 import { validateMethodParams } from '../../src/contracts/method-params.js'
 import { canCall } from '../../src/contracts/capabilities.js'
 import { toPublicError } from '../../src/contracts/errors.js'
@@ -139,7 +140,7 @@ test('Windows路径、Firefox profiles.ini自定义配置和同文件去重', ()
 test('损坏、无权限与超大来源显式告警；不存在/合法空库才返回空结果', () => {
   const f = fixture()
   try {
-    assert.deepEqual(scanBrowserBookmarks(f.env), { success: true, bookmarks: [], warnings: [], sourcesRead: 0 })
+    assert.deepEqual(scanBrowserBookmarks(f.env), { success: true, bookmarks: [], warnings: [], sourcesRead: 0, availableSources: [] })
     const file = put(chrome(f.env), '{broken'), valid = put(chrome(f.env, 'Profile 1'), JSON.stringify(tree(0)))
     let result = scanBrowserBookmarks(f.env)
     assert.equal(result.sourcesRead, 1); assert.equal(result.warnings.length, 1); assert.equal(result.bookmarks.length, 0)
@@ -267,4 +268,381 @@ test('worker 整体失败文本拆回逐个来源原因：原因内含分号不�
   assert.equal(parseUnreadableWarnings('Bookmark reader worker exited unexpectedly'), null)
   assert.equal(parseUnreadableWarnings('Failed to read any browser bookmarks: '), null)
   assert.equal(parseUnreadableWarnings(''), null)
+})
+
+test('computeChromiumBookmarksChecksum 严格符合 Chromium MD5 算法（含中文 UTF-16LE 与三根顺序）', () => {
+  const roots = {
+    bookmark_bar: {
+      id: '1',
+      name: '书签栏',
+      type: 'folder',
+      children: [
+        { id: '10', name: 'ZTools 官网', type: 'url', url: 'https://ztools.dev/' }
+      ]
+    },
+    other: {
+      id: '2',
+      name: 'Other bookmarks',
+      type: 'folder',
+      children: []
+    },
+    synced: {
+      id: '3',
+      name: 'Mobile bookmarks',
+      type: 'folder',
+      children: [
+        { id: '11', name: 'Docs', type: 'url', url: 'https://docs.ztools.dev' }
+      ]
+    }
+  }
+  const expected = createHash('md5')
+    .update(Buffer.from('1', 'ascii'))
+    .update(Buffer.from('书签栏', 'utf16le'))
+    .update(Buffer.from('folder', 'ascii'))
+    .update(Buffer.from('10', 'ascii'))
+    .update(Buffer.from('ZTools 官网', 'utf16le'))
+    .update(Buffer.from('url', 'ascii'))
+    .update(Buffer.from('https://ztools.dev/', 'ascii'))
+    .update(Buffer.from('2', 'ascii'))
+    .update(Buffer.from('Other bookmarks', 'utf16le'))
+    .update(Buffer.from('folder', 'ascii'))
+    .update(Buffer.from('3', 'ascii'))
+    .update(Buffer.from('Mobile bookmarks', 'utf16le'))
+    .update(Buffer.from('folder', 'ascii'))
+    .update(Buffer.from('11', 'ascii'))
+    .update(Buffer.from('Docs', 'utf16le'))
+    .update(Buffer.from('url', 'ascii'))
+    .update(Buffer.from('https://docs.ztools.dev', 'ascii'))
+    .digest('hex')
+  assert.equal(computeChromiumBookmarksChecksum(roots), expected)
+})
+
+test('Chromium JSON 真实写回：create/update/delete、重算 checksum、nodeKey/availableSources 与 CAS/进程护栏', async () => {
+  const f = fixture('win32')
+  const file = put(
+    chrome(f.env, 'Default'),
+    JSON.stringify({
+      checksum: 'stale',
+      roots: {
+        bookmark_bar: {
+          children: [
+            {
+              date_added: '13374374400000000',
+              guid: '11111111-1111-4111-8111-111111111111',
+              id: '5',
+              name: '旧标题',
+              type: 'url',
+              url: 'https://old.example.com/'
+            }
+          ],
+          date_added: '13374374400000000',
+          date_modified: '13374374400000000',
+          guid: '00000000-0000-4000-8000-000000000001',
+          id: '1',
+          name: '书签栏',
+          type: 'folder'
+        },
+        other: { children: [], id: '2', name: '其他书签', type: 'folder' },
+        synced: { children: [], id: '3', name: '移动设备书签', type: 'folder' }
+      },
+      version: 1
+    })
+  )
+
+  let browserRunning = false
+  const service = new BrowserBookmarksService(f.env, 15000, () => browserRunning)
+
+  try {
+    // 1. 扫描验证 availableSources 与 nodeKey
+    const initial = await service.scan({ operationId: 'init_1' }, caller, signal())
+    assert.deepEqual(initial.availableSources, [
+      { browser: 'chrome', browserLabel: 'Chrome', profile: 'Default' }
+    ])
+    assert.equal(initial.bookmarks.length, 1)
+    assert.equal(initial.bookmarks[0]!.nodeKey, '11111111-1111-4111-8111-111111111111')
+
+    // 2. 浏览器运行中拦截写回且文件零改动
+    browserRunning = true
+    const beforeBlocked = digest(file)
+    await assert.rejects(
+      service.mutate(
+        {
+          action: 'create',
+          browser: 'chrome',
+          profile: 'Default',
+          title: '被拦截的书签',
+          url: 'https://blocked.example.com/'
+        },
+        caller,
+        signal()
+      ),
+      (err: unknown) =>
+        (err as { code?: string; details?: { hostCode?: string } }).code === 'DATABASE_LOCKED' &&
+        (err as { details?: { hostCode?: string } }).details?.hostCode === 'BROWSER_RUNNING'
+    )
+    assert.equal(digest(file), beforeBlocked)
+    browserRunning = false
+
+    // 3. create 新书签：id=6、guid 存在、checksum 精确重算
+    const createdRes = await service.mutate(
+      {
+        action: 'create',
+        browser: 'chrome',
+        profile: 'Default',
+        title: '新增文档',
+        url: 'https://docs.ztools.dev/new'
+      },
+      caller,
+      signal()
+    )
+    assert.equal(createdRes.success, true)
+    assert.equal(createdRes.action, 'create')
+    assert.equal(createdRes.affectedBrowser, 'chrome')
+    assert.equal(createdRes.affectedProfile, 'Default')
+    assert.ok(createdRes.bookmark?.nodeKey)
+    assert.equal(createdRes.bookmark?.title, '新增文档')
+
+    const afterCreateJson = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+      checksum: string
+      roots: Record<string, unknown> & {
+        bookmark_bar: { children: Array<Record<string, unknown>>; date_modified: string }
+      }
+    }
+    assert.equal(afterCreateJson.roots.bookmark_bar.children.length, 2)
+    assert.equal(afterCreateJson.roots.bookmark_bar.children[1]!.id, '6')
+    assert.match(String(afterCreateJson.roots.bookmark_bar.children[1]!.guid), /^[0-9a-f-]{36}$/i)
+    assert.equal(
+      afterCreateJson.checksum,
+      computeChromiumBookmarksChecksum(afterCreateJson.roots)
+    )
+
+    // 4. CAS 校验失败（expectedUrl 不一致）必须抛 BOOKMARK_CONFLICT 且不改盘
+    const beforeConflict = digest(file)
+    await assert.rejects(
+      service.mutate(
+        {
+          action: 'update',
+          id: initial.bookmarks[0]!.id,
+          nodeKey: initial.bookmarks[0]!.nodeKey,
+          expectedUrl: 'https://mismatch.example.com/',
+          title: '不应生效',
+          url: 'https://new.example.com/'
+        },
+        caller,
+        signal()
+      ),
+      (err: unknown) =>
+        (err as { details?: { hostCode?: string } }).details?.hostCode === 'BOOKMARK_CONFLICT'
+    )
+    assert.equal(digest(file), beforeConflict)
+
+    // 5. update 正常更新并重算 checksum
+    const updatedRes = await service.mutate(
+      {
+        action: 'update',
+        id: initial.bookmarks[0]!.id,
+        nodeKey: initial.bookmarks[0]!.nodeKey,
+        expectedUrl: 'https://old.example.com/',
+        title: '新标题',
+        url: 'https://updated.example.com/path'
+      },
+      caller,
+      signal()
+    )
+    assert.equal(updatedRes.bookmark?.title, '新标题')
+    assert.equal(updatedRes.bookmark?.url, 'https://updated.example.com/path')
+
+    const afterUpdateJson = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+      checksum: string
+      roots: Record<string, unknown>
+    }
+    assert.equal(
+      afterUpdateJson.checksum,
+      computeChromiumBookmarksChecksum(afterUpdateJson.roots)
+    )
+
+    // 6. delete 删除第二条（刚创建的书签）并校验残留结果
+    const deletedRes = await service.mutate(
+      {
+        action: 'delete',
+        id: createdRes.bookmark!.id,
+        nodeKey: createdRes.bookmark!.nodeKey,
+        expectedUrl: 'https://docs.ztools.dev/new'
+      },
+      caller,
+      signal()
+    )
+    assert.equal(deletedRes.action, 'delete')
+    const rescanned = scanBrowserBookmarks(f.env)
+    assert.equal(rescanned.bookmarks.length, 1)
+    assert.equal(rescanned.bookmarks[0]!.url, 'https://updated.example.com/path')
+  } finally {
+    await service.stop()
+    f.close()
+  }
+})
+
+test('Firefox places.sqlite 真实写回：create/update（复用与新建 moz_places）/delete 与 position/foreign_count 维护', async () => {
+  const f = fixture('win32')
+  const file = path.join(f.env.appData, 'Mozilla', 'Firefox', 'Profiles', 'work.default', 'places.sqlite')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const initDb = new DatabaseSync(file)
+  initDb.exec(`
+    CREATE TABLE moz_places (
+      id INTEGER PRIMARY KEY,
+      url TEXT NOT NULL,
+      title TEXT,
+      rev_host TEXT,
+      visit_count INTEGER DEFAULT 0,
+      hidden INTEGER DEFAULT 0,
+      typed INTEGER DEFAULT 0,
+      frecency INTEGER DEFAULT -1,
+      guid TEXT,
+      foreign_count INTEGER DEFAULT 0,
+      url_hash INTEGER DEFAULT 0
+    );
+    CREATE TABLE moz_bookmarks (
+      id INTEGER PRIMARY KEY,
+      type INTEGER NOT NULL,
+      fk INTEGER,
+      parent INTEGER NOT NULL,
+      position INTEGER DEFAULT 0,
+      title TEXT,
+      dateAdded INTEGER,
+      lastModified INTEGER,
+      guid TEXT,
+      syncStatus INTEGER DEFAULT 1,
+      syncChangeCounter INTEGER DEFAULT 1
+    );
+    INSERT INTO moz_bookmarks(id, type, fk, parent, position, title, dateAdded, lastModified, guid)
+    VALUES
+      (1, 2, NULL, 0, 0, '', 1730000000000000, 1730000000000000, 'root________'),
+      (2, 2, NULL, 1, 0, '书签菜单', 1730000000000000, 1730000000000000, 'menu________'),
+      (3, 2, NULL, 1, 1, '书签工具栏', 1730000000000000, 1730000000000000, 'toolbar_____');
+    INSERT INTO moz_places(id, url, title, rev_host, guid, foreign_count)
+    VALUES
+      (10, 'https://first.example.org/', 'First', 'gro.elpmaxe.tsrif.', 'aaaaaaaaaaaa', 1),
+      (11, 'https://shared.example.org/', 'Shared', 'gro.elpmaxe.derahs.', 'bbbbbbbbbbbb', 1);
+    INSERT INTO moz_bookmarks(id, type, fk, parent, position, title, dateAdded, lastModified, guid, syncChangeCounter)
+    VALUES
+      (20, 1, 10, 3, 0, '第一条', 1730000000000000, 1730000000000000, 'bm0000000001', 1),
+      (21, 1, 11, 3, 1, '第二条', 1730000000000000, 1730000000000000, 'bm0000000002', 1);
+  `)
+  initDb.close()
+
+  const service = new BrowserBookmarksService(f.env, 15000, () => false)
+  try {
+    const scan1 = scanBrowserBookmarks(f.env)
+    assert.equal(scan1.bookmarks.length, 2)
+    assert.equal(scan1.bookmarks[0]!.nodeKey, '20')
+
+    // 1. create：插入 toolbar_____ 末尾 position = 2，写入 rev_host/guid/foreign_count=1
+    const created = await service.mutate(
+      {
+        action: 'create',
+        browser: 'firefox',
+        profile: 'work.default',
+        title: '新建火狐书签',
+        url: 'https://new.firefox.test/docs'
+      },
+      caller,
+      signal()
+    )
+    assert.equal(created.bookmark?.title, '新建火狐书签')
+    assert.equal(created.bookmark?.folderBreadcrumb, '书签工具栏')
+
+    // 2. update：把第 1 条改向已存在的 https://shared.example.org/（应复用 place id=11，11.foreign_count 变为 2，10.foreign_count 变为 0）
+    const updated = await service.mutate(
+      {
+        action: 'update',
+        id: scan1.bookmarks[0]!.id,
+        nodeKey: scan1.bookmarks[0]!.nodeKey,
+        expectedUrl: 'https://first.example.org/',
+        title: '改向共享地址',
+        url: 'https://shared.example.org/'
+      },
+      caller,
+      signal()
+    )
+    assert.equal(updated.bookmark?.url, 'https://shared.example.org/')
+
+    // 3. delete：删掉 position=0 的第 1 条（id=20），同目录兄弟 position 应自动前移，且 place id=11 的 foreign_count 减回 1
+    await service.mutate(
+      {
+        action: 'delete',
+        id: updated.bookmark!.id,
+        nodeKey: updated.bookmark!.nodeKey,
+        expectedUrl: 'https://shared.example.org/'
+      },
+      caller,
+      signal()
+    )
+
+    const checkDb = new DatabaseSync(file, { readOnly: true })
+    try {
+      const places = checkDb.prepare('SELECT id, url, rev_host, foreign_count, guid FROM moz_places ORDER BY id').all() as Array<{
+        id: number; url: string; rev_host: string; foreign_count: number; guid: string
+      }>
+      const p10 = places.find((p) => p.id === 10)!
+      const p11 = places.find((p) => p.id === 11)!
+      const pNew = places.find((p) => p.url === 'https://new.firefox.test/docs')!
+      assert.equal(p10.foreign_count, 0)
+      assert.equal(p11.foreign_count, 1)
+      assert.equal(pNew.foreign_count, 1)
+      assert.equal(pNew.rev_host, 'tset.xoferif.wen.')
+      assert.equal(pNew.guid.length, 12)
+
+      const remaining = checkDb
+        .prepare('SELECT id, position, title FROM moz_bookmarks WHERE parent = 3 ORDER BY position')
+        .all() as Array<{ id: number; position: number; title: string }>
+      assert.equal(remaining.length, 2)
+      assert.equal(remaining[0]!.id, 21)
+      assert.equal(remaining[0]!.position, 0)
+      assert.equal(remaining[1]!.title, '新建火狐书签')
+      assert.equal(remaining[1]!.position, 1)
+    } finally {
+      checkDb.close()
+    }
+  } finally {
+    await service.stop()
+    f.close()
+  }
+})
+
+test('书签写回参数校验与异常路径：非法协议、未知字段、不存在来源均被安全拒绝', async () => {
+  for (const bad of [
+    null,
+    {},
+    { action: 'drop' },
+    { action: 'create', browser: 'chrome', profile: 'Default', title: 'x', url: 'javascript:alert(1)' },
+    { action: 'create', browser: 'chrome', profile: 'Default', title: '', url: 'https://a.com' },
+    { action: 'create', browser: 'chrome', profile: 'Default', title: 'x', url: 'https://a.com', file: '/etc/passwd' },
+    { action: 'delete', id: 'bad-id', expectedUrl: 'https://a.com' }
+  ]) {
+    assert.throws(() => validateBookmarkMutateRequest(bad))
+  }
+
+  const f = fixture('win32')
+  const service = new BrowserBookmarksService(f.env, 15000, () => false)
+  try {
+    await assert.rejects(
+      service.mutate(
+        {
+          action: 'create',
+          browser: 'chrome',
+          profile: 'NonExistent',
+          title: '不存在',
+          url: 'https://example.com/'
+        },
+        caller,
+        signal()
+      ),
+      (err: unknown) =>
+        (err as { code?: string; details?: { hostCode?: string } }).code === 'FILE_NOT_FOUND' &&
+        (err as { details?: { hostCode?: string } }).details?.hostCode === 'BOOKMARK_SOURCE_NOT_FOUND'
+    )
+  } finally {
+    await service.stop()
+    f.close()
+  }
 })

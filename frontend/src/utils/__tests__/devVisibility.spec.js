@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import {
   isDevAllowedDraftPlugin,
@@ -102,5 +102,102 @@ describe('dev 模式草稿/下架插件可见性、本地覆盖标记与访问�
         platforms: ['linux']
       })
     ).toBe(true)
+  })
+
+  it('研发/测试态客户端（window.ztools.sys.isDev() === true）市场全部显示，正式态（false）市场隐藏已下架与草稿', async () => {
+    const prevZtools = globalThis.window?.ztools
+    const restoreZtools = () => {
+      if (globalThis.window) {
+        if (prevZtools === undefined) delete globalThis.window.ztools
+        else globalThis.window.ztools = prevZtools
+      }
+    }
+
+    const catalogFixtures = [
+      { id: 'normal-tool', name: '普通工具', category: '开发工具', categoryId: 'developer', author: 'CommunityDev' },
+      { id: 'revoked-tool', name: '已下架工具', category: '开发工具', categoryId: 'developer', author: 'CommunityDev', revoked: true },
+      { id: 'ai-video', name: '草稿官方插件', category: '开发工具', categoryId: 'developer', author: 'ZTools Team', draft: true }
+    ]
+
+    try {
+      // 1. 正式打包态：isDev() === false → 市场列表、分类概览、来源计数与分类计数均隐藏已下架和草稿
+      globalThis.window.ztools = { ...(prevZtools || {}), sys: { isDev: vi.fn().mockResolvedValue(false) } }
+      setActivePinia(createPinia())
+      const prodStore = usePluginsStore()
+      const prodManager = prodStore._getCatalogManager()
+      prodManager.fetchRemote = vi.fn().mockResolvedValue({ list: catalogFixtures })
+      prodManager.hasCustomFetchRemote = true
+      prodManager.getOfficialList = () => []
+
+      const prodList = await prodStore.loadWithCache({ category: 'developer', pageSize: 20 })
+      const prodOverview = await prodStore.loadCategoryOverview([{ id: 'developer', name: '开发工具' }], 8)
+      const prodCounts = await prodStore.countPluginsBySource({ category: 'developer' })
+
+      expect(prodStore.isDevMarketMode).toBe(false)
+      expect(prodList.list.map((p) => p.pluginId)).toEqual(['normal-tool'])
+      expect(prodOverview.groups[0].plugins.map((p) => p.pluginId)).toEqual(['normal-tool'])
+      expect(prodCounts).toEqual({ all: 1, official: 0, community: 1 })
+      expect(prodStore.categoryCounts.developer).toBe(1)
+
+      // 2. 研发/测试态：isDev() === true → 市场列表、分类概览、来源计数与分类计数全部显示（含已下架与草稿）
+      globalThis.window.ztools = { ...(prevZtools || {}), sys: { isDev: vi.fn().mockResolvedValue(true) } }
+      setActivePinia(createPinia())
+      const devStore = usePluginsStore()
+      const devManager = devStore._getCatalogManager()
+      devManager.fetchRemote = vi.fn().mockResolvedValue({ list: catalogFixtures })
+      devManager.hasCustomFetchRemote = true
+      devManager.getOfficialList = () => []
+
+      const devList = await devStore.loadWithCache({ category: 'developer', pageSize: 20 })
+      const devOverview = await devStore.loadCategoryOverview([{ id: 'developer', name: '开发工具' }], 8)
+      const devCounts = await devStore.countPluginsBySource({ category: 'developer' })
+
+      expect(devStore.isDevMarketMode).toBe(true)
+      expect(devList.list.map((p) => p.pluginId)).toEqual(['ai-video', 'normal-tool', 'revoked-tool'])
+      expect(devOverview.groups[0].plugins.map((p) => p.pluginId)).toEqual(['ai-video', 'normal-tool', 'revoked-tool'])
+      expect(devCounts).toEqual({ all: 3, official: 1, community: 2 })
+      expect(devStore.categoryCounts.developer).toBe(3)
+
+      // 3. 破坏性回归断言：研发态仍坚决排除旧示例数据；正式态外部传 includeHidden: true 不可绕过
+      expect(isPluginVisible({ pluginId: 'google-translate', isDeclarative: true, version: '1.0.0' }, { allowUnreleased: true })).toBe(false)
+      expect(isPluginVisible({ pluginId: 'dictionary', isDeclarative: true, version: '1.0.0' }, { allowUnreleased: true })).toBe(false)
+      const spoofedProd = await prodStore.loadWithCache({ category: 'developer', includeHidden: true, pageSize: 20 })
+      expect(spoofedProd.list.map((p) => p.pluginId)).toEqual(['normal-tool'])
+
+      // 4. 飞行中切换模式（正式态请求未返时切到研发态）：严禁复用旧模式结果污染研发态缓存
+      globalThis.window.ztools = { ...(prevZtools || {}), sys: { isDev: vi.fn().mockResolvedValue(false) } }
+      setActivePinia(createPinia())
+      const raceStore = usePluginsStore()
+      let resolveFirstFetch
+      let markFirstFetchStarted
+      const firstFetchStarted = new Promise((resolve) => {
+        markFirstFetchStarted = resolve
+      })
+      let fetchCount = 0
+      const raceManager = raceStore._getCatalogManager()
+      raceManager.hasCustomFetchRemote = true
+      raceManager.getOfficialList = () => []
+      raceManager.fetchRemote = vi.fn(() => {
+        fetchCount += 1
+        if (fetchCount === 1) {
+          markFirstFetchStarted()
+          return new Promise((resolve) => {
+            resolveFirstFetch = () => resolve({ list: catalogFixtures })
+          })
+        }
+        return Promise.resolve({ list: catalogFixtures })
+      })
+
+      const firstPromise = raceStore.loadWithCache({ category: 'developer', pageSize: 20 })
+      await firstFetchStarted
+      raceStore.devAllowRevoked = true
+      const secondPromise = raceStore.loadWithCache({ category: 'developer', pageSize: 20 })
+      resolveFirstFetch()
+      const [, secondRes] = await Promise.all([firstPromise, secondPromise])
+      expect(secondRes.list.map((p) => p.pluginId)).toEqual(['ai-video', 'normal-tool', 'revoked-tool'])
+      expect(fetchCount).toBe(2)
+    } finally {
+      restoreZtools()
+    }
   })
 })

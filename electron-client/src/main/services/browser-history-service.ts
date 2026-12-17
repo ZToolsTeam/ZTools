@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -6,8 +6,11 @@ import { DatabaseSync } from 'node:sqlite'
 import {
   MAX_HISTORY_LIMIT,
   validateBrowserHistoryCancel,
+  validateBrowserHistoryMutate,
   validateBrowserHistoryQuery,
   type BrowserHistoryEntry,
+  type BrowserHistoryMutateRequest,
+  type BrowserHistoryMutateResult,
   type BrowserHistoryPermissionWarning,
   type BrowserHistoryQueryResult,
   type BrowserHistoryWarningCode,
@@ -17,6 +20,13 @@ import {
 } from '../../contracts/browser-history.js'
 import type { CallerIdentity } from '../../contracts/capabilities.js'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
+import { t } from '../i18n/index.js'
+import {
+  assertBrowserNotRunning,
+  isSqliteLockError,
+  withWritableSqliteTransaction,
+  type BrowserProcessChecker
+} from './browser-process-guard.js'
 
 /** 浏览器历史发现所需的系统路径环境（支持测试注入隔离环境） */
 export interface BrowserHistoryEnvironment {
@@ -41,6 +51,7 @@ export interface BrowserHistoryServiceOptions {
   readonly maxConcurrentJobs?: number
   readonly maxDatabaseBytes?: number
   readonly perSourceRowLimit?: number
+  readonly processChecker?: BrowserProcessChecker
 }
 
 /** WebKit 纪元（1601-01-01）与 Unix 纪元（1970-01-01）之差（毫秒） */
@@ -606,9 +617,528 @@ function ownerKey(caller: CallerIdentity): string {
   ])
 }
 
+function historySourceHash(file: string): string {
+  return createHash('sha256').update(file).digest('hex').slice(0, 16)
+}
+
+function createHistorySourceNotFoundError(browser: string): ZToolsError {
+  return new ZToolsError(
+    errorCodes.fileNotFound,
+    t('browserHistory.error.sourceNotFound', { browser }),
+    {
+      hostCode: 'HISTORY_SOURCE_NOT_FOUND',
+      i18nKey: 'browserHistory.error.sourceNotFound',
+      i18nParams: { browser },
+      public: { hostCode: 'HISTORY_SOURCE_NOT_FOUND', browser }
+    }
+  )
+}
+
+function createHistoryNotFoundError(): ZToolsError {
+  return new ZToolsError(
+    errorCodes.databaseKeyNotFound,
+    t('browserHistory.error.notFound'),
+    {
+      hostCode: 'HISTORY_NOT_FOUND',
+      i18nKey: 'browserHistory.error.notFound',
+      public: { hostCode: 'HISTORY_NOT_FOUND' }
+    }
+  )
+}
+
+function createHistoryConflictError(): ZToolsError {
+  return new ZToolsError(
+    errorCodes.fileError,
+    t('browserHistory.error.conflict'),
+    {
+      hostCode: 'HISTORY_CONFLICT',
+      i18nKey: 'browserHistory.error.conflict',
+      public: { hostCode: 'HISTORY_CONFLICT' }
+    }
+  )
+}
+
+function createHistoryUrlConflictError(): ZToolsError {
+  return new ZToolsError(
+    errorCodes.fileAlreadyExists,
+    t('browserHistory.error.urlConflict'),
+    {
+      hostCode: 'HISTORY_URL_CONFLICT',
+      i18nKey: 'browserHistory.error.urlConflict',
+      public: { hostCode: 'HISTORY_URL_CONFLICT' }
+    }
+  )
+}
+
+function getSqliteTables(db: DatabaseSync): Set<string> {
+  const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()
+  const tables = new Set<string>()
+  for (const row of rows) {
+    if (typeof row.name === 'string') tables.add(row.name)
+  }
+  return tables
+}
+
+function getSqliteTableColumns(db: DatabaseSync, table: string): Set<string> {
+  const rows = db.prepare('SELECT name FROM pragma_table_info(?)').all(table)
+  const cols = new Set<string>()
+  for (const row of rows) {
+    if (typeof row.name === 'string') cols.add(row.name)
+  }
+  return cols
+}
+
+function parseHostnameLower(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string' || !rawUrl) return null
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    return parsed.hostname.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+function computeFirefoxRevHost(rawUrl: string): string {
+  const host = new URL(rawUrl).hostname.toLowerCase()
+  return `${host.split('').reverse().join('')}.`
+}
+
+function generateFirefoxGuid(): string {
+  return randomBytes(9).toString('base64url')
+}
+
+function parseHistoryRowId(rawId: string): {
+  browser: string
+  sourceHash: string
+  rowId: number
+} | null {
+  const firstColon = rawId.indexOf(':')
+  const secondColon = firstColon > 0 ? rawId.indexOf(':', firstColon + 1) : -1
+  if (firstColon <= 0 || secondColon <= firstColon + 1 || secondColon >= rawId.length - 1) {
+    return null
+  }
+  const browser = rawId.slice(0, firstColon)
+  const sourceHash = rawId.slice(firstColon + 1, secondColon)
+  const rowIdText = rawId.slice(secondColon + 1)
+  if (!/^\d+$/.test(rowIdText)) return null
+  const rowId = Number(rowIdText)
+  if (!Number.isSafeInteger(rowId) || rowId <= 0) return null
+  return { browser, sourceHash, rowId }
+}
+
+function deleteChromiumUrlRow(
+  db: DatabaseSync,
+  tables: Set<string>,
+  colsCache: Map<string, Set<string>>,
+  urlId: number
+): void {
+  const colsOf = (table: string): Set<string> => {
+    let cols = colsCache.get(table)
+    if (!cols) {
+      cols = tables.has(table) ? getSqliteTableColumns(db, table) : new Set<string>()
+      colsCache.set(table, cols)
+    }
+    return cols
+  }
+
+  const hasVisits = tables.has('visits') && colsOf('visits').has('url') && colsOf('visits').has('id')
+  if (hasVisits) {
+    if (tables.has('visit_source') && colsOf('visit_source').has('id')) {
+      db.prepare('DELETE FROM visit_source WHERE id IN (SELECT id FROM visits WHERE url = ?)').run(urlId)
+    }
+    if (tables.has('content_annotations') && colsOf('content_annotations').has('visit_id')) {
+      db.prepare('DELETE FROM content_annotations WHERE visit_id IN (SELECT id FROM visits WHERE url = ?)').run(urlId)
+    }
+    if (tables.has('context_annotations') && colsOf('context_annotations').has('visit_id')) {
+      db.prepare('DELETE FROM context_annotations WHERE visit_id IN (SELECT id FROM visits WHERE url = ?)').run(urlId)
+    }
+    db.prepare('DELETE FROM visits WHERE url = ?').run(urlId)
+  }
+
+  if (tables.has('keyword_search_terms') && colsOf('keyword_search_terms').has('url_id')) {
+    db.prepare('DELETE FROM keyword_search_terms WHERE url_id = ?').run(urlId)
+  }
+
+  if (tables.has('segments') && colsOf('segments').has('url_id')) {
+    if (
+      tables.has('segment_usage') &&
+      colsOf('segment_usage').has('segment_id') &&
+      colsOf('segments').has('id')
+    ) {
+      db.prepare('DELETE FROM segment_usage WHERE segment_id IN (SELECT id FROM segments WHERE url_id = ?)').run(urlId)
+    }
+    db.prepare('DELETE FROM segments WHERE url_id = ?').run(urlId)
+  }
+
+  db.prepare('DELETE FROM urls WHERE id = ?').run(urlId)
+}
+
+function isFirefoxPlaceReferencedByBookmark(
+  db: DatabaseSync,
+  tables: Set<string>,
+  foreignCount: number,
+  placeId: number
+): boolean {
+  if (foreignCount > 0) return true
+  if (tables.has('moz_bookmarks')) {
+    const bmCols = getSqliteTableColumns(db, 'moz_bookmarks')
+    if (bmCols.has('fk')) {
+      const ref = db.prepare('SELECT 1 AS hit FROM moz_bookmarks WHERE fk = ? LIMIT 1').get(placeId) as
+        | { hit?: unknown }
+        | undefined
+      if (ref) return true
+    }
+  }
+  return false
+}
+
+function clearFirefoxPlaceHistoryStats(
+  db: DatabaseSync,
+  placesCols: Set<string>,
+  placeId: number
+): void {
+  const updates: string[] = []
+  if (placesCols.has('visit_count')) updates.push('visit_count = 0')
+  if (placesCols.has('last_visit_date')) updates.push('last_visit_date = NULL')
+  if (updates.length > 0) {
+    db.prepare(`UPDATE moz_places SET ${updates.join(', ')} WHERE id = ?`).run(placeId)
+  }
+}
+
+function insertFirefoxHistoryPlace(
+  db: DatabaseSync,
+  placesCols: Set<string>,
+  url: string,
+  title: string,
+  visitCount: number,
+  lastVisitDate: bigint | number | null
+): number {
+  const cols: string[] = ['url']
+  const vals: Array<string | number | bigint | null> = [url]
+  const optionalPairs: Array<[string, string | number | bigint | null]> = [
+    ['title', title],
+    ['rev_host', computeFirefoxRevHost(url)],
+    ['visit_count', visitCount],
+    ['last_visit_date', lastVisitDate],
+    ['hidden', 0],
+    ['typed', 0],
+    ['frecency', -1],
+    ['guid', generateFirefoxGuid()],
+    ['foreign_count', 0],
+    ['url_hash', 0]
+  ]
+  for (const [col, val] of optionalPairs) {
+    if (placesCols.has(col)) {
+      cols.push(col)
+      vals.push(val)
+    }
+  }
+  const placeholders = cols.map(() => '?').join(', ')
+  const info = db
+    .prepare(`INSERT INTO moz_places (${cols.join(', ')}) VALUES (${placeholders})`)
+    .run(...vals)
+  return Number(info.lastInsertRowid)
+}
+
+function mutateSingleHistorySource(
+  source: BrowserHistorySource,
+  req: BrowserHistoryMutateRequest,
+  rowId: number,
+  baseTempDir: string
+): number {
+  return withWritableSqliteTransaction(
+    source.file,
+    source.browserLabel,
+    (db) => {
+      const tables = getSqliteTables(db)
+
+      if (source.format === 'chromium') {
+        const existing = db.prepare('SELECT id, url FROM urls WHERE id = ?').get(rowId) as
+          | { id?: unknown; url?: unknown }
+          | undefined
+        if (!existing) throw createHistoryNotFoundError()
+        const currentUrl = typeof existing.url === 'string' ? existing.url : ''
+        if (currentUrl !== req.expectedUrl) throw createHistoryConflictError()
+
+        if (req.action === 'delete') {
+          deleteChromiumUrlRow(db, tables, new Map(), rowId)
+          return 1
+        }
+
+        if (req.url! !== currentUrl) {
+          const dup = db
+            .prepare('SELECT id FROM urls WHERE url = ? AND id != ? LIMIT 1')
+            .get(req.url!, rowId) as { id?: unknown } | undefined
+          if (dup) throw createHistoryUrlConflictError()
+        }
+        db.prepare('UPDATE urls SET title = ?, url = ? WHERE id = ?').run(req.title!, req.url!, rowId)
+        return 1
+      }
+
+      if (source.format === 'firefox') {
+        const placesCols = getSqliteTableColumns(db, 'moz_places')
+        const selectExtras = [
+          placesCols.has('foreign_count') ? 'foreign_count' : '0 AS foreign_count',
+          placesCols.has('visit_count') ? 'visit_count' : '0 AS visit_count',
+          placesCols.has('last_visit_date') ? 'last_visit_date' : 'NULL AS last_visit_date'
+        ]
+        const stmt = db.prepare(
+          `SELECT id, url, ${selectExtras.join(', ')} FROM moz_places WHERE id = ?`
+        )
+        stmt.setReadBigInts(true)
+        const existing = stmt.get(BigInt(rowId)) as
+          | {
+              id?: unknown
+              url?: unknown
+              foreign_count?: unknown
+              visit_count?: unknown
+              last_visit_date?: unknown
+            }
+          | undefined
+        if (!existing) throw createHistoryNotFoundError()
+        const currentUrl = typeof existing.url === 'string' ? existing.url : ''
+        if (currentUrl !== req.expectedUrl) throw createHistoryConflictError()
+
+        const foreignCount = Number(existing.foreign_count ?? 0)
+        const referencedByBookmark = isFirefoxPlaceReferencedByBookmark(db, tables, foreignCount, rowId)
+        const hasHistoryVisits = tables.has('moz_historyvisits')
+
+        if (req.action === 'delete') {
+          if (hasHistoryVisits) {
+            db.prepare('DELETE FROM moz_historyvisits WHERE place_id = ?').run(rowId)
+          }
+          clearFirefoxPlaceHistoryStats(db, placesCols, rowId)
+          // 绝对保护被书签引用的 moz_places 记录：仅在 foreign_count === 0 且无书签引用时才物理删除
+          if (!referencedByBookmark) {
+            db.prepare('DELETE FROM moz_places WHERE id = ?').run(rowId)
+          }
+          return 1
+        }
+
+        // update
+        if (req.url! === currentUrl) {
+          if (placesCols.has('title')) {
+            db.prepare('UPDATE moz_places SET title = ? WHERE id = ?').run(req.title!, rowId)
+          }
+          return 1
+        }
+
+        if (referencedByBookmark) {
+          // 该 moz_places 同时被书签引用：绝不修改原行 URL，将访问记录迁往新/已有目标 URL 行
+          const oldVisitCount = Number(existing.visit_count ?? 0)
+          const oldLastVisitDate =
+            typeof existing.last_visit_date === 'bigint' || typeof existing.last_visit_date === 'number'
+              ? existing.last_visit_date
+              : null
+
+          const targetStmt = db.prepare(
+            `SELECT id, ${placesCols.has('visit_count') ? 'visit_count' : '0 AS visit_count'}, ${
+              placesCols.has('last_visit_date') ? 'last_visit_date' : 'NULL AS last_visit_date'
+            } FROM moz_places WHERE url = ? LIMIT 1`
+          )
+          targetStmt.setReadBigInts(true)
+          const targetRow = targetStmt.get(req.url!) as
+            | { id?: unknown; visit_count?: unknown; last_visit_date?: unknown }
+            | undefined
+
+          let targetId: number
+          if (targetRow && (typeof targetRow.id === 'bigint' || typeof targetRow.id === 'number')) {
+            targetId = Number(targetRow.id)
+            const updates: string[] = []
+            const params: Array<string | number | bigint | null> = []
+            if (placesCols.has('title')) {
+              updates.push('title = ?')
+              params.push(req.title!)
+            }
+            if (placesCols.has('visit_count')) {
+              updates.push('visit_count = COALESCE(visit_count, 0) + ?')
+              params.push(oldVisitCount)
+            }
+            if (placesCols.has('last_visit_date') && oldLastVisitDate !== null) {
+              const prevTargetDate =
+                typeof targetRow.last_visit_date === 'bigint' ||
+                typeof targetRow.last_visit_date === 'number'
+                  ? BigInt(targetRow.last_visit_date)
+                  : 0n
+              const oldDateBig = BigInt(oldLastVisitDate)
+              const nextDate = oldDateBig > prevTargetDate ? oldDateBig : prevTargetDate
+              updates.push('last_visit_date = ?')
+              params.push(nextDate)
+            }
+            if (updates.length > 0) {
+              params.push(targetId)
+              db.prepare(`UPDATE moz_places SET ${updates.join(', ')} WHERE id = ?`).run(...params)
+            }
+          } else {
+            targetId = insertFirefoxHistoryPlace(
+              db,
+              placesCols,
+              req.url!,
+              req.title!,
+              oldVisitCount,
+              oldLastVisitDate
+            )
+          }
+
+          if (hasHistoryVisits) {
+            db.prepare('UPDATE moz_historyvisits SET place_id = ? WHERE place_id = ?').run(
+              targetId,
+              rowId
+            )
+          }
+          clearFirefoxPlaceHistoryStats(db, placesCols, rowId)
+          return 1
+        }
+
+        // 未被书签引用：校验无重复 URL 冲突后原地更新
+        const dup = db
+          .prepare('SELECT id FROM moz_places WHERE url = ? AND id != ? LIMIT 1')
+          .get(req.url!, rowId) as { id?: unknown } | undefined
+        if (dup) throw createHistoryUrlConflictError()
+
+        const updates: string[] = ['url = ?']
+        const params: Array<string | number | bigint | null> = [req.url!]
+        if (placesCols.has('title')) {
+          updates.push('title = ?')
+          params.push(req.title!)
+        }
+        if (placesCols.has('rev_host')) {
+          updates.push('rev_host = ?')
+          params.push(computeFirefoxRevHost(req.url!))
+        }
+        params.push(rowId)
+        db.prepare(`UPDATE moz_places SET ${updates.join(', ')} WHERE id = ?`).run(...params)
+        return 1
+      }
+
+      // Safari History.db
+      const existing = db.prepare('SELECT id, url FROM history_items WHERE id = ?').get(rowId) as
+        | { id?: unknown; url?: unknown }
+        | undefined
+      if (!existing) throw createHistoryNotFoundError()
+      const currentUrl = typeof existing.url === 'string' ? existing.url : ''
+      if (currentUrl !== req.expectedUrl) throw createHistoryConflictError()
+
+      if (req.action === 'delete') {
+        db.prepare('DELETE FROM history_visits WHERE history_item = ?').run(rowId)
+        db.prepare('DELETE FROM history_items WHERE id = ?').run(rowId)
+        return 1
+      }
+
+      if (req.url! !== currentUrl) {
+        const dup = db
+          .prepare('SELECT id FROM history_items WHERE url = ? AND id != ? LIMIT 1')
+          .get(req.url!, rowId) as { id?: unknown } | undefined
+        if (dup) throw createHistoryUrlConflictError()
+      }
+      db.prepare('UPDATE history_items SET url = ? WHERE id = ?').run(req.url!, rowId)
+      db.prepare('UPDATE history_visits SET title = ? WHERE history_item = ?').run(req.title!, rowId)
+      return 1
+    },
+    baseTempDir
+  )
+}
+
+function deleteHistoryByDomainInSource(
+  source: BrowserHistorySource,
+  hostname: string,
+  baseTempDir: string
+): number {
+  return withWritableSqliteTransaction(
+    source.file,
+    source.browserLabel,
+    (db) => {
+      const tables = getSqliteTables(db)
+
+      if (source.format === 'chromium') {
+        const rows = db.prepare('SELECT id, url FROM urls').all()
+        const matchedIds: number[] = []
+        for (const row of rows) {
+          if (parseHostnameLower(row.url) === hostname) {
+            const numericId = Number(row.id)
+            if (Number.isSafeInteger(numericId)) matchedIds.push(numericId)
+          }
+        }
+        const colsCache = new Map<string, Set<string>>()
+        for (const id of matchedIds) {
+          deleteChromiumUrlRow(db, tables, colsCache, id)
+        }
+        return matchedIds.length
+      }
+
+      if (source.format === 'firefox') {
+        const placesCols = getSqliteTableColumns(db, 'moz_places')
+        const hasHistoryVisits = tables.has('moz_historyvisits')
+        const selectExtras = [
+          placesCols.has('foreign_count') ? 'foreign_count' : '0 AS foreign_count',
+          placesCols.has('visit_count') ? 'visit_count' : '0 AS visit_count',
+          placesCols.has('last_visit_date') ? 'last_visit_date' : 'NULL AS last_visit_date'
+        ]
+        const stmt = db.prepare(`SELECT id, url, ${selectExtras.join(', ')} FROM moz_places`)
+        stmt.setReadBigInts(true)
+        const rows = stmt.all()
+        let affected = 0
+
+        for (const row of rows) {
+          if (parseHostnameLower(row.url) !== hostname) continue
+          const placeId = Number(row.id)
+          if (!Number.isSafeInteger(placeId)) continue
+          const foreignCount = Number(row.foreign_count ?? 0)
+          const referencedByBookmark = isFirefoxPlaceReferencedByBookmark(
+            db,
+            tables,
+            foreignCount,
+            placeId
+          )
+          const visitCount = Number(row.visit_count ?? 0)
+          const hasLastVisit = row.last_visit_date !== null && row.last_visit_date !== undefined
+
+          let deletedVisits = 0
+          if (hasHistoryVisits) {
+            const delInfo = db.prepare('DELETE FROM moz_historyvisits WHERE place_id = ?').run(placeId)
+            deletedVisits = Number(delInfo.changes ?? 0)
+          }
+
+          if (referencedByBookmark) {
+            if (visitCount > 0 || hasLastVisit || deletedVisits > 0) {
+              clearFirefoxPlaceHistoryStats(db, placesCols, placeId)
+              affected += 1
+            }
+          } else {
+            clearFirefoxPlaceHistoryStats(db, placesCols, placeId)
+            db.prepare('DELETE FROM moz_places WHERE id = ?').run(placeId)
+            affected += 1
+          }
+        }
+        return affected
+      }
+
+      // Safari History.db
+      const rows = db.prepare('SELECT id, url FROM history_items').all()
+      const matchedIds: number[] = []
+      for (const row of rows) {
+        if (parseHostnameLower(row.url) === hostname) {
+          const numericId = Number(row.id)
+          if (Number.isSafeInteger(numericId)) matchedIds.push(numericId)
+        }
+      }
+      const delVisits = db.prepare('DELETE FROM history_visits WHERE history_item = ?')
+      const delItems = db.prepare('DELETE FROM history_items WHERE id = ?')
+      for (const id of matchedIds) {
+        delVisits.run(id)
+        delItems.run(id)
+      }
+      return matchedIds.length
+    },
+    baseTempDir
+  )
+}
+
 /**
- * 宿主只读浏览器历史记录查询服务（IPC：`browser_history_query` / `browser_history_cancel`）。
- * 严禁写回任何浏览器数据库；每次读取均复制数据库与 `-wal`/`-shm` 至受控私有临时目录并在 `finally` 中彻底删除。
+ * 宿主浏览器历史记录查询与受控写回服务（IPC：`browser_history_query` / `browser_history_cancel` / `browser_history_mutate`）。
+ * 查询时复制数据库与 `-wal`/`-shm` 至受控私有临时目录并在 `finally` 中彻底删除；
+ * 写回前严格校验目标浏览器未运行并经写前备份 + SQLite 写事务保护。
  */
 export class BrowserHistoryService {
   readonly #env: BrowserHistoryEnvironment
@@ -616,7 +1146,10 @@ export class BrowserHistoryService {
   readonly #maxConcurrentJobs: number
   readonly #maxDatabaseBytes: number
   readonly #perSourceRowLimit: number
+  readonly #processChecker: BrowserProcessChecker | undefined
   readonly #activeJobs = new Map<string, { operationId: string; controller: AbortController; done: Promise<void> }>()
+  readonly #mutatingOwners = new Set<string>()
+  readonly #activeMutations = new Set<Promise<unknown>>()
   #stopped = false
 
   constructor(options: BrowserHistoryServiceOptions = {}) {
@@ -625,6 +1158,7 @@ export class BrowserHistoryService {
     this.#maxConcurrentJobs = options.maxConcurrentJobs ?? 2
     this.#maxDatabaseBytes = options.maxDatabaseBytes ?? DEFAULT_MAX_DATABASE_BYTES
     this.#perSourceRowLimit = options.perSourceRowLimit ?? DEFAULT_PER_SOURCE_ROW_LIMIT
+    this.#processChecker = options.processChecker
   }
 
   async stop(): Promise<void> {
@@ -633,7 +1167,7 @@ export class BrowserHistoryService {
     for (const job of jobs) {
       job.controller.abort()
     }
-    await Promise.allSettled(jobs.map((job) => job.done))
+    await Promise.allSettled([...jobs.map((job) => job.done), ...this.#activeMutations])
   }
 
   cancel(value: unknown, caller: CallerIdentity): { success: true; cancelRequested: boolean } {
@@ -644,6 +1178,142 @@ export class BrowserHistoryService {
       active.controller.abort()
     }
     return { success: true, cancelRequested: matched }
+  }
+
+  /** 受控修改/删除真实浏览器历史记录（带单调用方互斥写锁、浏览器进程护栏与书签引用保护） */
+  async mutate(
+    value: unknown,
+    caller: CallerIdentity,
+    signal: AbortSignal
+  ): Promise<BrowserHistoryMutateResult> {
+    const req = validateBrowserHistoryMutate(value)
+    if (this.#stopped) {
+      throw new ZToolsError(errorCodes.appStopping, 'Browser history service has stopped')
+    }
+    if (signal.aborted) {
+      throw new ZToolsError(errorCodes.cancelled, 'Browser history mutation was cancelled')
+    }
+
+    const key = ownerKey(caller)
+    if (this.#mutatingOwners.has(key)) {
+      throw new ZToolsError(
+        errorCodes.pluginBusy,
+        'A browser history mutation is already in progress; please retry shortly'
+      )
+    }
+
+    this.#mutatingOwners.add(key)
+    const runPromise = (async (): Promise<BrowserHistoryMutateResult> => {
+      try {
+        await Promise.resolve()
+        if (this.#stopped) {
+          throw new ZToolsError(errorCodes.appStopping, 'Browser history service has stopped')
+        }
+        if (signal.aborted) {
+          throw new ZToolsError(errorCodes.cancelled, 'Browser history mutation was cancelled')
+        }
+        return this.#runMutate(req)
+      } catch (error) {
+        if (error instanceof ZToolsError) throw error
+        const errCode = (error as NodeJS.ErrnoException | undefined)?.code
+        if (errCode === 'EACCES' || errCode === 'EPERM') {
+          throw new ZToolsError(
+            errorCodes.permissionDenied,
+            'Permission denied while updating browser history database'
+          )
+        }
+        if (isSqliteLockError(error)) {
+          const browser = req.browser ?? 'Browser'
+          throw new ZToolsError(
+            errorCodes.databaseLocked,
+            t('browserData.error.dbLocked', { browser }),
+            {
+              hostCode: 'BROWSER_DB_LOCKED',
+              i18nKey: 'browserData.error.dbLocked',
+              i18nParams: { browser },
+              public: { hostCode: 'BROWSER_DB_LOCKED', browser }
+            }
+          )
+        }
+        throw new ZToolsError(
+          errorCodes.nativeHostError,
+          (error instanceof Error ? error.message : String(error)).slice(0, 1000)
+        )
+      } finally {
+        this.#mutatingOwners.delete(key)
+      }
+    })()
+
+    this.#activeMutations.add(runPromise)
+    try {
+      return await runPromise
+    } finally {
+      this.#activeMutations.delete(runPromise)
+    }
+  }
+
+  #runMutate(req: BrowserHistoryMutateRequest): BrowserHistoryMutateResult {
+    const discovered = discoverHistorySources(this.#env)
+    const baseTempDir = this.#env.tempDir ?? os.tmpdir()
+
+    if (req.action === 'deleteByDomain') {
+      const targetBrowser = req.browser!
+      const matchedSources = discovered.sources.filter(
+        (source) =>
+          source.browser === targetBrowser &&
+          (req.profile === undefined || source.profile === req.profile)
+      )
+      if (matchedSources.length === 0) {
+        throw createHistorySourceNotFoundError(targetBrowser)
+      }
+
+      assertBrowserNotRunning(
+        matchedSources[0]!.browser,
+        matchedSources[0]!.browserLabel,
+        this.#env.platform,
+        this.#processChecker
+      )
+
+      let totalAffected = 0
+      for (const source of matchedSources) {
+        totalAffected += deleteHistoryByDomainInSource(source, req.hostname!, baseTempDir)
+      }
+      return {
+        success: true,
+        action: 'deleteByDomain',
+        affectedCount: totalAffected,
+        affectedBrowser: targetBrowser,
+        affectedProfile: req.profile ?? (matchedSources.length === 1 ? matchedSources[0]!.profile : 'all')
+      }
+    }
+
+    const parsed = parseHistoryRowId(req.id!)
+    if (!parsed) {
+      throw createHistoryNotFoundError()
+    }
+    const targetSource = discovered.sources.find(
+      (source) =>
+        source.browser === parsed.browser && historySourceHash(source.file) === parsed.sourceHash
+    )
+    if (!targetSource) {
+      throw createHistorySourceNotFoundError(parsed.browser)
+    }
+
+    assertBrowserNotRunning(
+      targetSource.browser,
+      targetSource.browserLabel,
+      this.#env.platform,
+      this.#processChecker
+    )
+
+    const affectedCount = mutateSingleHistorySource(targetSource, req, parsed.rowId, baseTempDir)
+    return {
+      success: true,
+      action: req.action,
+      affectedCount,
+      affectedBrowser: targetSource.browser,
+      affectedProfile: targetSource.profile
+    }
   }
 
   async query(
@@ -711,10 +1381,12 @@ export class BrowserHistoryService {
     const permissionWarnings = [...discovered.permissionWarnings]
     const detectedSet = new Set<HistoryBrowser>(discovered.sources.map((s) => s.browser))
 
-    const targetSources =
-      req.browser === 'all'
-        ? discovered.sources
-        : discovered.sources.filter((source) => source.browser === req.browser)
+    const allowedBrowsers = req.browsers && req.browsers.length > 0 ? new Set(req.browsers) : null
+    const targetSources = discovered.sources.filter((source) => {
+      if (allowedBrowsers && !allowedBrowsers.has(source.browser)) return false
+      if (req.browser !== 'all' && source.browser !== req.browser) return false
+      return true
+    })
 
     const nowMs = this.#now()
     const cutoffMs = resolveTimeRangeCutoffMs(req.timeRange, nowMs)
@@ -747,12 +1419,30 @@ export class BrowserHistoryService {
 
     checkAborted()
     collected.sort((a, b) => b.visitedAt - a.visitedAt || b.visitCount - a.visitCount)
-    const limit = Math.min(MAX_HISTORY_LIMIT, req.limit)
+    const totalMatched = collected.length
+
+    let items: BrowserHistoryEntry[]
+    if (req.perBrowserLimit !== undefined) {
+      const counts = new Map<HistoryBrowser, number>()
+      const grouped: BrowserHistoryEntry[] = []
+      for (const item of collected) {
+        const current = counts.get(item.browser) ?? 0
+        if (current < req.perBrowserLimit) {
+          counts.set(item.browser, current + 1)
+          grouped.push(item)
+        }
+      }
+      grouped.sort((a, b) => b.visitedAt - a.visitedAt || b.visitCount - a.visitCount)
+      items = grouped
+    } else {
+      const limit = Math.min(MAX_HISTORY_LIMIT, req.limit)
+      items = collected.slice(0, limit)
+    }
 
     return {
       success: true,
-      items: collected.slice(0, limit),
-      totalMatched: collected.length,
+      items,
+      totalMatched,
       sourcesRead,
       browsersDetected: [...detectedSet],
       warnings,

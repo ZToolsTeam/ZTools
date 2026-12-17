@@ -69,6 +69,16 @@ export const HOST_API_REQUIREMENTS = Object.freeze([
     api: 'tool_media_capture_pause_resume',
     minAppVersion: Object.freeze({ windows: '1.3.2.0', macos: null }),
     pattern: /\btool_media_capture_(?:pause|resume)\b/
+  }),
+  Object.freeze({
+    api: 'browser_bookmarks_mutate',
+    minAppVersion: bothPlatforms('1.3.2.0'),
+    pattern: /\bbrowser_bookmarks_mutate\b/
+  }),
+  Object.freeze({
+    api: 'browser_history_mutate',
+    minAppVersion: bothPlatforms('1.3.2.0'),
+    pattern: /\bbrowser_history_mutate\b/
   })
 ])
 

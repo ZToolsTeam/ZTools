@@ -366,8 +366,10 @@ type PreloadMethod =
   | 'recent_projects'
   | 'startup_manager'
   | 'browser_bookmarks_scan'
+  | 'browser_bookmarks_mutate'
   | 'browser_history_query'
   | 'browser_history_cancel'
+  | 'browser_history_mutate'
   | 'downloads_manager'
   | 'image_ocr'
   | 'formula_ocr'
@@ -967,8 +969,10 @@ const bridge = Object.freeze({
       recent_projects: (request: unknown) => invokeMethod('recent_projects', request),
       startup_manager: (request: unknown) => invokeMethod('startup_manager', request),
       browser_bookmarks_scan: (request: unknown) => invokeMethod('browser_bookmarks_scan', request),
+      browser_bookmarks_mutate: (request: unknown) => invokeMethod('browser_bookmarks_mutate', request),
       browser_history_query: (request: unknown) => invokeMethod('browser_history_query', request),
       browser_history_cancel: (request: unknown) => invokeMethod('browser_history_cancel', request),
+      browser_history_mutate: (request: unknown) => invokeMethod('browser_history_mutate', request),
       downloads_manager: (request: unknown) => invokeMethod('downloads_manager', request),
       image_ocr: (request: unknown) => invokeMethod('image_ocr', request),
       formula_ocr: (request: unknown) => invokeMethod('formula_ocr', request),

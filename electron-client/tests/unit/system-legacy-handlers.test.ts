@@ -555,9 +555,24 @@ test('微信多开、软件列表、内存加速、窗口与音量旧接口（Wi
     const actionSys = fakeSystem({}, [psFail(1, 'Add-Type 失败')])
     assert.equal((await new SystemRegistryHostPluginHandler(ctx, actionSys.deps).handleWindowManagement('minimize', {}) as Result).errorCode, 'WINDOW_ACTION_FAILED')
     assert.match(actionSys.scripts[0]!, /\$ErrorActionPreference = 'Stop'/)
-    const volSys = fakeSystem({}, [psFail(1, 'SendKeys 失败')])
+    const volSys = fakeSystem({}, [psFail(1, 'keybd_event 失败')])
     const vol = await new SystemRegistryHostPluginHandler(ctx, volSys.deps).handleSystemActions('toggleMute', {}) as Result
     assert.equal(vol.success, false); assert.equal(vol.errorCode, 'ACTION_FAILED'); assert.match(volSys.scripts[0]!, /\$ErrorActionPreference = 'Stop'/)
+    assert.match(volSys.scripts[0]!, /keybd_event\(173,\s*0,\s*1/)
+    assert.doesNotMatch(volSys.scripts[0]!, /SendKeys|WScript\.Shell/i)
+
+    // 调低/调高音量发送真实虚拟键码 174/175，避免中文输入法向聚焦搜索框注入 '?'
+    const volDownSys = fakeSystem({}, [psOut('OK')])
+    const volDown = await new SystemRegistryHostPluginHandler(ctx, volDownSys.deps).handleSystemActions('volumeDown', {}) as Result
+    assert.equal(volDown.success, true)
+    assert.match(volDownSys.scripts[0]!, /keybd_event\(174,\s*0,\s*1/)
+    assert.doesNotMatch(volDownSys.scripts[0]!, /SendKeys/i)
+
+    const volUpSys = fakeSystem({}, [psOut('OK')])
+    const volUp = await new SystemRegistryHostPluginHandler(ctx, volUpSys.deps).handleSystemActions('volumeUp', {}) as Result
+    assert.equal(volUp.success, true)
+    assert.match(volUpSys.scripts[0]!, /keybd_event\(175,\s*0,\s*1/)
+    assert.doesNotMatch(volUpSys.scripts[0]!, /SendKeys/i)
   })
 })
 

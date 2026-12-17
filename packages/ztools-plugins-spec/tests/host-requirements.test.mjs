@@ -82,7 +82,7 @@ describe('最低客户端版本（minAppVersion）', () => {
   })
 
   it('登记表的分平台版本号与 CAPABILITY_MIN_APP_VERSIONS 映射格式都合法', () => {
-    assert.equal(HOST_API_REQUIREMENTS.length, 50)
+    assert.equal(HOST_API_REQUIREMENTS.length, 52)
     for (const item of HOST_API_REQUIREMENTS) {
       assert.equal(typeof item.minAppVersion, 'object', item.api)
       for (const platform of ['windows', 'macos']) {
@@ -175,6 +175,16 @@ describe('最低客户端版本（minAppVersion）', () => {
       assert.equal(
         resolvePluginMinAppVersion(dir, { minAppVersion: '1.3.0.5' }).minAppVersion,
         '1.3.0.5',
+        method
+      )
+    }
+    for (const method of ['browser_bookmarks_mutate', 'browser_history_mutate']) {
+      const dir = makePlugin({ 'dist/logic.js': `transport.call('${method}', {})` })
+      t.after(() => removeTempDir(dir))
+      assert.equal(resolvePluginMinAppVersion(dir).minAppVersion, '1.3.2.0', method)
+      assert.equal(
+        resolvePluginMinAppVersion(dir, { minAppVersion: '1.3.0.2' }).minAppVersion,
+        '1.3.2.0',
         method
       )
     }

@@ -108,14 +108,15 @@ function hasOfficialAuthor(item) {
   return OFFICIAL_AUTHORS.has(String(author || '').trim().toLowerCase())
 }
 
-export function isPluginVisible(value) {
+export function isPluginVisible(value, { allowUnreleased = false } = {}) {
   const id = idOf(value)
   if (!id) return false
   if (isBundledPlugin(id)) return true
   if (isDevAllowedRevokedPlugin(value)) return true
-  if (Object.hasOwn(BUNDLED_PLUGIN_REPLACEMENTS, id)) return false
   if (isDevAllowedDraftPlugin(value)) return true
-  if (UNRELEASED_OFFICIAL_IDS.has(id)) return false
+  // 真实存在于 plugins/ 仓库的草稿与下架官方插件：正式态隐藏，研发/测试态市场放行
+  if (UNRELEASED_OFFICIAL_IDS.has(id)) return Boolean(allowUnreleased)
+  if (Object.hasOwn(BUNDLED_PLUGIN_REPLACEMENTS, id)) return false
   if (isStoreOfficialPlugin(id)) return true
   // 旧内置声明式实现自带 isDeclarative 与 version，必须先于“已安装”判断排除，否则示例数据插件会重新出现
   if (isLegacyBuiltin(id)) return false

@@ -6,12 +6,13 @@ import { useRoute, useRouter } from 'vue-router'
 import PluginCard3D from '@/components/PluginCard3D.vue'
 import SkeletonCard from '@/components/SkeletonCard.vue'
 import ActionPanelModal from '@/declarative/components/ActionPanelModal.vue'
-import { RcBannerLink, RcButton, RcEmpty, RcSegmented } from '@/components/base'
+import { RcBannerLink, RcButton, RcEmpty, RcSegmented, RcSelect } from '@/components/base'
 
 import { useNavStore } from '@/stores/nav'
 import { usePluginsStore } from '@/stores/plugins'
 import { useCategoriesStore } from '@/stores/categories'
-import { auth, onAuthRequired, pluginRatings, track } from '@edition'
+import { auth, onAuthRequired, pluginRatings, pluginStats, track } from '@edition'
+import { normalizeCatalogSort } from '@/utils/storeCatalogManager'
 import { useToast } from '@/composables/useToast'
 import { usePluginInstall } from '@/composables/usePluginInstall'
 import { usePluginUpdate } from '@/composables/usePluginUpdate'
@@ -74,6 +75,21 @@ function selectMarketCategory(categoryIdOrName) {
   router.push({ ...ROUTES.LIST, params: { category: next } })
 }
 const selectedSourceType = computed(() => pluginsStore.sourceFilter || 'all')
+const selectedSort = computed(() => normalizeCatalogSort(pluginsStore.marketSort))
+const sortOptions = computed(() => {
+  const options = [{ value: 'default', label: t('market.sortDefault') }]
+  if (pluginStats.enabled) {
+    options.push(
+      { value: 'downloads', label: t('market.sortDownloads') },
+      { value: 'users', label: t('market.sortUsers') }
+    )
+  }
+  options.push(
+    { value: 'name', label: t('market.sortName') },
+    { value: 'date', label: t('market.sortDate') }
+  )
+  return options
+})
 const isCategoryOverview = computed(
   () => isAllCategory.value && searchKeyword.value === '' && selectedSourceType.value === 'all'
 )
@@ -119,6 +135,16 @@ const switchSourceType = async (type) => {
   page.value = 1
   resetListFocus()
   await pluginsStore.setSourceFilter(type)
+  await load()
+}
+
+const switchMarketSort = async (nextSort) => {
+  const normalized = normalizeCatalogSort(nextSort)
+  if (normalized === selectedSort.value) return
+  pluginsStore.setMarketSort(normalized)
+  page.value = 1
+  resetListFocus()
+  track('market_sort', '', { sort: pluginsStore.marketSort })
   await load()
 }
 
@@ -175,7 +201,7 @@ const buildPreviewGroups = (categories) =>
     }
   })
 
-const fetchCategoryOverview = async (categoriesPromise, requestId) => {
+const fetchCategoryOverview = async (categoriesPromise, requestId, sortOptionsPayload = {}) => {
   const nextGroups = []
   let catalogTotal = 0
 
@@ -184,7 +210,11 @@ const fetchCategoryOverview = async (categoriesPromise, requestId) => {
     if (requestId !== loadRequestId) return null
 
     const groups = buildPreviewGroups(categories)
-    const overview = await pluginsStore.loadCategoryOverview(groups, CATEGORY_PREVIEW_LIMIT)
+    const overview = await pluginsStore.loadCategoryOverview(
+      groups,
+      CATEGORY_PREVIEW_LIMIT,
+      sortOptionsPayload
+    )
     if (requestId !== loadRequestId) return null
 
     let runningStartIndex = 0
@@ -250,7 +280,11 @@ const fetchCategoryOverview = async (categoriesPromise, requestId) => {
       pluginsStore.loadWithCache({
         category: group.id || group.name,
         page: 1,
-        per_page: CATEGORY_PREVIEW_LIMIT
+        per_page: CATEGORY_PREVIEW_LIMIT,
+        ...(sortOptionsPayload.sort && sortOptionsPayload.sort !== 'default'
+          ? { sort: sortOptionsPayload.sort }
+          : {}),
+        ...(sortOptionsPayload.stats ? { stats: sortOptionsPayload.stats } : {})
       })
     )
   )
@@ -340,8 +374,41 @@ const load = async () => {
       doBatchCheck()
     }
 
+    let requestSort = selectedSort.value
+    let statsMap =
+      pluginStats.enabled && pluginStats.summaries && Object.keys(pluginStats.summaries).length > 0
+        ? pluginStats.summaries
+        : null
+    if (requestSort === 'downloads' || requestSort === 'users') {
+      if (!pluginStats.enabled) {
+        pluginsStore.setMarketSort('default')
+        requestSort = 'default'
+      } else {
+        try {
+          const loadedStats = await pluginStats.loadAll({ throwOnError: true })
+          if (requestId !== loadRequestId) return
+          if (!loadedStats || typeof loadedStats !== 'object') {
+            throw new Error(t('market.statsSortUnavailable'))
+          }
+          statsMap = loadedStats
+        } catch (statsErr) {
+          if (requestId !== loadRequestId) return
+          console.warn('[List] 拉取插件统计汇总失败，回退默认排序:', statsErr)
+          pluginsStore.setMarketSort('default')
+          requestSort = 'default'
+          statsMap = null
+          toastWarning(t('market.statsSortUnavailable'))
+        }
+      }
+    }
+
+    const extraSortParams = {
+      ...(requestSort !== 'default' ? { sort: requestSort } : {}),
+      ...(statsMap ? { stats: statsMap } : {})
+    }
+
     if (requestIsCategoryOverview) {
-      const overviewResult = await fetchCategoryOverview(categoriesPromise, requestId)
+      const overviewResult = await fetchCategoryOverview(categoriesPromise, requestId, extraSortParams)
       if (!overviewResult || requestId !== loadRequestId) return
 
       previewGroups.value = overviewResult.nextGroups
@@ -363,7 +430,8 @@ const load = async () => {
         ids: favIds,
         page: requestPage,
         per_page: requestPageSize,
-        keyword: requestKeyword
+        keyword: requestKeyword,
+        ...extraSortParams
       })
 
       if (requestId !== loadRequestId) return
@@ -377,7 +445,8 @@ const load = async () => {
         sourceType: selectedSourceType.value,
         page: requestPage,
         per_page: requestPageSize,
-        keyword: requestKeyword
+        keyword: requestKeyword,
+        ...extraSortParams
       })
       if (requestId !== loadRequestId) return
       previewGroups.value = []
@@ -865,6 +934,17 @@ onMounted(() => {
   if (pluginRatings.enabled) {
     Promise.resolve(pluginRatings.loadAll()).catch(() => {})
   }
+  // 后台预热插件统计汇总（用于默认排序中的真实下载量与后续切换下载/使用人数排序）；不阻塞首屏
+  if (pluginStats.enabled && selectedSort.value === 'default') {
+    Promise.resolve(pluginStats.loadAll())
+      .then((loaded) => {
+        if (!isPageActive.value) return
+        if (loaded && typeof loaded === 'object' && Object.keys(loaded).length > 0 && selectedSort.value === 'default') {
+          void load()
+        }
+      })
+      .catch(() => {})
+  }
 
   // 订阅事件
   try {
@@ -926,18 +1006,27 @@ onBeforeUnmount(() => {
         <h1 class="page-title">{{ category ? getLocalizedCategoryName(category) : (searchKeyword ? t('market.searchTitle', { keyword: searchKeyword }) : t('market.title')) }}</h1>
         <p class="page-subtitle">{{ t('market.subtitle') }}</p>
       </div>
-      <!-- 页面级动作：中性次按钮（橙色克制，本页不放实心/淡橙按钮）；外链图标表示会在浏览器打开 GitHub -->
-      <RcButton
-        variant="secondary"
-        size="md"
-        :icon="ExternalLinkIcon"
-        v-if="!emptySearch"
-        class="market-submit"
-        :title="t('market.submitTooltip')"
-        @click="openExtensionsRepo"
-      >
-        {{ t('market.submitPlugin') }}
-      </RcButton>
+      <!-- 页头右侧：排序选择 + 提交插件动作（中性次按钮，橙色克制） -->
+      <div v-if="!emptySearch" class="market-header-actions">
+        <RcSelect
+          :value="selectedSort"
+          :options="sortOptions"
+          size="small"
+          class="market-sort-select"
+          :aria-label="t('market.sortLabel')"
+          @change="switchMarketSort"
+        />
+        <RcButton
+          variant="secondary"
+          size="md"
+          :icon="ExternalLinkIcon"
+          class="market-submit"
+          :title="t('market.submitTooltip')"
+          @click="openExtensionsRepo"
+        >
+          {{ t('market.submitPlugin') }}
+        </RcButton>
+      </div>
     </header>
     <!-- 加载骨架屏：等分类和插件列表都就绪后再渲染 -->
     <div
@@ -1126,6 +1215,17 @@ onBeforeUnmount(() => {
 
 .market-head-text {
   min-width: 0;
+}
+
+.market-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  flex-shrink: 0;
+}
+
+.market-sort-select {
+  min-width: 124px;
 }
 
 .market-submit {

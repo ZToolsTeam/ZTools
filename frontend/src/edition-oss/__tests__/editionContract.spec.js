@@ -29,7 +29,8 @@ const EXPECTED_EXPORTS = {
   onAppStart: 'function',
   cloudSync: 'object',
   pluginLifecycle: 'object',
-  pluginRatings: 'object'
+  pluginRatings: 'object',
+  pluginStats: 'object'
 }
 
 function typeOf(value) {
@@ -64,7 +65,10 @@ function assertContract(mod) {
   for (const name of ['loadAll', 'load']) {
     expect(typeof mod.pluginRatings[name], `pluginRatings.${name}`).toBe('function')
   }
-  for (const name of ['cloudSync', 'pluginLifecycle', 'pluginRatings']) {
+  expect(typeof mod.pluginStats.enabled).toBe('boolean')
+  expect(typeOf(mod.pluginStats.summaries)).toBe('object')
+  expect(typeof mod.pluginStats.loadAll, 'pluginStats.loadAll').toBe('function')
+  for (const name of ['cloudSync', 'pluginLifecycle', 'pluginRatings', 'pluginStats']) {
     expect(Object.isFrozen(mod[name]), `${name} 只读`).toBe(true)
   }
   // 详情页附加区块：'detail' 放进「插件详情」卡片底部，'card' 作为独立卡片
@@ -106,6 +110,9 @@ describe('@edition 接口契约', () => {
     expect(oss.pluginRatings.enabled).toBe(false)
     expect(Object.keys(oss.pluginRatings.summaries)).toHaveLength(0)
     expect(Object.isFrozen(oss.pluginRatings.summaries)).toBe(true)
+    expect(oss.pluginStats.enabled).toBe(false)
+    expect(Object.keys(oss.pluginStats.summaries)).toHaveLength(0)
+    expect(Object.isFrozen(oss.pluginStats.summaries)).toBe(true)
   })
 
   it('[故障] 开源版的安装上报与评分不发任何请求、不读已安装列表、不碰 window.ztools', async () => {
@@ -122,8 +129,10 @@ describe('@edition 接口契约', () => {
       expect(oss.pluginLifecycle.onInstalled(undefined)).toBeUndefined()
       await expect(oss.pluginRatings.loadAll()).resolves.toBeUndefined()
       await expect(oss.pluginRatings.load('memo')).resolves.toBeUndefined()
+      await expect(oss.pluginStats.loadAll({ throwOnError: true })).resolves.toBeNull()
       await new Promise((r) => setTimeout(r, 0))
       expect(oss.pluginRatings.summaries.memo).toBeUndefined()
+      expect(oss.pluginStats.summaries.memo).toBeUndefined()
       expect(getInstalledPluginIds).not.toHaveBeenCalled()
       expect(isLoggedIn).not.toHaveBeenCalled()
       expect(fetchSpy).not.toHaveBeenCalled()

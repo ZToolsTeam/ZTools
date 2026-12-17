@@ -49,6 +49,59 @@ function withTimeout(promise, ms) {
 }
 
 /**
+ * 规范化插件市场排序维度：
+ * - 'default'：默认排序（收藏/已安装优先级 > 官方 > 下载量 > 内置）
+ * - 'downloads'：按下载次数降序
+ * - 'users'：按使用人数降序
+ * - 'name'：按本地化名称 A→Z
+ * - 'date'：按最近发布时间降序（兼容 'created_at' 别名）
+ * @param {unknown} rawSort
+ * @returns {'default'|'downloads'|'users'|'name'|'date'}
+ */
+export function normalizeCatalogSort(rawSort) {
+  if (rawSort === 'downloads' || rawSort === 'users' || rawSort === 'name') return rawSort
+  if (rawSort === 'date' || rawSort === 'created_at') return 'date'
+  return 'default'
+}
+
+function toSafeCount(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0
+}
+
+function readPluginMetric(item, stats, field) {
+  const pid = normalizePluginId(item)
+  if (pid && stats && typeof stats === 'object') {
+    const entry = stats[pid] ?? stats[pid.toLowerCase()]
+    if (entry && typeof entry === 'object' && entry[field] !== undefined && entry[field] !== null) {
+      return toSafeCount(entry[field])
+    }
+  }
+  return toSafeCount(item?.[field])
+}
+
+function readPluginTimestamp(item) {
+  const raw =
+    item?.publishedAt ??
+    item?.updatedAt ??
+    item?.updated_at ??
+    item?.created_at ??
+    item?.createdAt
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0
+  if (typeof raw === 'string' && raw.trim()) {
+    const parsed = Date.parse(raw)
+    return Number.isFinite(parsed) ? parsed : 0
+  }
+  return 0
+}
+
+function isRevokedCatalogItem(item, priorityContext) {
+  if (item?.revoked === true) return true
+  const pid = normalizePluginId(item)
+  return Boolean(pid && typeof priorityContext?.isRevoked === 'function' && priorityContext.isRevoked(pid))
+}
+
+/**
  * 规范化插件 ID
  */
 export function normalizePluginId(value) {
@@ -198,6 +251,7 @@ export class StoreCatalogManager {
     this.saveLocalSnapshot = options.saveLocalSnapshot || (async () => {})
     this.getOfficialList = options.getOfficialList || (() => [])
     this.isPlatformSupported = options.isPlatformSupported || (() => true)
+    this.getFilterMode = typeof options.getFilterMode === 'function' ? options.getFilterMode : () => false
     this.ttlMs = options.ttlMs || DEFAULT_TTL_MS
     this.fallbackTtlMs = options.fallbackTtlMs || FALLBACK_TTL_MS
     this.remoteTimeoutMs = options.remoteTimeoutMs || REMOTE_FETCH_TIMEOUT_MS
@@ -207,9 +261,11 @@ export class StoreCatalogManager {
     this._catalogIndexSource = this._catalog
     this._lastSyncTime = 0
     this._lastFallback = false
+    this._builtFilterMode = false
     this.lastSource = '' // 最近一次目录数据的来源，见 _doSync
     this._revokedMap = {} // { [pluginId]: { revoked: true, reason: string } }
     this._inFlightPromise = null
+    this._inFlightFilterMode = null
     this._snapshotPromise = null
   }
 
@@ -278,38 +334,60 @@ export class StoreCatalogManager {
   }
 
   /**
-   * 内存目录是否已加载且仍在 TTL 有效期内（降级态使用更短重试冷却期）
+   * 内存目录是否已加载且仍在 TTL 有效期内（过滤模式变化或降级冷却过期均视为失效）
    * @returns {boolean}
    */
   hasFreshCatalog() {
     if (this._catalog.length === 0) return false
+    if (this._builtFilterMode !== Boolean(this.getFilterMode())) return false
     const activeTtlMs = this._lastFallback ? Math.min(this.ttlMs, this.fallbackTtlMs) : this.ttlMs
     return Date.now() - this._lastSyncTime < activeTtlMs
   }
 
   /**
-   * 获取当前全量插件缓存（若过期或未加载则触发同步）
+   * 获取当前全量插件缓存（若过期、未加载或过滤模式切换则触发同步，严禁跨模式复用飞行中请求）
    * @param {boolean} [forceRefresh=false]
    * @returns {Promise<{ catalog: Array, isFallback: boolean, source: 'memory'|'remote'|'decentralized_static'|'local_snapshot'|'official_builtin' }>}
    */
   async ensureCatalog(forceRefresh = false) {
+    const requestedMode = Boolean(this.getFilterMode())
     if (!forceRefresh && this.hasFreshCatalog()) {
       return { catalog: this._catalog, isFallback: this._lastFallback, source: 'memory' }
     }
 
     if (this._inFlightPromise) {
-      return this._inFlightPromise
+      if (this._inFlightFilterMode === requestedMode) {
+        return this._inFlightPromise
+      }
+      // 过滤模式已切换（如首屏期间进入研发态）：等待旧飞行结束后按新模式重新拉取，防止旧模式响应覆盖新模式缓存
+      await this._inFlightPromise.catch(() => {})
+      return this.ensureCatalog(true)
     }
 
-    this._inFlightPromise = this._doSync(forceRefresh)
+    const syncMode = Boolean(this.getFilterMode())
+    const promise = this._doSync(forceRefresh, syncMode)
+    this._inFlightPromise = promise
+    this._inFlightFilterMode = syncMode
     try {
-      return await this._inFlightPromise
+      const result = await promise
+      // 若同步期间过滤模式再次切换，强制按最新模式重跑一次
+      if (this._builtFilterMode !== Boolean(this.getFilterMode())) {
+        if (this._inFlightPromise === promise) {
+          this._inFlightPromise = null
+          this._inFlightFilterMode = null
+        }
+        return this.ensureCatalog(true)
+      }
+      return result
     } finally {
-      this._inFlightPromise = null
+      if (this._inFlightPromise === promise) {
+        this._inFlightPromise = null
+        this._inFlightFilterMode = null
+      }
     }
   }
 
-  async _doSync(forceRefresh) {
+  async _doSync(forceRefresh, filterMode = Boolean(this.getFilterMode())) {
     let rawList = null
     let source = 'remote'
     let isFallback = false
@@ -407,7 +485,7 @@ export class StoreCatalogManager {
     }
 
     // 5. 规范化并写入内存目录
-    this._applyNormalizedCatalog(rawList, { source, isFallback, markSynced: true })
+    this._applyNormalizedCatalog(rawList, { source, isFallback, markSynced: true, filterMode })
 
     // 若本次成功从远程拉取，异步持久化到本地存储
     if (source === 'remote' && this._catalog.length > 0) {
@@ -428,7 +506,8 @@ export class StoreCatalogManager {
    * 统一规范化原始插件目录并更新内存状态与 O(1) ID 索引
    * @private
    */
-  _applyNormalizedCatalog(rawList, { source, isFallback, markSynced = true }) {
+  _applyNormalizedCatalog(rawList, { source, isFallback, markSynced = true, filterMode } = {}) {
+    const appliedMode = filterMode === undefined ? Boolean(this.getFilterMode()) : Boolean(filterMode)
     const officialList = this.getOfficialList() || []
     const officialMap = new Map()
     for (const off of officialList) {
@@ -492,7 +571,8 @@ export class StoreCatalogManager {
         ...(defaultLocale ? { defaultLocale } : {}),
         ...(mergedI18n ? { i18n: mergedI18n } : {}),
         isBuiltin: Boolean(item.isBuiltin || builtinMatch?.isBuiltin),
-        downloads: Number(item.downloads || item.downloadsCount || 0),
+        downloads: toSafeCount(item.downloads ?? item.downloadsCount ?? 0),
+        users: toSafeCount(item.users ?? item.activeUsers ?? 0),
         is_official: isOfficial,
         isOfficial: isOfficial,
         official_badge: officialBadge,
@@ -553,7 +633,7 @@ export class StoreCatalogManager {
         })
       }
 
-      if (this.isPlatformSupported(normalizedItem)) {
+      if (this.isPlatformSupported(normalizedItem, appliedMode)) {
         mergedList.push(normalizedItem)
       }
     }
@@ -563,7 +643,7 @@ export class StoreCatalogManager {
       const pid = normalizePluginId(official.pluginId || official.id)
       if (pid && !seenIds.has(pid.toLowerCase())) {
         seenIds.add(pid.toLowerCase())
-        if (this.isPlatformSupported(official)) {
+        if (this.isPlatformSupported(official, appliedMode)) {
           mergedList.push({
             ...official,
             category: getPluginCategories(official.category),
@@ -593,6 +673,7 @@ export class StoreCatalogManager {
     this._catalogById = nextById
     this._catalogIndexSource = mergedList
     this._revokedMap = newRevokedMap
+    this._builtFilterMode = appliedMode
     if (markSynced) {
       this._lastSyncTime = Date.now()
     }
@@ -602,14 +683,124 @@ export class StoreCatalogManager {
   }
 
   /**
+   * 判断插件条目是否应在市场视图（分类列表 / 分类概览 / 来源筛选 / 搜索 / 来源计数）中隐藏：
+   * - 测试态 / 研发态客户端（includeHidden === true）全部显示（已下架仍按比较器沉底便于研发排查）；
+   * - 正式态客户端：草稿（draft === true）或已下架（item.revoked / _revokedMap / priorityContext.isRevoked）一律隐藏；
+   * - _catalog 与 _revokedMap 仍保留该条目，供 Kill-Switch 状态同步与「已安装」页的禁用/卸载引导使用。
+   * @private
+   */
+  _isHiddenInMarket(item, priorityContext = null, options = null) {
+    if (!item) return true
+    if (Boolean(options?.includeHidden ?? priorityContext?.includeHidden)) {
+      return false
+    }
+    if (item.draft === true) return true
+    if (isRevokedCatalogItem(item, priorityContext)) return true
+    const pid = normalizePluginId(item)
+    return Boolean(pid && this._revokedMap[pid.toLowerCase()]?.revoked)
+  }
+
+  /**
+   * 构造分类列表 / 来源筛选 / 分类概览唯一共用的插件排序比较器：
+   * - 有搜索词时始终以关键词匹配档位优先；
+   * - sort === 'default'：按状态优先级（已安装且收藏 > 未安装且收藏 > 已安装 > 未安装）> 官方置顶 > 下载量降序 > 内置优先；
+   * - sort === 'downloads' | 'users' | 'name' | 'date'：直接按所选维度排序（不再强行把已安装/收藏置顶）。
+   * @private
+   */
+  _createCatalogComparator(
+    items,
+    {
+      sort = 'default',
+      direction,
+      relevance = null,
+      priorityContext = null,
+      officialFlags,
+      stats = null,
+      locale = getCurrentLocale()
+    }
+  ) {
+    const sortMode = normalizeCatalogSort(sort)
+    // name 默认 A→Z 升序，其余数值/时间维度默认降序；显式传入 direction 时尊重调用方
+    const dir =
+      direction === 'asc'
+        ? 1
+        : direction === 'desc'
+          ? -1
+          : sortMode === 'name'
+            ? 1
+            : -1
+    const resolvedPriorityCtx = priorityContext
+      ? { ...priorityContext, locale, sortInstalledByName: !relevance }
+      : null
+
+    let localizedNames = null
+    if (sortMode === 'name') {
+      localizedNames = new WeakMap()
+      for (const item of items) {
+        if (item && !localizedNames.has(item)) {
+          localizedNames.set(item, getLocalizedPluginName(item, locale) || normalizePluginId(item))
+        }
+      }
+    }
+
+    const isOfficialOf = (item) =>
+      officialFlags ? Boolean(officialFlags.get(item)) : isOfficialPluginItem(item)
+
+    return (a, b) => {
+      if (relevance) {
+        const byRelevance = compareMatches(relevance.get(a), relevance.get(b))
+        if (byRelevance !== 0) return byRelevance
+      }
+
+      if (sortMode === 'default') {
+        if (resolvedPriorityCtx) {
+          const byPriority = comparePluginsByPriority(a, b, resolvedPriorityCtx)
+          if (byPriority !== 0) return byPriority
+        }
+        const aOfficial = isOfficialOf(a) ? 1 : 0
+        const bOfficial = isOfficialOf(b) ? 1 : 0
+        if (aOfficial !== bOfficial) return bOfficial - aOfficial
+
+        const dlDiff =
+          readPluginMetric(b, stats, 'downloads') - readPluginMetric(a, stats, 'downloads')
+        if (dlDiff !== 0) return dlDiff
+
+        const aBuiltin = Boolean(a.isBuiltin) ? 1 : 0
+        const bBuiltin = Boolean(b.isBuiltin) ? 1 : 0
+        if (aBuiltin !== bBuiltin) return bBuiltin - aBuiltin
+        return 0
+      }
+
+      // 显式按具体维度排序：仅保持已下架/不支持当前系统沉底，不强行置顶已安装/收藏
+      const aRevoked = isRevokedCatalogItem(a, resolvedPriorityCtx) ? 1 : 0
+      const bRevoked = isRevokedCatalogItem(b, resolvedPriorityCtx) ? 1 : 0
+      if (aRevoked !== bRevoked) return aRevoked - bRevoked
+
+      if (sortMode === 'name') {
+        const nameA = localizedNames?.get(a) ?? getLocalizedPluginName(a, locale) ?? normalizePluginId(a)
+        const nameB = localizedNames?.get(b) ?? getLocalizedPluginName(b, locale) ?? normalizePluginId(b)
+        return dir * String(nameA).localeCompare(String(nameB), locale)
+      }
+
+      if (sortMode === 'date') {
+        return dir * (readPluginTimestamp(a) - readPluginTimestamp(b))
+      }
+
+      const metricField = sortMode === 'users' ? 'users' : 'downloads'
+      return dir * (readPluginMetric(a, stats, metricField) - readPluginMetric(b, stats, metricField))
+    }
+  }
+
+  /**
    * 极速本地查询（SLA < 10ms）
    * @param {object} params
    * @param {string} [params.category]
    * @param {string} [params.sourceType] - 'all' | 'official' (官方) | 'community' (社区)
    * @param {string} [params.keyword]
    * @param {string|string[]} [params.ids]
-   * @param {'downloads'|'created_at'|'name'} [params.sort='downloads']
-   * @param {'asc'|'desc'} [params.direction='desc']
+   * @param {'default'|'downloads'|'users'|'created_at'|'date'|'name'} [params.sort='default']
+   * @param {'asc'|'desc'} [params.direction]
+   * @param {Record<string, { downloads?: number, users?: number }>|null} [params.stats]
    * @param {number} [params.page=1]
    * @param {number} [params.pageSize=20]
    * @returns {Promise<{ list: Array, total: number, page: number, pageSize: number, lastPage: number }>}
@@ -619,8 +810,7 @@ export class StoreCatalogManager {
 
     const targetCategory = String(params.category || '').trim()
     const keyword = String(params.keyword || params.search || '').trim()
-    const sortField = params.sort || 'downloads'
-    const direction = params.direction === 'asc' ? 1 : -1
+    const sortMode = normalizeCatalogSort(params.sort)
     const rawPage = Number(params.page)
     const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1
     const rawPageSize = Number(params.pageSize || params.per_page)
@@ -655,6 +845,11 @@ export class StoreCatalogManager {
         ? normalizeCategoryIds(targetCategory)
         : null
     let filtered = catalog.filter((item) => {
+      // 正式态市场视图一律隐藏草稿与已下架插件；研发/测试态通过 includeHidden 放行全部显示
+      if (this._isHiddenInMarket(item, params.priorityContext, params)) {
+        return false
+      }
+
       // ID 限制（如收藏夹/指定插件批量查询）
       if (targetIds && !targetIds.has(String(item.pluginId).toLowerCase())) {
         return false
@@ -688,51 +883,18 @@ export class StoreCatalogManager {
       return true
     })
 
-    // 2. 本地排序：有搜索词时匹配程度高的在前；再按收藏/安装优先级（已安装且收藏 > 未安装且收藏 > 已安装 > 未安装 > 已下架），同档按官方/排序字段
-    // 预提取 locale、官方标记与本地化名称，避免在 O(N log N) 比较器内重复求值
+    // 2. 本地排序：与分类概览共用同一套比较器，确保行为完全一致
     const currentLocale = getCurrentLocale()
-    const priorityContext = params.priorityContext
-      ? { ...params.priorityContext, locale: currentLocale, sortInstalledByName: !relevance }
-      : null
-    let localizedNames = null
-    if (sortField === 'name') {
-      localizedNames = new WeakMap()
-      for (const item of filtered) {
-        localizedNames.set(item, getLocalizedPluginName(item, currentLocale))
-      }
-    }
-    filtered.sort((a, b) => {
-      if (relevance) {
-        const byRelevance = compareMatches(relevance.get(a), relevance.get(b))
-        if (byRelevance !== 0) return byRelevance
-      }
-      if (priorityContext) {
-        const byPriority = comparePluginsByPriority(a, b, priorityContext)
-        if (byPriority !== 0) return byPriority
-      }
-      const aOfficial = officialFlags.get(a) ? 1 : 0
-      const bOfficial = officialFlags.get(b) ? 1 : 0
-      if (aOfficial !== bOfficial) {
-        return bOfficial - aOfficial // 官方置顶
-      }
-
-      const valA = sortField === 'name' ? localizedNames.get(a) : a[sortField]
-      const valB = sortField === 'name' ? localizedNames.get(b) : b[sortField]
-
-      if (typeof valA === 'string') {
-        return direction * valA.localeCompare(String(valB || ''), currentLocale)
-      }
-      const numDiff = direction * ((Number(valA) || 0) - (Number(valB) || 0))
-      if (numDiff !== 0) {
-        return numDiff
-      }
-      const aBuiltin = Boolean(a.isBuiltin) ? 1 : 0
-      const bBuiltin = Boolean(b.isBuiltin) ? 1 : 0
-      if (aBuiltin !== bBuiltin) {
-        return bBuiltin - aBuiltin
-      }
-      return 0
+    const comparator = this._createCatalogComparator(filtered, {
+      sort: sortMode,
+      direction: params.direction,
+      relevance,
+      priorityContext: params.priorityContext || null,
+      officialFlags,
+      stats: params.stats || null,
+      locale: currentLocale
     })
+    filtered.sort(comparator)
 
     // 3. 本地分页
     const total = filtered.length
@@ -784,6 +946,10 @@ export class StoreCatalogManager {
     let community = 0
 
     for (const item of catalog) {
+      if (this._isHiddenInMarket(item, params.priorityContext, params)) {
+        continue
+      }
+
       if (targetIds && !targetIds.has(String(item.pluginId).toLowerCase())) {
         continue
       }
@@ -815,19 +981,24 @@ export class StoreCatalogManager {
   }
 
   /**
-   * 分类概览单趟聚合查询：一次遍历将目录按 categoryId 分组并在各分组内按默认规则排序切片
+   * 分类概览单趟聚合查询：一次遍历将目录按 categoryId 分组，并在各分组内复用与 query() 完全一致的排序逻辑后切片
    * @param {Array<string|{ id?: string, name?: string }>} [categories=[]]
    * @param {number} [perCategoryLimit=8]
+   * @param {object|null} [priorityContext=null]
+   * @param {{ sort?: 'default'|'downloads'|'users'|'created_at'|'date'|'name', direction?: 'asc'|'desc', stats?: Record<string, { downloads?: number, users?: number }>|null }} [options={}]
    * @returns {Promise<{ groups: Array<object>, total: number }>}
    */
-  async queryCategoryOverview(categories = [], perCategoryLimit = 8, priorityContext = null) {
+  async queryCategoryOverview(categories = [], perCategoryLimit = 8, priorityContext = null, options = {}) {
     const { catalog } = await this.ensureCatalog()
-    const total = catalog.length
     const rawLimit = Number(perCategoryLimit)
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 8
 
     if (!Array.isArray(categories) || categories.length === 0) {
-      return { groups: [], total }
+      let visibleTotal = 0
+      for (const item of catalog) {
+        if (!this._isHiddenInMarket(item, priorityContext, options)) visibleTotal += 1
+      }
+      return { groups: [], total: visibleTotal }
     }
 
     const buckets = []
@@ -856,7 +1027,11 @@ export class StoreCatalogManager {
     }
 
     const officialFlags = new WeakMap()
+    const visibleItems = []
     for (const item of catalog) {
+      // 市场概览与列表同口径：正式态隐藏草稿与已下架插件，研发/测试态通过 includeHidden 放行全部显示
+      if (this._isHiddenInMarket(item, priorityContext, options)) continue
+      visibleItems.push(item)
       officialFlags.set(item, isOfficialPluginItem(item))
       const itemCategoryIds = getPluginCategoryIds(item.categoryId || item.category)
       for (const cid of itemCategoryIds) {
@@ -872,30 +1047,22 @@ export class StoreCatalogManager {
       }
     }
 
+    const total = visibleItems.length
     const currentLocale = getCurrentLocale()
-    const resolvedPriorityCtx = priorityContext
-      ? { ...priorityContext, locale: currentLocale, sortInstalledByName: true }
-      : null
-    const compareDefault = (a, b) => {
-      if (resolvedPriorityCtx) {
-        const byPriority = comparePluginsByPriority(a, b, resolvedPriorityCtx)
-        if (byPriority !== 0) return byPriority
-      }
-      const aOfficial = officialFlags.get(a) ? 1 : 0
-      const bOfficial = officialFlags.get(b) ? 1 : 0
-      if (aOfficial !== bOfficial) return bOfficial - aOfficial
-      const numDiff = (Number(b.downloads) || 0) - (Number(a.downloads) || 0)
-      if (numDiff !== 0) return numDiff
-      const aBuiltin = Boolean(a.isBuiltin) ? 1 : 0
-      const bBuiltin = Boolean(b.isBuiltin) ? 1 : 0
-      if (aBuiltin !== bBuiltin) return bBuiltin - aBuiltin
-      return 0
-    }
+    const comparator = this._createCatalogComparator(visibleItems, {
+      sort: options?.sort ?? 'default',
+      direction: options?.direction,
+      relevance: null,
+      priorityContext: priorityContext || null,
+      officialFlags,
+      stats: options?.stats || null,
+      locale: currentLocale
+    })
 
     const groups = []
     for (const bucket of buckets) {
       if (bucket.items.length === 0) continue
-      bucket.items.sort(compareDefault)
+      bucket.items.sort(comparator)
       const sliced = bucket.items.slice(0, limit)
       groups.push({
         ...bucket.base,
