@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import UpdateAPI from '../../../public/js/cef-ipc/src/api/update'
 
 const SHA = 'a'.repeat(64)
+const CATALOG_TIMEOUT_MS = 6500
 const target = (platform) => ({ id: `${platform}-electron-any`, platform, runtime: 'electron', arch: 'any' })
 function plugin(overrides = {}) {
   return {
@@ -103,9 +104,11 @@ describe('新版插件安装分发链路', () => {
     })))
     const pending = plugins.getMarketPlugins()
     const assertion = expect(pending).rejects.toMatchObject({ code: 'PLUGIN_CATALOG_UNAVAILABLE' })
-    await vi.advanceTimersByTimeAsync(2501)
-    await assertion
+    await vi.advanceTimersByTimeAsync(CATALOG_TIMEOUT_MS - 1)
     expect(signals.length).toBeGreaterThan(0)
+    expect(signals.every((signal) => !signal.aborted)).toBe(true)
+    await vi.advanceTimersByTimeAsync(1)
+    await assertion
     expect(signals.every((signal) => signal.aborted)).toBe(true)
     serve([plugin()])
     expect((await plugins.getMarketPlugins()).total).toBe(1)
@@ -342,7 +345,9 @@ describe('原生插件附加目录合并与容错', () => {
 
     const { plugins } = await loadWithNativeUrl(NATIVE_URL)
     const pending = plugins.getMarketPlugins()
-    await vi.advanceTimersByTimeAsync(2501)
+    await vi.advanceTimersByTimeAsync(CATALOG_TIMEOUT_MS - 1)
+    expect(nativeSignal.aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
     const market = await pending
     expect(nativeSignal.aborted).toBe(true)
     expect(market.total).toBe(1)

@@ -9,6 +9,7 @@ beforeEach(() => {
 })
 
 const action = (title, extra = {}) => ({ type: 'Action', props: { title, ...extra } })
+const fileActions = () => ['打开', '复制', '删除', '移动', '重命名'].map((title) => action(title))
 
 function mountPanel(props = {}) {
   return mount(ActionPanelModal, {
@@ -72,8 +73,23 @@ describe('ActionPanelModal 动作面板', () => {
     wrapper.unmount()
   })
 
+  it('四个动作时显示紧凑菜单，第五个动作出现后可搜索，回到四个时不保留过滤结果', async () => {
+    const actions = fileActions()
+    const compact = actions.slice(0, 4)
+    const wrapper = mountPanel({ actions: compact })
+    expect(wrapper.find('input').exists()).toBe(false)
+    expect(wrapper.findAll('.action-panel-item')).toHaveLength(4)
+    await wrapper.setProps({ actions })
+    await wrapper.get('input').setValue('重命名')
+    expect(wrapper.findAll('.action-panel-item')).toHaveLength(1)
+    await wrapper.setProps({ actions: compact })
+    expect(wrapper.find('input').exists()).toBe(false)
+    expect(wrapper.findAll('.action-panel-item')).toHaveLength(4)
+    wrapper.unmount()
+  })
+
   it('[边界] 搜索无结果时显示空状态，回车不触发任何动作', async () => {
-    const wrapper = mountPanel({ actions: [action('复制')] })
+    const wrapper = mountPanel({ actions: fileActions() })
     await wrapper.find('input').setValue('不存在')
     expect(wrapper.find('.action-panel-empty').text()).toBe('无匹配动作')
     await wrapper.find('.action-panel').trigger('keydown', { key: 'Enter' })
@@ -83,7 +99,7 @@ describe('ActionPanelModal 动作面板', () => {
   })
 
   it('打开时聚焦搜索框；placement 控制居中或贴右下角；点击遮罩关闭', async () => {
-    const wrapper = mountPanel({ visible: false, actions: [action('A')], placement: 'corner' })
+    const wrapper = mountPanel({ visible: false, actions: fileActions(), placement: 'corner' })
     await wrapper.setProps({ visible: true })
     await nextTick()
     expect(document.activeElement).toBe(wrapper.find('input').element)
@@ -183,14 +199,15 @@ describe('ActionPanelModal 动作面板', () => {
     })
 
     it('搜索词变化时回到第 1 项；搜索中动作数组换引用不重置', async () => {
-      const wrapper = mountPanel({ actions: freshActions(['复制 A', '复制 B', '删除']) })
+      const titles = ['复制 A', '复制 B', '删除', '移动', '重命名']
+      const wrapper = mountPanel({ actions: freshActions(titles) })
       const panel = wrapper.find('.action-panel')
       await panel.trigger('keydown', { key: 'ArrowDown' })
       await panel.trigger('keydown', { key: 'ArrowDown' })
       await wrapper.find('input').setValue('复制')
       expect(selectedTitle(wrapper)).toBe('复制 A')
       await panel.trigger('keydown', { key: 'ArrowDown' })
-      await wrapper.setProps({ actions: freshActions(['复制 A', '复制 B', '删除']) })
+      await wrapper.setProps({ actions: freshActions(titles) })
       expect(selectedTitle(wrapper)).toBe('复制 B')
       await wrapper.find('input').setValue('')
       expect(selectedTitle(wrapper)).toBe('复制 A')
@@ -199,7 +216,7 @@ describe('ActionPanelModal 动作面板', () => {
 
     it('子菜单动作按子菜单标题搜索；重新打开面板时清空搜索并回到第 1 项', async () => {
       const actions = () => [
-        ...freshActions(['打开']),
+        ...freshActions(['打开', '复制', '保存']),
         { ...action('5 个'), _sectionTitle: '生成数量', _fromSubmenu: true },
         { ...action('10 个'), _sectionTitle: '生成数量', _fromSubmenu: true }
       ]
@@ -248,7 +265,7 @@ describe('ActionPanelModal 动作面板', () => {
     })
 
     it('[时序] 搜索过滤后提示仍跟着原动作，不会把 Enter 挪到过滤后的第 1 项', async () => {
-      const wrapper = mountPanel({ actions: [action('打开'), action('复制'), action('删除')] })
+      const wrapper = mountPanel({ actions: fileActions() })
       const enterText = kbdTexts(wrapper.findAll('.action-panel-item')[0])
       await wrapper.find('input').setValue('删除')
       const items = wrapper.findAll('.action-panel-item')
@@ -291,7 +308,7 @@ describe('ActionPanelModal 动作面板', () => {
       const reveal = action('在资源管理器中定位', { shortcut: { modifiers: ['ctrl'], key: 'enter' } })
       const copyName = action('复制文件名', { shortcut: { modifiers: ['ctrl'], key: 'c' } })
       const wrapper = mountPanel({
-        actions: [action('打开'), reveal, copyPath, copyName]
+        actions: [action('打开'), reveal, copyPath, copyName, action('重命名')]
       })
       const panel = wrapper.find('.action-panel')
 
@@ -320,7 +337,7 @@ describe('ActionPanelModal 动作面板', () => {
       const selectAll = action('全选条目', { shortcut: { modifiers: ['ctrl'], key: 'a' } })
       const copyPath = action('复制条目路径', { shortcut: { modifiers: ['ctrl', 'shift'], key: 'c' } })
       const wrapper = mountPanel({
-        actions: [action('打开'), del, selectAll, copyPath]
+        actions: [action('打开'), del, selectAll, copyPath, action('重命名')]
       })
       const inputEl = wrapper.find('input').element
       const panel = wrapper.find('.action-panel')
@@ -360,7 +377,7 @@ describe('ActionPanelModal 动作面板', () => {
     })
 
     it('面板声明 aria-modal="true" 并拦截 Tab / Shift+Tab 形成模态焦点环', async () => {
-      const wrapper = mountPanel({ actions: [action('打开'), action('复制')] })
+      const wrapper = mountPanel({ actions: fileActions() })
       const panel = wrapper.find('.action-panel')
       expect(panel.attributes('aria-modal')).toBe('true')
       const inputEl = wrapper.find('input').element

@@ -129,7 +129,14 @@ describe("输入法组字时的方向键与动作面板按键", () => {
     const log = [];
     const wrapper = mountView(() =>
       List({}, [
-        List.Item({ id: "a", title: "条目", actions: ActionPanel({}, [Action({ title: "主动作", onAction: () => log.push("primary") })]) })
+        List.Item({
+          id: "a",
+          title: "条目",
+          actions: ActionPanel({}, [
+            Action({ title: "主动作", onAction: () => log.push("primary") }),
+            ...["复制", "移动", "重命名", "删除"].map((title) => Action({ title, onAction: () => log.push(title) }))
+          ])
+        })
       ])
     );
     await flush();
@@ -489,7 +496,7 @@ describe("Form 视图：自动聚焦、底栏主动作与 ⌘Enter 提交", () =
 });
 
 describe("ActionPanel.Submenu", () => {
-  function withSubmenu(log) {
+  function withSubmenu(log, extraActions = []) {
     return () =>
       List({}, [
         List.Item({
@@ -501,11 +508,41 @@ describe("ActionPanel.Submenu", () => {
               Action({ title: "保留 2 位小数", onAction: () => log.push("p2") }),
               Action({ title: "保留 4 位小数", onAction: () => log.push("p4") })
             ]),
-            Action({ title: "复制公式", onAction: () => log.push("formula") })
+            Action({ title: "复制公式", onAction: () => log.push("formula") }),
+            ...extraActions
           ])
         })
       ]);
   }
+
+  it("底栏在 860px 显示可执行的子菜单，缩至 859px 后仍可在 ⌘K 中访问", async () => {
+    const log = [];
+    vi.stubGlobal("innerWidth", 860);
+    try {
+      const wrapper = mountView(withSubmenu(log));
+      await flush();
+      const menu = wrapper.get("[data-decl-tertiary-submenu]");
+      expect(menu.text()).toContain("调整保留小数位");
+      expect(wrapper.find("[data-decl-tertiary]").exists()).toBe(false);
+      await menu.get(".ant-select-selector").trigger("mousedown");
+      await flush();
+      const options = [...document.querySelectorAll(".ant-select-item-option")];
+      expect(options.map((option) => option.textContent.trim())).toEqual(["保留 2 位小数", "保留 4 位小数"]);
+      options[1].click();
+      await flush();
+      expect(log).toEqual(["p4"]);
+
+      vi.stubGlobal("innerWidth", 859);
+      window.dispatchEvent(new Event("resize"));
+      await flush();
+      expect(wrapper.find("[data-decl-tertiary-submenu]").exists()).toBe(false);
+      press(searchInput(wrapper), "k", { metaKey: true });
+      await flush();
+      expect(wrapper.get('[role="dialog"]').text()).toContain("保留 2 位小数");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("子菜单动作出现在 ⌘K 面板中并可执行，但不抢占 Enter / ⌘Enter", async () => {
     const log = [];
@@ -524,27 +561,34 @@ describe("ActionPanel.Submenu", () => {
     await flush();
     expect(wrapper.text()).toContain("调整保留小数位");
     expect(wrapper.text()).toContain("保留 2 位小数");
-    const panelInput = document.activeElement;
-    panelInput.value = "保留 2";
-    panelInput.dispatchEvent(new Event("input", { bubbles: true }));
+    const panel = wrapper.get('[role="dialog"]');
+    expect(panel.find("input").exists()).toBe(false);
+    expect(document.activeElement).toBe(panel.element);
+    press(panel.element, "ArrowDown");
+    press(panel.element, "ArrowDown");
     await flush();
-    press(panelInput, "Enter");
+    expect(panel.get('[aria-selected="true"]').text()).toContain("保留 2 位小数");
+    press(panel.element, "Enter");
     await flush();
     expect(log).toEqual(["formula", "p2"]);
   });
 
   it("按子菜单标题搜索能找到子菜单里的动作", async () => {
-    const wrapper = mountView(withSubmenu([]));
+    const log = [];
+    const wrapper = mountView(withSubmenu(log, [Action({ title: "重置", onAction: () => log.push("reset") })]));
     await flush();
     press(searchInput(wrapper), "k", { metaKey: true });
     await flush();
-    const panelInput = document.activeElement;
-    panelInput.value = "小数位";
-    panelInput.dispatchEvent(new Event("input", { bubbles: true }));
+    const panelInput = wrapper.get("#action-panel-query");
+    expect(document.activeElement).toBe(panelInput.element);
+    await panelInput.setValue("小数位");
     await flush();
     const panelText = wrapper.find(".action-panel-scrim").text();
     expect(panelText).toContain("保留 4 位小数");
     expect(panelText).not.toContain("复制公式");
+    press(panelInput.element, "Enter");
+    await flush();
+    expect(log).toEqual(["p2"]);
   });
 
   it("不认识的 ActionPanel.* 节点被跳过而不是崩溃，其余动作照常可用", async () => {

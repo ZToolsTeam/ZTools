@@ -305,13 +305,19 @@ for (const type of ['app', 'web'] as const) {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = server.address()
     assert.ok(address && typeof address !== 'string')
+    const params = { ...f.params, type, fileSize: 2, downloadUrl: `http://127.0.0.1:${address.port}/update.zip`, minAppVersion: '1.1.8.8' }
     const service = new UpdateService({ platform: 'win32', runtimePaths: f.runtimePaths, appVersion: '1.1.8.8', webVersion: '1.1.8.8',
+      updateSource: {
+        webOtaEnabled: true,
+        fetchLatest: async () => ({ app: null, web: { ...params, signature: 'fixture', publishedAt: '2026-12-18' } })
+      },
       webResources: new WebResourceService({ bundledRoot: f.root, runtimePaths: f.runtimePaths }),
       runUpdaterImpl: async () => { assert.fail('取消后不得交给安装器') } })
     t.after(async () => { await service.stop(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())) })
     const controller = new AbortController()
     service.onProgress(progress => { if (progress.downloaded > 0) controller.abort(new Error('用户中止直接安装')) })
-    await assert.rejects(service.install({ ...f.params, type, fileSize: 2, downloadUrl: `http://127.0.0.1:${address.port}/update.zip` }, controller.signal), /用户中止直接安装/)
+    if (type === 'web') await service.check({ source: 'manual' })
+    await assert.rejects(service.install(params, controller.signal), /用户中止直接安装/)
     assert.deepEqual(await fs.readdir(path.join(f.runtimePaths.transactionRoot, 'Downloads')), [])
   })
 }

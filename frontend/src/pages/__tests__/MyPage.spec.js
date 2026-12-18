@@ -1104,7 +1104,11 @@ describe('MyPage Component', () => {
     })
 
     it('[回归] 切换标签、展开全部并移动卡片焦点后，从插件返回仍保持原标签、展开态与卡片焦点', async () => {
-      await mountPage({ installedPlugins: basePlugins })
+      await mountPage({
+        installedPlugins: basePlugins,
+        favorites: basePlugins.map((plugin) => plugin.pluginId),
+        favoritePluginsList: basePlugins
+      })
       wrapper.vm.activeTab = 'favorites'
       wrapper.vm.showAllPlugins = true
       wrapper.vm.focusedCardIndex = 2
@@ -1116,6 +1120,16 @@ describe('MyPage Component', () => {
       expect(wrapper.vm.activeTab).toBe('favorites')
       expect(wrapper.vm.showAllPlugins).toBe(true)
       expect(wrapper.vm.focusedCardIndex).toBe(2)
+    })
+
+    it('从已安装的第三张卡片切到空收藏页时清除越界焦点', async () => {
+      await mountPage({ installedPlugins: basePlugins })
+      wrapper.vm.focusedCardIndex = 2
+      await wrapper.vm.$nextTick()
+      wrapper.vm.activeTab = 'favorites'
+      await wrapper.vm.$nextTick()
+      expect(names(wrapper)).toEqual([])
+      expect(wrapper.vm.focusedCardIndex).toBe(0)
     })
 
     it('首次启动仍显示加载状态', async () => {

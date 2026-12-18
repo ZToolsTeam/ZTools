@@ -8,11 +8,6 @@ import { runtimePathsForBusinessDataRoot } from '../../src/main/runtime/runtime-
 import { UpdateService } from '../../src/main/services/update-service.js'
 import { compareWebVersions, shouldRefreshFromBundled, WebResourceService } from '../../src/main/services/web-resource-service.js'
 
-// 这些用例依赖 Windows 路径语义（C:\\ / E:\\）或 Windows 宿主能力（DLL、进程启动、更新安装链、本地 .exe 软件），
-// 在其他平台上功能代码按设计会拒绝执行，因此只在 Windows 宿主运行；Windows CI 上照常覆盖。
-const windowsOnly = { skip: process.platform === 'win32' ? false : '依赖 Windows 路径或宿主能力，仅在 Windows 上运行' }
-
-
 interface ZipEntry {
   name: string
   data: string | Buffer
@@ -187,52 +182,35 @@ test('recovers an activated transaction after process restart and can roll it ba
   }
 })
 
-test('UpdateService downloads, verifies and activates a Web ZIP with a host-version gate', windowsOnly, async () => {
+test('UpdateService downloads, verifies and activates a Web ZIP with a host-version gate', async t => {
   const fixture = await createService('update-service')
-  try {
-    const archive = webArchive('2.0.0')
-    const service = new UpdateService({
-      runtimePaths: fixture.runtimePaths,
-      appVersion: '1.5.0',
-      webVersion: fixture.resources.version,
-      webResources: fixture.resources,
-      fetchImpl: async () => response(archive)
-    })
-    const result = await service.install({
-      type: 'web',
-      version: '2.0.0',
-      downloadUrl: 'https://cdn.example/web-2.0.0.zip',
-      checksum: sha256(archive),
-      fileSize: archive.length,
-      minAppVersion: '1.0.0'
-    })
-    assert.equal(result.success, true)
-    assert.equal(result.reloadRequired, true)
-    assert.equal(result.restartRequired, false)
-    assert.equal(fixture.resources.version, '2.0.0')
-    await fixture.resources.confirm(result.operationId)
-
-    const blocked = new UpdateService({
-      runtimePaths: fixture.runtimePaths,
-      appVersion: '1.5.0',
-      webVersion: fixture.resources.version,
-      webResources: fixture.resources,
-      fetchImpl: async () => response(archive)
-    })
-    await assert.rejects(
-      blocked.install({
-        type: 'web',
-        version: '2.0.0',
-        downloadUrl: 'https://cdn.example/web-2.0.0.zip',
-        checksum: sha256(archive),
-        fileSize: archive.length,
-        minAppVersion: '2.0.0'
-      }),
-      /当前 App 版本低于 Web 更新要求/
-    )
-  } finally {
-    await fs.rm(fixture.root, { recursive: true, force: true })
+  t.after(() => fs.rm(fixture.root, { recursive: true, force: true }))
+  const archive = webArchive('2.0.0')
+  const params = {
+    type: 'web' as const, version: '2.0.0', downloadUrl: 'https://cdn.example/web-2.0.0.zip',
+    checksum: sha256(archive), fileSize: archive.length, minAppVersion: '1.0.0'
   }
+  const source = {
+    webOtaEnabled: true,
+    fetchLatest: async () => ({ app: null, web: { ...params, signature: 'fixture', publishedAt: '2026-12-18' } })
+  }
+  const serviceFor = (appVersion: string) => new UpdateService({
+    platform: 'win32', runtimePaths: fixture.runtimePaths, appVersion,
+    webVersion: fixture.resources.version, webResources: fixture.resources,
+    updateSource: source, fetchImpl: async () => response(archive)
+  })
+  const blocked = serviceFor('0.9.0')
+  const service = serviceFor('1.5.0')
+  t.after(async () => { await blocked.stop(); await service.stop() })
+  await blocked.check({ source: 'manual' })
+  await assert.rejects(blocked.install(params), { code: 'NOT_SUPPORTED' })
+  await service.check({ source: 'manual' })
+  const result = await service.install(params)
+  assert.equal(result.success, true)
+  assert.equal(result.reloadRequired, true)
+  assert.equal(result.restartRequired, false)
+  assert.equal(fixture.resources.version, '2.0.0')
+  await fixture.resources.confirm(result.operationId)
 })
 
 test('web resource roots are external to the bundled source directory', async () => {

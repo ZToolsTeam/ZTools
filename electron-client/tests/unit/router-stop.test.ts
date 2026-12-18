@@ -275,10 +275,51 @@ async function verifyPluginRevokeIdempotency(
   }
 }
 
+async function verifyBrowserMutationGate(
+  registry: WindowRegistry,
+  handlers: Map<string, (event: unknown, value: unknown) => unknown>,
+  dataRoot: string,
+  platform: 'macos' | 'windows'
+): Promise<void> {
+  const invoke = handlers.get('ztools:call')
+  assert.ok(invoke)
+  const sender = new FixtureContents(32)
+  registry.registerMain(sender as unknown as WebContents)
+  let sequence = 0
+  const call = async (method: string, params: unknown, pluginSession?: string) =>
+    await invoke({ sender }, { messageId: `browser-${++sequence}`, method, params, pluginSession }) as ZToolsResponse
+  const open = async (pluginId: string, permissions: string[]) => {
+    const dir = path.join(dataRoot, 'web/bundled-plugins', pluginId)
+    await fs.mkdir(dir, { recursive: true })
+    await fs.writeFile(path.join(dir, 'plugin.json'), JSON.stringify({ id: pluginId, version: '1.0.0', permissions }))
+    const opened = await call('declarative_session_open', { pluginId })
+    assert.equal(opened.success, true)
+    return (opened.data as { data: { token: string } }).data.token
+  }
+  const denied = await open('memo', [])
+  const allowed = await open('todo', ['fs'])
+  for (const [method, params] of [
+    ['browser_bookmarks_mutate', { action: 'create', browser: 'chrome', profile: 'Default', title: 'Test', url: 'https://example.test/' }],
+    ['browser_history_mutate', { action: 'deleteByDomain', browser: 'chrome', profile: 'Default', hostname: 'example.test' }]
+  ] as const) {
+    const unauthorized = await call(method, params, denied)
+    assert.equal(unauthorized.success, false)
+    assert.equal(unauthorized.error.code, platform === 'macos' ? 'PLATFORM_NOT_SUPPORTED' : 'PLUGIN_PERMISSION_REQUIRED', method)
+    const authorized = await call(method, params, allowed)
+    assert.equal(authorized.success, false)
+    // 空的隔离目录中，Windows 仍会到达服务并报告找不到来源，macOS 必须在访问来源前拒绝。
+    assert.equal(authorized.error.code, platform === 'macos' ? 'PLATFORM_NOT_SUPPORTED' : 'FILE_NOT_FOUND', method)
+  }
+  for (const method of ['browser_bookmarks_scan', 'browser_history_query', 'browser_bookmarks_cancel', 'browser_history_cancel']) {
+    const response = await call(method, { operationId: 'isolated_scan' }, allowed)
+    assert.equal(response.success, true, method)
+  }
+}
+
 // 独立 Node 子进程隔离 Electron 替身，不启动 Electron、原生辅助进程或系统剪贴板。
 async function stopFixture(
   failFolderCleanup: boolean,
-  mode: 'none' | 'window-close' | 'hotkey-integration' | 'plugin-revoke' | 'update-handoff' = 'none'
+  mode: 'none' | 'window-close' | 'hotkey-integration' | 'plugin-revoke' | 'update-handoff' | 'browser-macos' | 'browser-windows' = 'none'
 ): Promise<void> {
   const modules = require('node:module') as { _load: (name: string, ...args: unknown[]) => unknown }
   const load = modules._load
@@ -316,6 +357,7 @@ async function stopFixture(
   OfficeDocumentService.prototype.stop = function () { calls.office++; stopOffice.call(this) }
 
   const dataRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-router-stop-'))
+  const browserTarget = mode === 'browser-macos' ? 'macos' : mode === 'browser-windows' ? 'windows' : undefined
   const removedListeners = new Set<(id: number) => void>()
   const registry = new WindowRegistry()
   const onRemoved = registry.onRemoved.bind(registry)
@@ -379,7 +421,7 @@ async function stopFixture(
     pluginResources: { webRoot: path.join(dataRoot, 'web'), pluginRoot: path.join(dataRoot, 'Plugins'),
       ztoolsApiPath: 'missing-sdk', preloadPath: 'missing-preload' },
     systemPlatformAdapter: { userDataPath: dataRoot, getRuntimeTarget() {
-      return { platform: process.platform, runtime: 'electron', arch: process.arch }
+      return { platform: browserTarget ?? process.platform, runtime: 'electron', arch: process.arch }
     }, async getNativeId() { return '' } }, processDiscoveryAdapter: { async list() { return [] } }
   } as unknown as IpcRouterOptions
   const mainApp = { getPath: () => dataRoot, getAppPath: () => dataRoot,
@@ -387,10 +429,21 @@ async function stopFixture(
     runningUnderARM64Translation: false, async getFileIcon() { return { toDataURL: () => '' } }
   } as unknown as Parameters<typeof IpcRouter.create>[3]
   let router: Awaited<ReturnType<typeof IpcRouter.create>> | undefined
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
   try {
+    if (browserTarget) {
+      // 仅在本用例的独立子进程里切换平台并重定向浏览器发现目录，禁止读取本机资料。
+      Object.assign(process.env, { HOME: dataRoot, USERPROFILE: dataRoot, LOCALAPPDATA: dataRoot, APPDATA: dataRoot })
+      assert.equal(os.homedir(), dataRoot)
+      assert.ok(originalPlatform)
+      Object.defineProperty(process, 'platform', { ...originalPlatform, value: browserTarget === 'macos' ? 'darwin' : 'win32' })
+    }
     router = await IpcRouter.create(registry as never, services, options, mainApp)
     assert.ok(removedListeners.size > 0)
-    if (mode === 'window-close') {
+    if (browserTarget) {
+      router.register()
+      await verifyBrowserMutationGate(registry, handlers, dataRoot, browserTarget)
+    } else if (mode === 'window-close') {
       router.register()
       await verifyWindowCloseCallers(registry, handlers, dataRoot)
     } else if (mode === 'hotkey-integration') {
@@ -466,6 +519,7 @@ async function stopFixture(
     assert.equal(nativeTheme.listenerCount('updated'), 0)
     assert.deepEqual(calls, { folder: 1, fonts: 1, media: 1, office: 1 })
   } finally {
+    if (browserTarget && originalPlatform) Object.defineProperty(process, 'platform', originalPlatform)
     releaseFolder()
     await router?.stop().catch(() => {})
     await fs.rm(dataRoot, { recursive: true, force: true })
@@ -474,8 +528,8 @@ async function stopFixture(
 
 if (process.argv[2] === '--router-stop-fixture') {
   const arg = process.argv[3]
-  const mode = arg === 'window-close'
-    ? 'window-close'
+  const mode = arg === 'window-close' || arg === 'browser-macos' || arg === 'browser-windows'
+    ? arg
     : arg === 'hotkey-integration'
       ? 'hotkey-integration'
       : arg === 'plugin-revoke'
@@ -485,6 +539,11 @@ if (process.argv[2] === '--router-stop-fixture') {
           : 'none'
   void stopFixture(arg === 'failure', mode).catch(error => { console.error(error); process.exitCode = 1 })
 } else {
+  for (const target of ['macos', 'windows']) {
+    test(`真实路由：浏览器写回在 macOS 拦截、Windows 校验 fs 权限，两端保留读取和取消（${target}）`, async () => {
+      await promisify(execFile)(process.execPath, [__filename, '--router-stop-fixture', `browser-${target}`], { timeout: 15000 })
+    })
+  }
   for (const scenario of ['success', 'failure']) {
     test(`生产路由正常停止回收四服务与监听，等待清理且隔离单项失败：${scenario}`, async () => {
       await promisify(execFile)(process.execPath, [__filename, '--router-stop-fixture', scenario], { timeout: 15000 })

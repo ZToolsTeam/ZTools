@@ -10,6 +10,7 @@ import {
   readWindowsIconsBatchCached,
   triggerWindowsTierRefresh
 } from '../platform/windows/application-icon.js'
+import { launchWindowsConsoleProcess } from '../platform/windows/console-launcher.js'
 import { SYSTEM_TOOLS_ZH_META } from './system-tools.zh-data.js'
 
 export interface SystemToolTarget {
@@ -48,9 +49,13 @@ export interface SystemToolsProvider {
   refreshStaleIcons?(): Promise<boolean>
 }
 
+export interface SystemToolsLaunchOptions {
+  readonly consoleWindow?: boolean
+}
+
 export interface SystemToolsLauncher {
   openExternal(url: string): Promise<void>
-  launchProcess(file: string, args: readonly string[]): Promise<string>
+  launchProcess(file: string, args: readonly string[], options?: SystemToolsLaunchOptions): Promise<string>
 }
 
 export interface SystemToolsIconReader {
@@ -64,6 +69,7 @@ interface ProcessCandidate {
   launcher: string
   file: FileResolver
   args: readonly string[]
+  consoleWindow?: boolean
 }
 
 interface ExternalCandidate {
@@ -149,9 +155,16 @@ function resolveTargetIconSource(target: TargetDefinition): string {
 function processCandidate(
   launcher: string,
   file: FileResolver,
-  args: readonly string[] = []
+  args: readonly string[] = [],
+  options?: SystemToolsLaunchOptions
 ): ProcessCandidate {
-  return { kind: 'process', launcher, file, args }
+  return {
+    kind: 'process',
+    launcher,
+    file,
+    args,
+    ...(options?.consoleWindow ? { consoleWindow: true } : {})
+  }
 }
 
 function externalCandidate(launcher: string, url: string): ExternalCandidate {
@@ -189,14 +202,20 @@ const systemTools: readonly TargetDefinition[] = [
   ]),
   createTarget('file_explorer', 'core', '%SystemRoot%\\explorer.exe', [processCandidate('primary', explorer)]),
   createTarget('powershell', 'terminal', '%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', [
-    processCandidate('primary', system32File('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoLogo'])
+    processCandidate('primary', system32File('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoLogo'], {
+      consoleWindow: true
+    })
   ]),
   createTarget('command_prompt', 'terminal', '%SystemRoot%\\System32\\cmd.exe', [
-    processCandidate('primary', system32File('cmd.exe'))
+    processCandidate('primary', system32File('cmd.exe'), [], {
+      consoleWindow: true
+    })
   ]),
   createTarget('windows_terminal', 'terminal', () => resolveWindowsTerminalIconSource(), [
     processCandidate('windows_terminal', () => 'wt.exe'),
-    processCandidate('powershell_fallback', system32File('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoLogo'])
+    processCandidate('powershell_fallback', system32File('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoLogo'], {
+      consoleWindow: true
+    })
   ]),
   createTarget('registry_editor', 'management', '%SystemRoot%\\regedit.exe', [
     processCandidate('primary', windowsRootFile('regedit.exe')),
@@ -360,29 +379,36 @@ function extractLaunchErrorMessage(error: unknown): string {
 function defaultLauncher(): SystemToolsLauncher {
   return {
     openExternal: (url) => shell.openExternal(url),
-    launchProcess: (file, args) => new Promise((resolve) => {
-      let settled = false
-      const finish = (message: string) => {
-        if (settled) return
-        settled = true
-        resolve(message)
+    launchProcess: (file, args, options) => {
+      if (options?.consoleWindow && process.platform === 'win32') {
+        return launchWindowsConsoleProcess(file, args)
+          .then(() => '')
+          .catch((error) => extractLaunchErrorMessage(error))
       }
-      try {
-        const child = spawn(file, [...args], {
-          detached: true,
-          shell: false,
-          stdio: 'ignore',
-          windowsHide: true
-        })
-        child.once('error', (error) => finish(extractLaunchErrorMessage(error)))
-        child.once('spawn', () => {
-          child.unref()
-          finish('')
-        })
-      } catch (error) {
-        finish(extractLaunchErrorMessage(error))
-      }
-    })
+      return new Promise((resolve) => {
+        let settled = false
+        const finish = (message: string) => {
+          if (settled) return
+          settled = true
+          resolve(message)
+        }
+        try {
+          const child = spawn(file, [...args], {
+            detached: true,
+            shell: false,
+            stdio: 'ignore',
+            windowsHide: false
+          })
+          child.once('error', (error) => finish(extractLaunchErrorMessage(error)))
+          child.once('spawn', () => {
+            child.unref()
+            finish('')
+          })
+        } catch (error) {
+          finish(extractLaunchErrorMessage(error))
+        }
+      })
+    }
   }
 }
 
@@ -446,10 +472,9 @@ export class SystemToolsService implements SystemToolsProvider {
           await this.launcher.openExternal(candidate.url)
           return { success: true, target: target.id, launcher: candidate.launcher, osBuild }
         }
-        const error = await this.launcher.launchProcess(
-          candidate.file(systemRoot),
-          candidate.args
-        )
+        const error = candidate.consoleWindow
+          ? await this.launcher.launchProcess(candidate.file(systemRoot), candidate.args, { consoleWindow: true })
+          : await this.launcher.launchProcess(candidate.file(systemRoot), candidate.args)
         if (!error) return { success: true, target: target.id, launcher: candidate.launcher, osBuild }
         lastError = error
       } catch (error) {

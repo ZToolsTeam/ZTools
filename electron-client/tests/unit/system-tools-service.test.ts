@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { sep } from 'node:path'
 import test from 'node:test'
+import {
+  buildWindowsConsoleStartCommandLine,
+  launchWindowsConsoleProcess
+} from '../../src/main/platform/windows/console-launcher.js'
 import {
   isWow64Process,
   resolveWindowsTerminalIconSource,
-  SystemToolsService
+  SystemToolsService,
+  type SystemToolsLaunchOptions
 } from '../../src/main/services/system-tools-service.js'
 
 test('lists the legacy allowlisted system tool targets', async () => {
@@ -89,6 +97,9 @@ test('resolveWindowsTerminalIconSource 动态探测 UWP 正式版、预览版并
   )
 })
 
+// 在非 Windows 主机模拟 win32 时，只转换宿主 path.join 产生的分隔符。
+const windowsTestPath = (file: string) => file.split(sep).join('\\')
+
 test('64 位架构下修正 registry_editor、optional_features 与 windows_security 路径与候选', async () => {
   assert.equal(isWow64Process('x64', { PROCESSOR_ARCHITEW6432: 'AMD64' }), false)
   assert.equal(isWow64Process('ia32', { PROCESSOR_ARCHITEW6432: 'AMD64' }), true)
@@ -98,7 +109,7 @@ test('64 位架构下修正 registry_editor、optional_features 与 windows_secu
   const service = new SystemToolsService({
     openExternal: async () => undefined,
     launchProcess: async (file, args) => {
-      launches.push({ file, args })
+      launches.push({ file: windowsTestPath(file), args })
       return ''
     }
   }, 'win32')
@@ -157,4 +168,201 @@ test('支持 getCachedIcons / warmMissingIcons 批量补齐且单次提取失败
   const attemptsBefore = attempts
   assert.equal(await service.warmMissingIcons(['this_pc', 'control_panel']), false)
   assert.equal(attempts, attemptsBefore)
+})
+
+test('交互式控制台目标（powershell / command_prompt / powershell_fallback）必须传递 consoleWindow 标记，GUI 目标不传', async () => {
+  const calls: Array<{ file: string; args: readonly string[]; options: SystemToolsLaunchOptions | undefined }> = []
+  let failWt = false
+  const service = new SystemToolsService({
+    openExternal: async () => undefined,
+    launchProcess: async (file, args, options) => {
+      calls.push({ file: windowsTestPath(file), args, options })
+      if (failWt && file === 'wt.exe') {
+        return 'ENOENT: wt.exe not found'
+      }
+      return ''
+    }
+  }, 'win32')
+
+  await service.openTarget('powershell')
+  assert.match(calls[0]?.file ?? '', /powershell\.exe$/i)
+  assert.deepEqual(calls[0]?.args, ['-NoLogo'])
+  assert.deepEqual(calls[0]?.options, { consoleWindow: true })
+
+  await service.openTarget('command_prompt')
+  assert.match(calls[1]?.file ?? '', /\\System32\\cmd\.exe$/i)
+  assert.deepEqual(calls[1]?.args, [])
+  assert.deepEqual(calls[1]?.options, { consoleWindow: true })
+
+  await service.openTarget('control_panel')
+  assert.match(calls[2]?.file ?? '', /\\control\.exe$/i)
+  assert.equal(calls[2]?.options, undefined)
+
+  failWt = true
+  const wtFallback = await service.openTarget('windows_terminal')
+  assert.equal(wtFallback.launcher, 'powershell_fallback')
+  assert.equal(calls[3]?.file, 'wt.exe')
+  assert.equal(calls[3]?.options, undefined)
+  assert.match(calls[4]?.file ?? '', /powershell\.exe$/i)
+  assert.deepEqual(calls[4]?.options, { consoleWindow: true })
+})
+
+test('Windows 控制台启动器命令行构造与全类非法参数/故障注入拦截', async () => {
+  assert.equal(
+    buildWindowsConsoleStartCommandLine('C:\\Program Files\\Tool\\my & tool.exe', ['-NoLogo', 'hello world', '']),
+    '/d /s /c "start "" "C:\\Program Files\\Tool\\my & tool.exe" -NoLogo "hello world" """'
+  )
+
+  for (const badFile of ['', '   ', 'a\0b.exe', 'a\nb.exe', 'a\rb.exe', 'a"b.exe', '%SystemRoot%\\cmd.exe']) {
+    assert.throws(() => buildWindowsConsoleStartCommandLine(badFile), /cannot be empty|unsupported/)
+  }
+  for (const badArg of ['a\0b', 'a\nb', 'a\rb', 'a"b', '%PATH%']) {
+    assert.throws(() => buildWindowsConsoleStartCommandLine('C:\\Windows\\System32\\cmd.exe', [badArg]), /unsupported/)
+  }
+
+  let spawnCount = 0
+  const neverSpawn = (() => {
+    spawnCount += 1
+    throw new Error('should not spawn')
+  }) as unknown as typeof import('node:child_process').spawn
+
+  // 1. 目标可执行文件不存在 -> 前置拒绝，不调用 spawn
+  await assert.rejects(
+    launchWindowsConsoleProcess('C:\\Missing\\powershell.exe', ['-NoLogo'], {
+      isFile: async () => false,
+      spawnImpl: neverSpawn
+    }),
+    /Target executable does not exist/
+  )
+  assert.equal(spawnCount, 0)
+
+  // 2. cmd.exe 不存在 -> 前置拒绝，不调用 spawn
+  await assert.rejects(
+    launchWindowsConsoleProcess('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-NoLogo'], {
+      isFile: async (target) => !target.toLowerCase().endsWith('\\cmd.exe'),
+      spawnImpl: neverSpawn
+    }),
+    /Windows command processor does not exist/
+  )
+  assert.equal(spawnCount, 0)
+
+  // 3. 中转 cmd.exe 非零退出码 -> 严禁假成功，必须抛出异常
+  const fakeSpawnExit1 = (() => {
+    const emitter = new EventEmitter() as EventEmitter & { unref: () => void }
+    emitter.unref = () => undefined
+    queueMicrotask(() => emitter.emit('exit', 1, null))
+    return emitter
+  }) as unknown as typeof import('node:child_process').spawn
+
+  await assert.rejects(
+    launchWindowsConsoleProcess('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-NoLogo'], {
+      isFile: async () => true,
+      spawnImpl: fakeSpawnExit1
+    }),
+    /exited abnormally \(code=1/
+  )
+
+  // 4. 中转 cmd.exe 触发 error 事件 -> 透传错误
+  const fakeSpawnError = (() => {
+    const emitter = new EventEmitter() as EventEmitter & { unref: () => void }
+    emitter.unref = () => undefined
+    queueMicrotask(() => emitter.emit('error', new Error('spawn ENOENT')))
+    return emitter
+  }) as unknown as typeof import('node:child_process').spawn
+
+  await assert.rejects(
+    launchWindowsConsoleProcess('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', ['-NoLogo'], {
+      isFile: async () => true,
+      spawnImpl: fakeSpawnError
+    }),
+    /spawn ENOENT/
+  )
+})
+
+function listWindowsProcessesByName(processName: string): Array<{ ProcessId: number; CommandLine: string }> {
+  const out = execFileSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `@(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq '${processName}' } | Select-Object ProcessId,CommandLine) | ConvertTo-Json -Compress`
+    ],
+    { encoding: 'utf8' }
+  ).trim()
+  if (!out) return []
+  const parsed = JSON.parse(out) as unknown
+  return Array.isArray(parsed) ? parsed : [parsed as { ProcessId: number; CommandLine: string }]
+}
+
+function killWindowsPidQuietly(pid: number): void {
+  try {
+    execFileSync('taskkill.exe', ['/F', '/T', '/PID', String(pid)], { stdio: 'ignore' })
+  } catch {
+    try {
+      process.kill(pid)
+    } catch {
+      // 进程已退出时忽略
+    }
+  }
+}
+
+test('Windows 真实装配集成测试：SystemToolsService 打开 powershell 后子进程分配独立控制台并持续存活', {
+  skip: process.platform !== 'win32'
+}, async () => {
+  const beforePids = new Set(listWindowsProcessesByName('powershell.exe').map((p) => p.ProcessId))
+  const spawnedPids: number[] = []
+  try {
+    const service = new SystemToolsService(undefined, 'win32')
+    const result = await service.openTarget('powershell')
+    assert.equal(result.success, true)
+    assert.equal(result.target, 'powershell')
+    assert.equal(result.launcher, 'primary')
+
+    // 等待足够时间，确认不会重现旧版 stdio='ignore' 约 100ms 读到 EOF 秒退的缺陷
+    await new Promise((resolve) => setTimeout(resolve, 900))
+    const alive = listWindowsProcessesByName('powershell.exe').filter(
+      (p) => !beforePids.has(p.ProcessId) && /-NoLogo\b/i.test(p.CommandLine || '')
+    )
+    for (const p of alive) {
+      spawnedPids.push(p.ProcessId)
+    }
+    assert.ok(alive.length >= 1, '预期新拉起的 powershell.exe -NoLogo 在 900ms 后仍应存活')
+  } finally {
+    for (const pid of spawnedPids) {
+      killWindowsPidQuietly(pid)
+    }
+  }
+})
+
+test('Windows 真实装配集成测试：SystemToolsService 打开 command_prompt 与控制台环境变量透传稳定存活', {
+  skip: process.platform !== 'win32'
+}, async () => {
+  const marker = `ZTOOLS_CMD_MARKER_${Date.now()}`
+  const beforeCmdPids = new Set(listWindowsProcessesByName('cmd.exe').map((p) => p.ProcessId))
+  const spawnedCmdPids: number[] = []
+  try {
+    const service = new SystemToolsService(undefined, 'win32')
+    const cmdResult = await service.openTarget('command_prompt')
+    assert.equal(cmdResult.success, true)
+    assert.equal(cmdResult.target, 'command_prompt')
+
+    await launchWindowsConsoleProcess('C:\\Windows\\System32\\cmd.exe', ['/d', '/k', 'title', marker], {
+      env: { ...process.env, ZTOOLS_CONSOLE_PROBE: marker }
+    })
+
+    await new Promise((resolve) => setTimeout(resolve, 900))
+    const newCmds = listWindowsProcessesByName('cmd.exe').filter((p) => !beforeCmdPids.has(p.ProcessId))
+    const markerCmds = newCmds.filter((p) => (p.CommandLine || '').includes(marker))
+    const bareCmds = newCmds.filter((p) => /\\System32\\cmd\.exe"?\s*$/i.test(p.CommandLine || ''))
+    for (const p of [...markerCmds, ...bareCmds]) {
+      spawnedCmdPids.push(p.ProcessId)
+    }
+    assert.ok(markerCmds.length >= 1, '预期带参数启动的 cmd.exe 窗口应真实存活')
+    assert.ok(bareCmds.length >= 1, '预期 SystemToolsService.openTarget(command_prompt) 启动的 cmd.exe 应真实存活')
+  } finally {
+    for (const pid of spawnedCmdPids) {
+      killWindowsPidQuietly(pid)
+    }
+  }
 })

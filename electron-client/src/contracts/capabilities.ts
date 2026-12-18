@@ -649,6 +649,8 @@ export const methodPlatformSupport: Partial<Record<AllowedMethod, readonly Suppo
   dllplugin_cancel_task: ['win32'],
   dllplugin_clear_callback_task: ['win32'],
   plugin_create_shortcut: ['win32'],
+  browser_bookmarks_mutate: ['win32'],
+  browser_history_mutate: ['win32'],
   system_list_recycle_bin: ['win32'],
   system_restore_recycle_item: ['win32']
 }

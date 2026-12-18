@@ -1,6 +1,6 @@
 <script setup>
 import { ExternalLinkIcon, RotateCwIcon } from '@lucide/vue'
-import { ref, computed, onMounted } from 'vue'
+import { ref, shallowRef, computed, onMounted, onUnmounted } from 'vue'
 import { formatVersionForDisplay } from '@/utils/versionDisplay'
 import { RcButton, RcCard } from '@/components/base'
 import BrandMark from '@/components/BrandMark.vue'
@@ -15,6 +15,7 @@ const appVersion = ref('--')
 const webVersion = ref('--')
 const webIsBundled = ref(true)
 const pendingWebVersion = ref(null)
+const webOtaEnabled = shallowRef(false)
 const autoWebOta = ref(isAutoWebOtaEnabled())
 const applyingWebOta = ref(false)
 const resettingWebOta = ref(false)
@@ -28,23 +29,33 @@ const repositories = computed(() => [
   { label: t('about.pluginRepo'), name: 'ZTools-extensions', url: 'https://github.com/ZToolsTeam/ZTools-extensions' }
 ])
 
+let statusRevision = 0
+onUnmounted(() => { statusRevision++ })
+
 async function refreshWebOtaStatus() {
+  const revision = ++statusRevision
   try {
     const status = await window.ztools?.update?.getWebStatus?.()
-    if (status?.success) {
+    if (revision !== statusRevision) return
+    webOtaEnabled.value = status?.success === true && status.enabled === true
+    if (status?.success === true) {
       webVersion.value = formatVersionForDisplay(status.version)
       webIsBundled.value = status.isBundled !== false
       pendingWebVersion.value = status.pendingVersion ? formatVersionForDisplay(status.pendingVersion) : null
     }
   } catch (e) {
+    if (revision !== statusRevision) return
+    webOtaEnabled.value = false
     console.warn('获取界面热更新状态失败:', e)
   }
 }
 
 onMounted(async () => {
+  const revision = statusRevision
   try {
     if (window.ztools && window.ztools.sys) {
       const ver = await window.ztools.sys.getCurrentVersion()
+      if (revision !== statusRevision) return
       appVersion.value = formatVersionForDisplay(ver.appVersion)
       if (ver.webVersion) webVersion.value = formatVersionForDisplay(ver.webVersion)
     }
@@ -79,7 +90,11 @@ async function handleResetWebOta() {
   if (resettingWebOta.value) return
   resettingWebOta.value = true
   try {
-    await window.ztools?.update?.resetWebToBundled?.()
+    const result = await window.ztools?.update?.resetWebToBundled?.()
+    if (result?.success !== true) {
+      window.__ztoolsToast?.('error', resolveErrorMessage(result, 'common.unknownError'))
+      return
+    }
     await refreshWebOtaStatus()
     window.__ztoolsToast?.('success', t('about.webResetDone'))
   } catch (error) {
@@ -202,7 +217,7 @@ function handleOpenLink(url) {
                 {{ webVersion }} · {{ webIsBundled ? t('about.webSourceBundled') : t('about.webSourceOta') }}
               </span>
               <RcButton
-                v-if="pendingWebVersion"
+                v-if="webOtaEnabled && pendingWebVersion"
                 size="sm"
                 variant="primary"
                 :loading="applyingWebOta"
@@ -221,7 +236,7 @@ function handleOpenLink(url) {
               </RcButton>
             </div>
           </div>
-          <div v-if="isOnline" class="flex items-center justify-between py-3 px-4">
+          <div v-if="isOnline && webOtaEnabled" class="flex items-center justify-between py-3 px-4">
             <span class="text-[var(--rc-text-secondary)]">{{ t('about.autoWebOta') }}</span>
             <label class="inline-flex items-center gap-2 cursor-pointer text-[var(--rc-text-primary)]">
               <input

@@ -35,6 +35,8 @@ export interface UpdateCheckRequest {
  * 网络或服务端失败时抛错。没有更新来源的版本传 null，检查更新直接返回没有更新且不发任何请求。
  */
 export interface UpdateSource {
+  /** 由主进程装配，只有能验证热更新签名的来源才可开启。 */
+  readonly webOtaEnabled?: boolean
   fetchLatest(request: UpdateCheckRequest): Promise<unknown>
 }
 
@@ -565,6 +567,8 @@ export class UpdateService {
   readonly #runtimePaths: RuntimePaths
   readonly #appVersion: string
   #webVersion: string
+  #webCheckRevision = 0
+  #verifiedWeb: Readonly<UpdateInfo> | null = null
   readonly #updateSource: UpdateSource | null
   readonly #fetch: typeof fetch
   readonly #webResources: WebResourceService | undefined
@@ -624,11 +628,36 @@ export class UpdateService {
     this.#onAppHandoffAborted = options.onAppHandoffAborted
   }
 
+  get webOtaEnabled(): boolean {
+    return this.#webResources !== undefined && this.#updateSource?.webOtaEnabled === true
+  }
+
+  #assertVerifiedWeb(params: UpdatePackageParams): void {
+    if (!this.#webResources) {
+      throw new ZToolsError(errorCodes.notSupported, t('update.webResourceDisabled'))
+    }
+    const web = this.#verifiedWeb
+    if (!web || !this.webOtaEnabled || web.version !== params.version ||
+        web.downloadUrl !== params.downloadUrl || web.checksum !== normalizeChecksum(params.checksum) ||
+        web.fileSize !== params.fileSize || web.minAppVersion !== params.minAppVersion ||
+        web.maxAppVersion !== params.maxAppVersion ||
+        (params.signature !== undefined && params.signature !== web.signature) ||
+        (params.publishedAt !== undefined && params.publishedAt !== web.publishedAt) ||
+        this.#webResources.isQuarantined(web.version) || compareVersions(web.version, this.#webVersion) <= 0) {
+      throw new ZToolsError(errorCodes.dataCorrupt, t('update.releasePackageInvalid'))
+    }
+    if ((web.minAppVersion && compareVersions(this.#appVersion, web.minAppVersion) < 0) ||
+        (web.maxAppVersion && compareVersions(this.#appVersion, web.maxAppVersion) > 0)) {
+      throw new ZToolsError(errorCodes.notSupported, t('update.appVersionTooLow'))
+    }
+  }
+
   #assertUpdateSupported(params: UpdatePackageParams): void {
-    if (this.#platform === 'win32') return
-    if (this.#platform === 'darwin' && updateType(params) === 'web' && this.#webResources) {
+    if ((this.#platform === 'darwin' || this.#platform === 'win32') && updateType(params) === 'web') {
+      this.#assertVerifiedWeb(params)
       return
     }
+    if (this.#platform === 'win32') return
     if (this.#platform === 'darwin' && this.#macUpdater && updateType(params) === 'app') {
       this.#macUpdater.assertSupported()
       return
@@ -815,6 +844,9 @@ export class UpdateService {
     }
     const updateSource = this.#updateSource
     if (updateSource === null) return { success: true, source: params.source, app: null, web: null }
+    // 新检查立即失效旧授权，较早发出的并发请求不能覆盖后一次检查。
+    const revision = ++this.#webCheckRevision
+    this.#verifiedWeb = null
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), UPDATE_CHECK_TIMEOUT_MS)
     try {
@@ -830,16 +862,21 @@ export class UpdateService {
       const app = normalizeUpdate(envelope.app, 'App')
       const rawWeb = normalizeUpdate(envelope.web, 'Web')
       const webAction = envelope.webAction === 'rollback_to_bundled' ? 'rollback_to_bundled' as const : undefined
-      if (webAction === 'rollback_to_bundled' && this.#webResources && !this.#webResources.isBundled) {
+      if (revision === this.#webCheckRevision && webAction === 'rollback_to_bundled' && this.#webResources) {
         await this.#webResources.resetToBundled({ quarantineCurrent: true, reason: 'remote_kill_switch' })
         this.refreshWebVersion()
       }
-      const web = rawWeb &&
+      const web = rawWeb && revision === this.#webCheckRevision && !webAction &&
         compareVersions(rawWeb.version, this.#webVersion) > 0 &&
         !(this.#webResources?.isQuarantined(rawWeb.version)) &&
         this.#webResources?.pendingVersion !== rawWeb.version
         ? rawWeb
         : null
+      // 只保存来源验签后的独立副本，不信任渲染进程回传的元数据。
+      if (web && this.webOtaEnabled && web.signature && web.publishedAt && web.minAppVersion &&
+          web.checksum && web.fileSize > 0) {
+        this.#verifiedWeb = Object.freeze({ ...web })
+      }
       return {
         success: true,
         source: params.source,
@@ -1402,18 +1439,7 @@ export class UpdateService {
     if (!requestedChecksum) {
       throw new ZToolsError(errorCodes.dataCorrupt, t('update.webMissingChecksum'))
     }
-    if (params.minAppVersion !== undefined) {
-      const minimum = normalizeVersion(params.minAppVersion, t('update.target.minHost', { target: t('update.target.web') }))
-      if (compareVersions(this.#appVersion, minimum) < 0) {
-        throw new ZToolsError(errorCodes.notSupported, t('update.appVersionTooLow'))
-      }
-    }
-    if (params.maxAppVersion !== undefined) {
-      const maximum = normalizeVersion(params.maxAppVersion, t('update.target.minHost', { target: t('update.target.web') }))
-      if (compareVersions(this.#appVersion, maximum) > 0) {
-        throw new ZToolsError(errorCodes.notSupported, t('update.appVersionTooLow'))
-      }
-    }
+    this.#assertVerifiedWeb(params)
     const download = await this.#resolveDownload(params, 'web', version, requestedChecksum, signal)
     if (!download) throw new ZToolsError(errorCodes.invalidRequest, t('update.noWebPackage'))
     if (!download.checksum || !(await isUsableDownload(download, signal))) {
@@ -1423,6 +1449,7 @@ export class UpdateService {
       throw new ZToolsError(errorCodes.dataCorrupt, t('update.webPackageCorrupt'))
     }
     signal.throwIfAborted()
+    this.#assertVerifiedWeb(params)
     if (this.#installing.has(download.operationId)) {
       throw new ZToolsError(errorCodes.invalidRequest, t('update.webPackageInProgress'))
     }
@@ -1480,6 +1507,8 @@ export class UpdateService {
   }
 
   async stop(): Promise<void> {
+    this.#webCheckRevision++
+    this.#verifiedWeb = null
     this.#stopping.abort(errorCodes.appStopping)
     this.cancel()
     await Promise.allSettled([...this.#activeDownloads])

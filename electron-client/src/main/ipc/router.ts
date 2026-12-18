@@ -2827,7 +2827,7 @@ export class IpcRouter {
         }
         return {
           success: true,
-          enabled: true,
+          enabled: services.update.webOtaEnabled,
           ...services.webResources.getState()
         }
       },

@@ -1,8 +1,8 @@
-import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { validSshAlias, validSshTunnel, type SshTunnel } from '../../contracts/ssh-proxy.js'
+import { launchWindowsConsoleProcess } from '../platform/windows/console-launcher.js'
 import { runBoundedProcess } from './bounded-process.js'
 
 export const shellArgument = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'"
@@ -76,14 +76,19 @@ export class SshTerminalLauncher {
   }
 }
 
-/** 以独立控制台启动程序；只确认进程已创建，不等待其退出。 */
+/** 以独立控制台启动程序；通过 cmd start 为目标分配新控制台与有效标准输入流，避免 NUL EOF 秒退。 */
 export type ConsoleStart = (file: string, args: string[], env: NodeJS.ProcessEnv) => Promise<void>
-const startConsole: ConsoleStart = (file, args, env) => new Promise((resolve, reject) => {
-  // detached 在 Windows 上为子进程分配新的控制台窗口；不经 shell，参数由 Node 按 Windows 规则转义。
-  const child = spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: false, shell: false, env })
-  child.once('error', () => reject(new Error('System failed to open a new console window')))
-  child.once('spawn', () => { child.unref(); resolve() })
-})
+const startConsole: ConsoleStart = async (file, args, env) => {
+  const systemRoot = env.SystemRoot || env.WINDIR
+  try {
+    await launchWindowsConsoleProcess(file, args, {
+      env,
+      ...(systemRoot ? { systemRoot } : {})
+    })
+  } catch {
+    throw new Error('System failed to open a new console window')
+  }
+}
 /** Windows 终端：SSH 使用系统自带 OpenSSH 客户端；代理终端使用不执行 AutoRun 的 cmd.exe，均不写临时文件。 */
 export class WindowsTerminalLauncher {
   #stopped = false

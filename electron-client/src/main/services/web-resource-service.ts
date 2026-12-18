@@ -987,6 +987,10 @@ export class WebResourceService {
 
   async #resetToBundled(options: { quarantineCurrent?: boolean; reason?: string }): Promise<{ restoredVersion: string }> {
     if (!this.#initialized || !this.#active) throw new Error('WebResourceService is not initialized')
+    // 必须等队列里更早的解压任务结束，才能判断远端撤回是否需要清理待激活版本。
+    if (options.reason === 'remote_kill_switch' && this.isBundled && !this.#pending) {
+      return { restoredVersion: this.#active.version }
+    }
     if (options.quarantineCurrent && this.#active.operationId !== BUNDLED_OPERATION_ID) {
       await this.#addQuarantineEntry(this.#active.version, options.reason ?? 'remote_kill_switch')
     }
