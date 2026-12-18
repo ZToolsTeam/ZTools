@@ -14,6 +14,10 @@ const MAX_ARCHIVE_ENTRIES = 100_000
 const MAX_VERSION_BYTES = 1024 * 1024
 const POINTER_SCHEMA_VERSION = 1
 const TRANSACTION_SCHEMA_VERSION = 1
+const QUARANTINE_SCHEMA_VERSION = 1
+const BOOTING_SCHEMA_VERSION = 1
+const MAX_QUARANTINE_ENTRIES = 20
+const MAX_RETAINED_VERSION_DIRS = 2
 const VERSION_PATTERN = /^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?$/
 const WINDOWS_DEVICE_PATTERN = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i
 
@@ -26,6 +30,41 @@ interface ActivePointer {
   directory: string
   /** 仅内置拷贝（operationId === 'bundled'）记录：拷贝时内置资源的内容指纹，用于发现同版本号的新构建 */
   bundledFingerprint?: string
+}
+
+interface BootingMarker {
+  schemaVersion: typeof BOOTING_SCHEMA_VERSION
+  operationId: string
+  version: string
+  directory: string
+  startedAt: string
+}
+
+interface QuarantineRecord {
+  version: string
+  reason: string
+  quarantinedAt: string
+}
+
+interface QuarantineFile {
+  schemaVersion: typeof QUARANTINE_SCHEMA_VERSION
+  entries: QuarantineRecord[]
+}
+
+export interface WebResourceStateSnapshot {
+  version: string
+  isBundled: boolean
+  pendingVersion: string | null
+  bootingVersion: string | null
+  quarantinedVersions: string[]
+}
+
+export interface WebResourceStageResult {
+  operationId: string
+  version: string
+  root: string
+  previousVersion: string
+  deferred: true
 }
 
 interface BundledInfo {
@@ -338,6 +377,29 @@ function isDirectChild(root: string, candidate: string): boolean {
   return path.dirname(normalizedCandidate) === normalizedRoot
 }
 
+function isBootingMarker(value: unknown): value is BootingMarker {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return record.schemaVersion === BOOTING_SCHEMA_VERSION &&
+    typeof record.operationId === 'string' &&
+    typeof record.version === 'string' &&
+    typeof record.directory === 'string' &&
+    typeof record.startedAt === 'string'
+}
+
+function isQuarantineFile(value: unknown): value is QuarantineFile {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  if (record.schemaVersion !== QUARANTINE_SCHEMA_VERSION || !Array.isArray(record.entries)) return false
+  return record.entries.every((item) =>
+    typeof item === 'object' &&
+    item !== null &&
+    typeof (item as Record<string, unknown>).version === 'string' &&
+    typeof (item as Record<string, unknown>).reason === 'string' &&
+    typeof (item as Record<string, unknown>).quarantinedAt === 'string'
+  )
+}
+
 export class WebResourceService {
   readonly #bundledRoot: string
   readonly #webRoot: string
@@ -345,7 +407,13 @@ export class WebResourceService {
   readonly #stagingRoot: string
   readonly #transactionRoot: string
   readonly #pointerPath: string
+  readonly #pendingPointerPath: string
+  readonly #bootingMarkerPath: string
+  readonly #quarantinePath: string
   #active: ActivePointer | undefined
+  #pending: ActivePointer | undefined
+  #booting: BootingMarker | undefined
+  #quarantined: QuarantineRecord[] = []
   #initialized = false
   #pendingOperationId: string | undefined
   #mutationQueue: Promise<void> = Promise.resolve()
@@ -357,6 +425,9 @@ export class WebResourceService {
     this.#stagingRoot = path.join(this.#webRoot, 'staging')
     this.#transactionRoot = path.join(this.#webRoot, 'transactions')
     this.#pointerPath = path.join(this.#webRoot, 'active.json')
+    this.#pendingPointerPath = path.join(this.#webRoot, 'pending.json')
+    this.#bootingMarkerPath = path.join(this.#webRoot, 'booting.json')
+    this.#quarantinePath = path.join(this.#webRoot, 'quarantine.json')
   }
 
   get root(): string {
@@ -367,6 +438,31 @@ export class WebResourceService {
   get version(): string {
     if (!this.#active) throw new Error('WebResourceService is not initialized')
     return this.#active.version
+  }
+
+  get isBundled(): boolean {
+    if (!this.#active) throw new Error('WebResourceService is not initialized')
+    return this.#active.operationId === BUNDLED_OPERATION_ID
+  }
+
+  get pendingVersion(): string | null {
+    return this.#pending?.version ?? null
+  }
+
+  isQuarantined(version: string): boolean {
+    const normalized = version.trim()
+    return this.#quarantined.some((entry) => entry.version === normalized)
+  }
+
+  getState(): WebResourceStateSnapshot {
+    if (!this.#active) throw new Error('WebResourceService is not initialized')
+    return {
+      version: this.#active.version,
+      isBundled: this.#active.operationId === BUNDLED_OPERATION_ID,
+      pendingVersion: this.#pending?.version ?? null,
+      bootingVersion: this.#booting?.version ?? null,
+      quarantinedVersions: this.#quarantined.map((entry) => entry.version)
+    }
   }
 
   async initialize(): Promise<void> {
@@ -380,15 +476,57 @@ export class WebResourceService {
     await requireOrdinaryDirectory(this.#stagingRoot, 'Web staging directory is not an ordinary directory')
     await requireOrdinaryDirectory(this.#transactionRoot, 'Web transactions directory is not an ordinary directory')
     await this.#recoverTransactions()
+    this.#quarantined = await this.#readQuarantineList()
+
+    // 冷启动闪退检测：若上次启动热更槽位未完成健康确认即退出，直接拉黑该版本并准备回退内置
+    const staleBooting = await this.#readBootingMarker()
+    if (staleBooting) {
+      await this.#addQuarantineEntry(staleBooting.version, 'boot_crash_unconfirmed')
+      await fs.rm(this.#bootingMarkerPath, { force: true }).catch(() => undefined)
+      console.warn('Detected unconfirmed web OTA boot; quarantined version and falling back', {
+        version: staleBooting.version,
+        operationId: staleBooting.operationId
+      })
+    }
 
     let active = await this.#readActivePointer()
-    if (!active) {
-      // 首次启动或指针损坏：内置资源必须可用，否则启动失败（保持原有行为）
-      active = await this.#installBundled(await this.#inspectBundled())
-    } else {
-      active = await this.#refreshFromBundledIfNeeded(active)
+    let promotedPending = false
+    const pending = await this.#readPointerFile(this.#pendingPointerPath)
+    if (pending) {
+      if (this.isQuarantined(pending.version)) {
+        await fs.rm(this.#pendingPointerPath, { force: true }).catch(() => undefined)
+      } else {
+        await atomicWriteJson(this.#pointerPath, pending)
+        await fs.rm(this.#pendingPointerPath, { force: true }).catch(() => undefined)
+        active = pending
+        promotedPending = true
+        console.info('Promoted pending web OTA slot on startup', {
+          version: pending.version,
+          operationId: pending.operationId
+        })
+      }
     }
+
+    if (!active || (active.operationId !== BUNDLED_OPERATION_ID && this.isQuarantined(active.version))) {
+      // 首次启动、指针损坏或当前热更版本已被拉黑：切回内置兜底资源
+      active = await this.#installBundled(await this.#inspectBundled())
+      promotedPending = false
+    } else {
+      const before = active
+      active = await this.#refreshFromBundledIfNeeded(active)
+      if (active.operationId === BUNDLED_OPERATION_ID && before.operationId !== BUNDLED_OPERATION_ID) {
+        promotedPending = false
+      }
+    }
+
     this.#active = active
+    this.#pending = undefined
+    if (promotedPending && active.operationId !== BUNDLED_OPERATION_ID) {
+      await this.#writeBootingMarker(active)
+    } else {
+      this.#booting = undefined
+      await fs.rm(this.#bootingMarkerPath, { force: true }).catch(() => undefined)
+    }
     this.#initialized = true
   }
 
@@ -467,6 +605,55 @@ export class WebResourceService {
     return task
   }
 
+  /**
+   * 静默准备热更新槽位（不切换当前运行中的 active.json，等待下次冷启动或安全空闲时激活）。
+   */
+  async stageArchive(
+    archivePath: string,
+    requestedVersion: string,
+    signal: AbortSignal = new AbortController().signal
+  ): Promise<WebResourceStageResult> {
+    const previous = this.#mutationQueue
+    const task = previous.then(() => this.#stageArchive(archivePath, requestedVersion, signal))
+    this.#mutationQueue = task.then(() => undefined, () => undefined)
+    return task
+  }
+
+  /** 将已准备的 pending 槽位原子切换为 active 并写入 booting 守卫标记 */
+  async activatePending(): Promise<WebResourceUpdateResult | null> {
+    const previous = this.#mutationQueue
+    const task = previous.then(() => this.#activatePending())
+    this.#mutationQueue = task.then(() => undefined, () => undefined)
+    return task
+  }
+
+  /** 渲染层完成健康握手后清除 booting 标记并清理过期历史版本目录 */
+  async confirmBootHealthy(): Promise<void> {
+    const previous = this.#mutationQueue
+    const task = previous.then(() => this.#confirmBootHealthy())
+    this.#mutationQueue = task.then(() => undefined, () => undefined)
+    return task
+  }
+
+  /** 启动超时/加载失败/进程崩溃时拉黑坏版本并原子回退到内置版本 */
+  async quarantineAndRollbackToBundled(
+    failedVersion?: string,
+    reason = 'health_check_failed'
+  ): Promise<{ restoredVersion: string; quarantinedVersion: string | null }> {
+    const previous = this.#mutationQueue
+    const task = previous.then(() => this.#quarantineAndRollbackToBundled(failedVersion, reason))
+    this.#mutationQueue = task.then(() => undefined, () => undefined)
+    return task
+  }
+
+  /** 用户设置页手动重置或远端 killSwitch 撤回时回退内置版本 */
+  async resetToBundled(options: { quarantineCurrent?: boolean; reason?: string } = {}): Promise<{ restoredVersion: string }> {
+    const previous = this.#mutationQueue
+    const task = previous.then(() => this.#resetToBundled(options))
+    this.#mutationQueue = task.then(() => undefined, () => undefined)
+    return task
+  }
+
   async confirm(operationId: string): Promise<void> {
     const previous = this.#mutationQueue
     const task = previous.then(() => this.#confirm(operationId))
@@ -481,16 +668,7 @@ export class WebResourceService {
     return task
   }
 
-  async #applyArchive(
-    archivePath: string,
-    requestedVersion: string,
-    signal: AbortSignal
-  ): Promise<WebResourceUpdateResult> {
-    if (!this.#initialized || !this.#active) throw new Error('WebResourceService is not initialized')
-    if (this.#pendingOperationId) {
-      throw new ZToolsError(errorCodes.invalidRequest, 'A pending web resource transaction already exists')
-    }
-    const version = normalizeVersion(requestedVersion)
+  async #validateArchiveFile(archivePath: string): Promise<string> {
     const archive = path.resolve(archivePath)
     if (path.extname(archive).toLowerCase() !== '.zip') {
       throw new ZToolsError(errorCodes.invalidRequest, 'Web update package must be a ZIP archive')
@@ -502,6 +680,20 @@ export class WebResourceService {
     if (archiveStats.size > WEB_ARCHIVE_LIMIT) {
       throw new ZToolsError(errorCodes.fileTooLarge, 'Web update package exceeds size limit')
     }
+    return archive
+  }
+
+  async #applyArchive(
+    archivePath: string,
+    requestedVersion: string,
+    signal: AbortSignal
+  ): Promise<WebResourceUpdateResult> {
+    if (!this.#initialized || !this.#active) throw new Error('WebResourceService is not initialized')
+    if (this.#pendingOperationId) {
+      throw new ZToolsError(errorCodes.invalidRequest, 'A pending web resource transaction already exists')
+    }
+    const version = normalizeVersion(requestedVersion)
+    const archive = await this.#validateArchiveFile(archivePath)
     requireNotAborted(signal)
 
     const operationId = randomUUID()
@@ -651,8 +843,165 @@ export class WebResourceService {
     }
   }
 
-  async #readActivePointer(): Promise<ActivePointer | undefined> {
-    const value = await readJson(this.#pointerPath)
+  async #stageArchive(
+    archivePath: string,
+    requestedVersion: string,
+    signal: AbortSignal
+  ): Promise<WebResourceStageResult> {
+    if (!this.#initialized || !this.#active) throw new Error('WebResourceService is not initialized')
+    const version = normalizeVersion(requestedVersion)
+    if (this.isQuarantined(version)) {
+      throw new ZToolsError(errorCodes.invalidRequest, `Web update version ${version} is quarantined`)
+    }
+    const archive = await this.#validateArchiveFile(archivePath)
+    requireNotAborted(signal)
+
+    const operationId = randomUUID()
+    const staging = path.join(this.#stagingRoot, operationId)
+    const directory = `web-${version}-${operationId}`
+    const destination = path.join(this.#versionsRoot, directory)
+    const next: ActivePointer = {
+      schemaVersion: POINTER_SCHEMA_VERSION,
+      operationId,
+      version,
+      directory
+    }
+    const previousPending = this.#pending
+    try {
+      await fs.mkdir(staging, { recursive: false })
+      await this.#extractArchive(archive, staging, signal)
+      requireNotAborted(signal)
+      await validateWebRoot(staging, version)
+      await fs.rename(staging, destination)
+      await atomicWriteJson(this.#pendingPointerPath, next)
+      this.#pending = next
+      if (
+        previousPending &&
+        previousPending.directory !== next.directory &&
+        previousPending.directory !== this.#active.directory &&
+        isSafeDirectoryName(previousPending.directory)
+      ) {
+        const obsoleteDir = path.join(this.#versionsRoot, previousPending.directory)
+        if (isDirectChild(this.#versionsRoot, obsoleteDir)) {
+          await fs.rm(obsoleteDir, { recursive: true, force: true }).catch(() => undefined)
+        }
+      }
+      console.info('Web OTA slot staged for deferred activation', {
+        operationId,
+        version,
+        activeVersion: this.#active.version
+      })
+      return {
+        operationId,
+        version,
+        root: destination,
+        previousVersion: this.#active.version,
+        deferred: true
+      }
+    } catch (error) {
+      await fs.rm(staging, { recursive: true, force: true }).catch(() => undefined)
+      await fs.rm(destination, { recursive: true, force: true }).catch(() => undefined)
+      throw error instanceof ZToolsError
+        ? error
+        : new ZToolsError(errorCodes.dataCorrupt, 'Failed to extract or stage web update package')
+    }
+  }
+
+  async #activatePending(): Promise<WebResourceUpdateResult | null> {
+    if (!this.#initialized || !this.#active) throw new Error('WebResourceService is not initialized')
+    const pending = this.#pending ?? await this.#readPointerFile(this.#pendingPointerPath)
+    if (!pending) return null
+    if (this.isQuarantined(pending.version)) {
+      this.#pending = undefined
+      await fs.rm(this.#pendingPointerPath, { force: true }).catch(() => undefined)
+      return null
+    }
+    const previous = this.#active
+    await validateWebRoot(path.join(this.#versionsRoot, pending.directory), pending.version)
+    await this.#writeBootingMarker(pending)
+    await atomicWriteJson(this.#pointerPath, pending)
+    await fs.rm(this.#pendingPointerPath, { force: true }).catch(() => undefined)
+    this.#active = pending
+    this.#pending = undefined
+    console.info('Activated pending web OTA slot', {
+      operationId: pending.operationId,
+      version: pending.version,
+      previousVersion: previous.version
+    })
+    return {
+      operationId: pending.operationId,
+      version: pending.version,
+      root: path.join(this.#versionsRoot, pending.directory),
+      previousVersion: previous.version
+    }
+  }
+
+  async #confirmBootHealthy(): Promise<void> {
+    if (!this.#initialized || !this.#active) return
+    this.#booting = undefined
+    await fs.rm(this.#bootingMarkerPath, { force: true }).catch(() => undefined)
+    await this.#pruneOldVersions().catch((error: unknown) => {
+      console.warn('Pruning old web OTA versions failed', { error })
+    })
+  }
+
+  async #quarantineAndRollbackToBundled(
+    failedVersion?: string,
+    reason = 'health_check_failed'
+  ): Promise<{ restoredVersion: string; quarantinedVersion: string | null }> {
+    if (!this.#initialized || !this.#active) throw new Error('WebResourceService is not initialized')
+    const targetVersion = failedVersion
+      ?? this.#booting?.version
+      ?? (this.#active.operationId !== BUNDLED_OPERATION_ID ? this.#active.version : undefined)
+    let quarantinedVersion: string | null = null
+    if (targetVersion) {
+      await this.#addQuarantineEntry(targetVersion, reason)
+      quarantinedVersion = targetVersion
+    }
+    if (this.#pending && targetVersion && this.#pending.version === targetVersion) {
+      this.#pending = undefined
+      await fs.rm(this.#pendingPointerPath, { force: true }).catch(() => undefined)
+    }
+    this.#booting = undefined
+    await fs.rm(this.#bootingMarkerPath, { force: true }).catch(() => undefined)
+    const previousActive = this.#active
+    const bundled = await this.#installBundled(await this.#inspectBundled())
+    this.#active = bundled
+    if (
+      previousActive.operationId !== BUNDLED_OPERATION_ID &&
+      previousActive.directory !== bundled.directory &&
+      isSafeDirectoryName(previousActive.directory)
+    ) {
+      const badDir = path.join(this.#versionsRoot, previousActive.directory)
+      if (isDirectChild(this.#versionsRoot, badDir)) {
+        await fs.rm(badDir, { recursive: true, force: true }).catch(() => undefined)
+      }
+    }
+    console.warn('Quarantined web OTA version and restored bundled resources', {
+      quarantinedVersion,
+      reason,
+      restoredVersion: bundled.version
+    })
+    return { restoredVersion: bundled.version, quarantinedVersion }
+  }
+
+  async #resetToBundled(options: { quarantineCurrent?: boolean; reason?: string }): Promise<{ restoredVersion: string }> {
+    if (!this.#initialized || !this.#active) throw new Error('WebResourceService is not initialized')
+    if (options.quarantineCurrent && this.#active.operationId !== BUNDLED_OPERATION_ID) {
+      await this.#addQuarantineEntry(this.#active.version, options.reason ?? 'remote_kill_switch')
+    }
+    this.#pending = undefined
+    this.#booting = undefined
+    await fs.rm(this.#pendingPointerPath, { force: true }).catch(() => undefined)
+    await fs.rm(this.#bootingMarkerPath, { force: true }).catch(() => undefined)
+    const bundled = await this.#installBundled(await this.#inspectBundled())
+    this.#active = bundled
+    await this.#pruneOldVersions().catch(() => undefined)
+    return { restoredVersion: bundled.version }
+  }
+
+  async #readPointerFile(pointerPath: string): Promise<ActivePointer | undefined> {
+    const value = await readJson(pointerPath)
     if (!isPointer(value) || !isSafeDirectoryName(value.directory)) return undefined
     if (!isWithin(this.#versionsRoot, path.join(this.#versionsRoot, value.directory))) return undefined
     try {
@@ -660,6 +1009,74 @@ export class WebResourceService {
       return value
     } catch {
       return undefined
+    }
+  }
+
+  async #readActivePointer(): Promise<ActivePointer | undefined> {
+    return this.#readPointerFile(this.#pointerPath)
+  }
+
+  async #readBootingMarker(): Promise<BootingMarker | undefined> {
+    const value = await readJson(this.#bootingMarkerPath)
+    return isBootingMarker(value) ? value : undefined
+  }
+
+  async #writeBootingMarker(pointer: ActivePointer): Promise<void> {
+    const marker: BootingMarker = {
+      schemaVersion: BOOTING_SCHEMA_VERSION,
+      operationId: pointer.operationId,
+      version: pointer.version,
+      directory: pointer.directory,
+      startedAt: new Date().toISOString()
+    }
+    await atomicWriteJson(this.#bootingMarkerPath, marker)
+    this.#booting = marker
+  }
+
+  async #readQuarantineList(): Promise<QuarantineRecord[]> {
+    const value = await readJson(this.#quarantinePath)
+    if (!isQuarantineFile(value)) return []
+    return value.entries.slice(-MAX_QUARANTINE_ENTRIES)
+  }
+
+  async #addQuarantineEntry(version: string, reason: string): Promise<void> {
+    const normalized = version.trim()
+    if (!normalized) return
+    const filtered = this.#quarantined.filter((item) => item.version !== normalized)
+    filtered.push({
+      version: normalized,
+      reason: reason.slice(0, 128),
+      quarantinedAt: new Date().toISOString()
+    })
+    const trimmed = filtered.slice(-MAX_QUARANTINE_ENTRIES)
+    this.#quarantined = trimmed
+    const file: QuarantineFile = {
+      schemaVersion: QUARANTINE_SCHEMA_VERSION,
+      entries: trimmed
+    }
+    await atomicWriteJson(this.#quarantinePath, file)
+  }
+
+  async #pruneOldVersions(): Promise<void> {
+    if (!this.#active) return
+    const keep = new Set<string>([this.#active.directory])
+    if (this.#pending) keep.add(this.#pending.directory)
+    const entries = await fs.readdir(this.#versionsRoot, { withFileTypes: true }).catch(() => [])
+    const candidates: Array<{ name: string; mtimeMs: number }> = []
+    for (const entry of entries) {
+      if (!entry.isDirectory() || keep.has(entry.name) || !isSafeDirectoryName(entry.name)) continue
+      const target = path.join(this.#versionsRoot, entry.name)
+      const stat = await fs.stat(target).catch(() => undefined)
+      candidates.push({ name: entry.name, mtimeMs: stat?.mtimeMs ?? 0 })
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    const extraKeepSlots = Math.max(0, MAX_RETAINED_VERSION_DIRS - keep.size)
+    const toDelete = candidates.slice(extraKeepSlots)
+    for (const item of toDelete) {
+      const target = path.join(this.#versionsRoot, item.name)
+      if (isDirectChild(this.#versionsRoot, target)) {
+        await fs.rm(target, { recursive: true, force: true }).catch(() => undefined)
+      }
     }
   }
 

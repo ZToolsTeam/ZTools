@@ -8283,8 +8283,41 @@
         return {
           success: r.success === true,
           app: r.app ?? null,
-          web: r.web ?? null
+          web: r.web ?? null,
+          ...(r.webAction ? { webAction: r.webAction } : {})
         }
+      }
+
+      /**
+       * 查询前端渲染层热更新状态（当前版本、是否内置、待生效版本、隔离拉黑列表）
+       * @returns {Promise<object>}
+       */
+      async getWebStatus() {
+        return (await this.transport.call('update_web_status', {})) || { success: false }
+      }
+
+      /**
+       * 渲染层挂载完成健康握手，清除主进程 booting 守卫标记
+       * @returns {Promise<object>}
+       */
+      async confirmWebHealth() {
+        return (await this.transport.call('update_web_confirm_health', {})) || { success: false }
+      }
+
+      /**
+       * 立即激活已准备就绪的待生效热更新槽位并重载主窗口
+       * @returns {Promise<object>}
+       */
+      async applyPendingWebUpdate() {
+        return (await this.transport.call('update_web_apply_pending', {})) || { success: false }
+      }
+
+      /**
+       * 重置前端界面资源为安装包内置兜底版本并重载主窗口
+       * @returns {Promise<object>}
+       */
+      async resetWebToBundled() {
+        return (await this.transport.call('update_web_reset_bundled', {})) || { success: false }
       }
 
       /**

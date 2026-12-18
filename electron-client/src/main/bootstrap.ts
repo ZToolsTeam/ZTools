@@ -777,6 +777,71 @@ function createMainWindowInstance(): BrowserWindow {
       updateMainWindowTheme(window, nativeTheme.shouldUseDarkColors, currentAccent, process.platform, currentScheme)
     }
   })
+  const WEB_OTA_BOOT_WATCHDOG_MS = 25_000
+  const WEB_OTA_IDLE_ACTIVATE_MS = 60_000
+  let webOtaBootWatchdog: ReturnType<typeof setTimeout> | undefined
+  let webOtaIdleTimer: ReturnType<typeof setTimeout> | undefined
+  let webOtaRollbackInProgress = false
+
+  const clearWebOtaBootWatchdog = (): void => {
+    if (webOtaBootWatchdog) {
+      clearTimeout(webOtaBootWatchdog)
+      webOtaBootWatchdog = undefined
+    }
+  }
+
+  const clearWebOtaIdleTimer = (): void => {
+    if (webOtaIdleTimer) {
+      clearTimeout(webOtaIdleTimer)
+      webOtaIdleTimer = undefined
+    }
+  }
+
+  const triggerWebOtaRollback = async (reason: string): Promise<void> => {
+    clearWebOtaBootWatchdog()
+    if (webOtaRollbackInProgress || !webResources || webResources.isBundled) return
+    webOtaRollbackInProgress = true
+    try {
+      const rollback = await webResources.quarantineAndRollbackToBundled(undefined, reason)
+      services?.update.refreshWebVersion()
+      lifecycleLog('WARN', 'Web OTA health guard triggered automatic rollback to bundled resources', {
+        reason,
+        quarantinedVersion: rollback.quarantinedVersion,
+        restoredVersion: rollback.restoredVersion
+      })
+      if (!window.isDestroyed()) {
+        await window.loadURL('ztools://web/index.html').catch(() => undefined)
+      }
+    } catch (error) {
+      lifecycleLog('ERROR', 'Web OTA automatic rollback failed', { reason }, error)
+    } finally {
+      webOtaRollbackInProgress = false
+    }
+  }
+
+  const armWebOtaBootWatchdog = (): void => {
+    clearWebOtaBootWatchdog()
+    if (!webResources || webResources.isBundled) return
+    webOtaBootWatchdog = setTimeout(() => {
+      webOtaBootWatchdog = undefined
+      if (webResources && webResources.getState().bootingVersion) {
+        void triggerWebOtaRollback('watchdog_timeout')
+      }
+    }, WEB_OTA_BOOT_WATCHDOG_MS)
+  }
+
+  armWebOtaBootWatchdog()
+
+  window.webContents.on('did-fail-load', (_event, _code, _desc, _url, isMainFrame) => {
+    if (isMainFrame && webResources && !webResources.isBundled && webResources.getState().bootingVersion) {
+      void triggerWebOtaRollback('did_fail_load')
+    }
+  })
+  window.webContents.on('render-process-gone', () => {
+    if (webResources && !webResources.isBundled && webResources.getState().bootingVersion) {
+      void triggerWebOtaRollback('render_process_gone')
+    }
+  })
   window.webContents.on('did-finish-load', () => {
     if (!window.isDestroyed()) {
       router?.flushStartupHotkeyConflicts()
@@ -793,6 +858,7 @@ function createMainWindowInstance(): BrowserWindow {
     void requestMainWindowClose('closeButton')
   })
   window.on('show', () => {
+    clearWebOtaIdleTimer()
     trayWindowRestore.recordSurfaceShown('dashboard')
   })
   window.on('blur', () => {
@@ -800,8 +866,28 @@ function createMainWindowInstance(): BrowserWindow {
   })
   window.on('hide', () => {
     router?.setRecorderCaptureActive(false)
+    clearWebOtaIdleTimer()
+    if (webResources?.pendingVersion) {
+      webOtaIdleTimer = setTimeout(() => {
+        webOtaIdleTimer = undefined
+        if (window.isDestroyed() || window.isVisible() || !webResources?.pendingVersion) return
+        if (registry.hasActivePlugins()) return
+        void webResources.activatePending()
+          .then(async (activated) => {
+            if (!activated || window.isDestroyed()) return
+            services?.update.refreshWebVersion()
+            armWebOtaBootWatchdog()
+            await window.loadURL('ztools://web/index.html')
+          })
+          .catch((error: unknown) => {
+            lifecycleLog('WARN', 'Idle Web OTA activation failed', undefined, error)
+          })
+      }, WEB_OTA_IDLE_ACTIVATE_MS)
+    }
   })
   window.once('closed', () => {
+    clearWebOtaBootWatchdog()
+    clearWebOtaIdleTimer()
     router?.setRecorderCaptureActive(false)
     if (mainWindow === window) mainWindow = null
     if (!applicationLifecycle.cancellationRequested && !quitAllowed &&

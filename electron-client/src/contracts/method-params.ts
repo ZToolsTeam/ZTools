@@ -501,6 +501,11 @@ export interface UpdatePackageParams {
   checksum: string
   fileSize: number
   minAppVersion?: string
+  maxAppVersion?: string
+  signature?: string
+  publishedAt?: string
+  urgency?: 'normal' | 'urgent'
+  mode?: 'deferred' | 'immediate'
 }
 
 export interface PrivilegedExecuteParams {
@@ -1446,9 +1451,18 @@ function validateAnalyticsReport(params: Record<string, unknown>): void {
 }
 
 function validateUpdatePackage(params: Record<string, unknown>, requirePackage: boolean): void {
-  rejectUnknownKeys(params, ['type', 'version', 'downloadUrl', 'checksum', 'fileSize', 'minAppVersion'])
+  rejectUnknownKeys(params, [
+    'type', 'version', 'downloadUrl', 'checksum', 'fileSize',
+    'minAppVersion', 'maxAppVersion', 'signature', 'publishedAt', 'urgency', 'mode'
+  ])
   if (params.type !== undefined && params.type !== 'app' && params.type !== 'web') {
     throw new ZToolsError(errorCodes.invalidRequest, 'Invalid type')
+  }
+  if (params.urgency !== undefined && params.urgency !== 'normal' && params.urgency !== 'urgent') {
+    throw new ZToolsError(errorCodes.invalidRequest, 'Invalid urgency')
+  }
+  if (params.mode !== undefined && params.mode !== 'deferred' && params.mode !== 'immediate') {
+    throw new ZToolsError(errorCodes.invalidRequest, 'Invalid mode')
   }
   const packageKeys = ['version', 'downloadUrl', 'checksum', 'fileSize'] as const
   const suppliedPackageKeys = packageKeys.filter((key) => params[key] !== undefined)
@@ -1471,6 +1485,18 @@ function validateUpdatePackage(params: Record<string, unknown>, requirePackage: 
     if (!/^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?$/.test(minAppVersion)) {
       throw new ZToolsError(errorCodes.invalidRequest, 'Invalid minAppVersion format')
     }
+  }
+  if (params.maxAppVersion !== undefined) {
+    const maxAppVersion = requireString(params, 'maxAppVersion', { min: 1, max: 64 })
+    if (!/^\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.-]+)?$/.test(maxAppVersion)) {
+      throw new ZToolsError(errorCodes.invalidRequest, 'Invalid maxAppVersion format')
+    }
+  }
+  if (params.signature !== undefined) {
+    requireString(params, 'signature', { min: 1, max: 512 })
+  }
+  if (params.publishedAt !== undefined) {
+    requireString(params, 'publishedAt', { min: 1, max: 64 })
   }
 }
 
@@ -1862,6 +1888,10 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       return
     case 'update_get_version':
     case 'update_cancel':
+    case 'update_web_status':
+    case 'update_web_apply_pending':
+    case 'update_web_reset_bundled':
+    case 'update_web_confirm_health':
     case 'builtin_restart_explorer':
       rejectUnknownKeys(params, [])
       return

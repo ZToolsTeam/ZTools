@@ -4,7 +4,7 @@ import { ref, computed, onMounted } from 'vue'
 import { formatVersionForDisplay } from '@/utils/versionDisplay'
 import { RcButton, RcCard } from '@/components/base'
 import BrandMark from '@/components/BrandMark.vue'
-import { isUpdateUnsupported } from '@/composables/useAppUpdate'
+import { isUpdateUnsupported, isAutoWebOtaEnabled, setAutoWebOtaEnabled } from '@/composables/useAppUpdate'
 import { isMacOS, isWindows } from '@/utils/platform'
 import { EDITION, isOnline } from '@edition'
 import { useAppI18n } from '@/i18n'
@@ -12,6 +12,12 @@ import { resolveErrorMessage } from '@/utils/errorMessage'
 
 const { t } = useAppI18n()
 const appVersion = ref('--')
+const webVersion = ref('--')
+const webIsBundled = ref(true)
+const pendingWebVersion = ref(null)
+const autoWebOta = ref(isAutoWebOtaEnabled())
+const applyingWebOta = ref(false)
+const resettingWebOta = ref(false)
 const checking = ref(false)
 const isOfficialEdition = EDITION === 'commercial'
 const platformName = computed(() => isMacOS() ? 'macOS' : isWindows() ? 'Windows' : t('about.unknownPlatform'))
@@ -22,16 +28,66 @@ const repositories = computed(() => [
   { label: t('about.pluginRepo'), name: 'ZTools-extensions', url: 'https://github.com/ZToolsTeam/ZTools-extensions' }
 ])
 
+async function refreshWebOtaStatus() {
+  try {
+    const status = await window.ztools?.update?.getWebStatus?.()
+    if (status?.success) {
+      webVersion.value = formatVersionForDisplay(status.version)
+      webIsBundled.value = status.isBundled !== false
+      pendingWebVersion.value = status.pendingVersion ? formatVersionForDisplay(status.pendingVersion) : null
+    }
+  } catch (e) {
+    console.warn('获取界面热更新状态失败:', e)
+  }
+}
+
 onMounted(async () => {
   try {
     if (window.ztools && window.ztools.sys) {
       const ver = await window.ztools.sys.getCurrentVersion()
       appVersion.value = formatVersionForDisplay(ver.appVersion)
+      if (ver.webVersion) webVersion.value = formatVersionForDisplay(ver.webVersion)
     }
+    await refreshWebOtaStatus()
   } catch (e) {
     console.error('获取版本号失败:', e)
   }
 })
+
+function handleToggleAutoWebOta(event) {
+  const checked = Boolean(event?.target?.checked)
+  autoWebOta.value = checked
+  setAutoWebOtaEnabled(checked)
+}
+
+async function handleApplyPendingWebOta() {
+  if (applyingWebOta.value) return
+  applyingWebOta.value = true
+  try {
+    const res = await window.ztools?.update?.applyPendingWebUpdate?.()
+    if (!res?.applied) {
+      window.__ztoolsToast?.('info', t('about.alreadyLatest'))
+    }
+  } catch (error) {
+    window.__ztoolsToast?.('error', resolveErrorMessage(error, 'about.webUpdateIncomplete'))
+  } finally {
+    applyingWebOta.value = false
+  }
+}
+
+async function handleResetWebOta() {
+  if (resettingWebOta.value) return
+  resettingWebOta.value = true
+  try {
+    await window.ztools?.update?.resetWebToBundled?.()
+    await refreshWebOtaStatus()
+    window.__ztoolsToast?.('success', t('about.webResetDone'))
+  } catch (error) {
+    window.__ztoolsToast?.('error', resolveErrorMessage(error, 'common.unknownError'))
+  } finally {
+    resettingWebOta.value = false
+  }
+}
 
 function presentUpdateFailure(type, reason, data = null) {
   window.__showUpdateFailure?.(type, reason, data)
@@ -52,9 +108,12 @@ async function handleCheckUpdate() {
         window.__showUpdateNotification?.('app', result.app)
       } else if (result.web) {
         try {
-          const ok = await window.__silentWebUpdate?.(result.web)
+          const ok = await window.__silentWebUpdate?.(result.web, { source: 'manual', mode: 'deferred' })
           if (!ok) {
             presentUpdateFailure('web', t('about.webUpdateIncomplete'), result.web)
+          } else {
+            await refreshWebOtaStatus()
+            window.__ztoolsToast?.('success', t('about.webUpdateReadyHint'))
           }
         } catch (error) {
           if (error?.code === 'APP_STOPPING') return
@@ -136,6 +195,43 @@ function handleOpenLink(url) {
       <!-- Specs & Open Source Card -->
       <RcCard class="w-full text-left" padding="p-0">
         <div class="about-specs divide-y divide-[var(--rc-border-subtle)]">
+          <div class="flex items-center justify-between py-3 px-4">
+            <span class="text-[var(--rc-text-secondary)]">{{ t('about.webVersion') }}</span>
+            <div class="inline-flex items-center gap-2">
+              <span class="font-medium font-mono text-[var(--rc-text-primary)]">
+                {{ webVersion }} · {{ webIsBundled ? t('about.webSourceBundled') : t('about.webSourceOta') }}
+              </span>
+              <RcButton
+                v-if="pendingWebVersion"
+                size="sm"
+                variant="primary"
+                :loading="applyingWebOta"
+                @click="handleApplyPendingWebOta"
+              >
+                {{ t('about.webApplyPending', { version: pendingWebVersion }) }}
+              </RcButton>
+              <RcButton
+                v-else-if="!webIsBundled"
+                size="sm"
+                variant="ghost"
+                :loading="resettingWebOta"
+                @click="handleResetWebOta"
+              >
+                {{ t('about.webResetBundled') }}
+              </RcButton>
+            </div>
+          </div>
+          <div v-if="isOnline" class="flex items-center justify-between py-3 px-4">
+            <span class="text-[var(--rc-text-secondary)]">{{ t('about.autoWebOta') }}</span>
+            <label class="inline-flex items-center gap-2 cursor-pointer text-[var(--rc-text-primary)]">
+              <input
+                type="checkbox"
+                :checked="autoWebOta"
+                @change="handleToggleAutoWebOta"
+              >
+              <span class="text-xs text-[var(--rc-text-secondary)]">{{ autoWebOta ? t('about.autoWebOtaOn') : t('about.autoWebOtaOff') }}</span>
+            </label>
+          </div>
           <div class="flex items-center justify-between py-3 px-4">
             <span class="text-[var(--rc-text-secondary)]">{{ t('about.coreArch') }}</span>
             <span class="font-medium text-[var(--rc-text-primary)]">Electron + Vue 3</span>

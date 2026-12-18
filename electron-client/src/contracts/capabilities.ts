@@ -57,6 +57,10 @@ export const methodCapabilities = {
   update_download_start: ['main'],
   update_install_start: ['main'],
   update_cancel: ['main'],
+  update_web_status: ['main'],
+  update_web_apply_pending: ['main'],
+  update_web_reset_bundled: ['main'],
+  update_web_confirm_health: ['main'],
   privileged_execute: ['main', 'plugin'],
   builtin_reg_write: ['main', 'plugin'],
   builtin_reg_delete: ['main', 'plugin'],
@@ -581,6 +585,10 @@ export const PRIVILEGED_METHODS = new Set<AllowedMethod>([
   'update_download_start',
   'update_install_start',
   'update_cancel',
+  'update_web_status',
+  'update_web_apply_pending',
+  'update_web_reset_bundled',
+  'update_web_confirm_health',
 
   // 6. 底层原生特权执行与注册表写入
   'privileged_execute',

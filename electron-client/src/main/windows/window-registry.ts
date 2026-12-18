@@ -131,6 +131,13 @@ export class WindowRegistry {
     this.#reportRemovedListenerErrors(listenerErrors, 'WindowRegistry.clear notification failed')
   }
 
+  hasActivePlugins(): boolean {
+    for (const caller of this.#callers.values()) {
+      if (caller.type === 'plugin') return true
+    }
+    return false
+  }
+
   #remove(webContentsId: number): void {
     const caller = this.#callers.get(webContentsId)
     const removed = this.#callers.delete(webContentsId)

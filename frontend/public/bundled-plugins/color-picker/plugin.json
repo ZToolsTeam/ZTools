@@ -1,7 +1,7 @@
 {
   "id": "color-picker",
   "name": "屏幕取色与配色",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "跨平台像素级放大镜全局屏幕取色，支持 HEX / RGB / HSL / OKLCH / CMYK 实时互转、WCAG 无障碍对比度检测与调色板收藏",
   "author": "ZTools Team",
   "entry": "dist/index.js",

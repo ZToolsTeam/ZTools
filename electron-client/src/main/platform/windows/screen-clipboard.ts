@@ -4,6 +4,7 @@ import {
   captureWindowsDisplaySnapshots,
   type NativeCaptureImageLike
 } from './native-screen-capture.js'
+import { inspectCaptureImage } from '../common/capture-diagnostics.js'
 import {
   createElectronScreenAdapter,
   type ElectronScreenClipboardApi
@@ -41,10 +42,25 @@ export function createWindowsScreenClipboardAdapters(
               createNativeImage: (buf: Buffer) => createFromBuffer(buf) as unknown as NativeCaptureImageLike
             })
             if (snapshots && snapshots.length > 0) {
-              return snapshots.map(snap => ({
-                displayId: String(snap.displayId),
-                image: snap.image
-              }))
+              const hasBlack = snapshots.some(snap => snap.allBlack === true)
+              if (!hasBlack) {
+                return snapshots.map(snap => ({
+                  displayId: String(snap.displayId),
+                  image: snap.image
+                }))
+              }
+              console.warn('[WindowsScreenAdapter] 原生抓屏疑似全黑，尝试回退 desktopCapturer 交叉验证')
+              const fallbackSources = await baseScreen.getSources(thumbnailSize)
+              const nativeById = new Map(snapshots.map(s => [String(s.displayId), s]))
+              return snapshots.map(snap => {
+                const id = String(snap.displayId)
+                const fb = fallbackSources.find(item => item.displayId === id) ?? (fallbackSources.length === 1 && snapshots.length === 1 ? fallbackSources[0] : undefined)
+                if (snap.allBlack && fb && !inspectCaptureImage(fb.image).allBlack) {
+                  console.warn(`[WindowsScreenAdapter] display=${id} 采用 desktopCapturer 非黑回退画面`)
+                  return { displayId: id, image: fb.image }
+                }
+                return { displayId: id, image: nativeById.get(id)!.image }
+              })
             }
           } catch (err) {
             console.warn(

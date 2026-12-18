@@ -263,6 +263,11 @@ onMounted(async () => {
       }
     }
 
+    // 向主进程确认渲染层已健康挂载，清除热更新 booting 守卫标记
+    window.ztools?.update?.confirmWebHealth?.().catch((err) => {
+      console.warn('[update] 确认渲染层健康状态失败:', err)
+    })
+
     // 启动时检查版本（同步 IPC，Delphi 端异步推送已移除）
     // 需要前端主动处理返回结果并展示通知
     checkVersion('startup')
@@ -274,20 +279,17 @@ onMounted(async () => {
             // 统一走 UpdateNotification 展示，force 标记由组件内部处理
             window.__showUpdateNotification?.('app', result.app)
           } else if (result.web) {
-            // Web 更新静默执行；若执行失败则弹出更新失败兜底弹窗并附带官网下载按钮
-            silentWebUpdate(result.web)
+            // Web 热更新采用延迟生效模式静默准备（下次启动或托盘空闲时无缝切换，不打断用户当前工作）
+            silentWebUpdate(result.web, { source: 'startup', mode: 'deferred' })
               .then((started) => {
-                if (isAppUnmounted || started) return
-                const reason = t('modals.update.webIncomplete')
-                window.__showUpdateFailure?.('web', reason, result.web)
-                window.__ztoolsToast?.('error', reason)
+                if (isAppUnmounted || !started) return
+                if (result.web.urgency === 'urgent') {
+                  window.__ztoolsToast?.('info', t('about.webUpdateReadyHint'))
+                }
               })
               .catch((error) => {
                 if (isAppUnmounted || error?.code === 'APP_STOPPING') return
-                console.error('启动时 Web 更新失败:', error)
-                const reason = resolveErrorMessage(error, 'common.unknownError')
-                window.__showUpdateFailure?.('web', reason, result.web)
-                window.__ztoolsToast?.('error', t('app.webUpdateFailedWithReason', { reason }))
+                console.warn('启动时静默界面热更新失败（不影响正常使用）:', error)
               })
           }
         }

@@ -28,7 +28,8 @@ constexpr char kFrameMagic[4] = { 'Z', 'C', 'A', 'P' };
 constexpr uint32_t kMaxHeaderBytes = 1024 * 1024;          // 元数据头最大 1 MiB
 constexpr uint64_t kMaxTotalPngBytes = 64ULL * 1024 * 1024; // 全部显示器 PNG 总计最大 64 MiB
 constexpr int kMaxCaptureDimension = 16384;                 // 单边最大物理像素
-constexpr int kAcquireRetries = 6;
+constexpr int kAcquireRetries = 10;                         // DXGI 最多重试次数
+constexpr int kSdrEarlyGdiTimeoutThreshold = 4;             // SDR 桌面静止连续超时达到该次数即早退走 GDI BitBlt
 constexpr UINT kAcquireTimeoutMs = 50;
 
 // Win11 24H2 (Build 26100+) DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 兼容结构
@@ -123,6 +124,7 @@ struct CapturedDisplay {
   double sdrWhiteNits = 80.0;
   bool iccConverted = false;
   std::string captureMethod;
+  std::string diag;
   std::vector<uint8_t> pngBytes;
 };
 
@@ -407,15 +409,52 @@ inline bool IsStandardSrgbProfilePath(const std::wstring& profilePath, const std
 }
 
 /**
+ * 快速抽样检查 32bpp BGRA 缓冲是否全为黑像素 (R=0,G=0,B=0)。
+ * 仅在所有抽样点均严格等于 0 时返回 true，避免误判深色壁纸/暗黑主题。
+ */
+inline bool IsImageAllBlackBgra(
+  const std::vector<uint8_t>& bgraPixels,
+  int width,
+  int height,
+  uint8_t* outMaxChannel = nullptr
+) {
+  if (outMaxChannel) *outMaxChannel = 0;
+  if (width <= 0 || height <= 0) return true;
+  const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);
+  if (bgraPixels.size() < pixelCount * 4) return true;
+
+  const size_t step = std::max<size_t>(1, pixelCount / 1024);
+  uint8_t maxChan = 0;
+  bool anyNonZero = false;
+  for (size_t px = 0; px < pixelCount; px += step) {
+    const size_t off = px * 4;
+    const uint8_t b = bgraPixels[off + 0];
+    const uint8_t g = bgraPixels[off + 1];
+    const uint8_t r = bgraPixels[off + 2];
+    const uint8_t localMax = std::max(b, std::max(g, r));
+    if (localMax > maxChan) maxChan = localMax;
+    if (localMax > 0) {
+      anyNonZero = true;
+      if (!outMaxChannel) return false;
+    }
+  }
+  if (outMaxChannel) *outMaxChannel = maxChan;
+  return !anyNonZero;
+}
+
+/**
  * 普通 SDR 模式下将显示器原生 ICC 色彩空间转换回标准 sRGB（使用 Windows 原生 mscms.dll）。
- * 若显示器未绑定自定义 ICC 或已为标准 sRGB，跳过转换并返回 false。
+ * 若显示器未绑定自定义 ICC 或已为标准 sRGB，跳过转换并返回 false；
+ * 若转换前后检测到非黑图像被意外黑化，立即回滚原始像素并返回 false。
  */
 inline bool ConvertMonitorIccToSrgb(
   const std::wstring& deviceName,
   std::vector<uint8_t>& bgraPixels,
   int width,
-  int height
+  int height,
+  std::string* outIccDiag = nullptr
 ) {
+  if (outIccDiag) outIccDiag->clear();
   if (deviceName.empty() || width <= 0 || height <= 0) return false;
   const size_t expectedBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
   if (bgraPixels.size() < expectedBytes) return false;
@@ -450,6 +489,7 @@ inline bool ConvertMonitorIccToSrgb(
   }
 
   if (IsStandardSrgbProfilePath(monitorIcc, srgbIcc) || srgbIcc.empty()) {
+    if (outIccDiag) *outIccDiag = "standard_srgb";
     return false;
   }
 
@@ -464,10 +504,14 @@ inline bool ConvertMonitorIccToSrgb(
   dstProf.cbDataSize = static_cast<DWORD>((srgbIcc.size() + 1) * sizeof(wchar_t));
 
   HPROFILE hSrc = OpenColorProfileW(&srcProf, PROFILE_READ, FILE_SHARE_READ, OPEN_EXISTING);
-  if (!hSrc) return false;
+  if (!hSrc) {
+    if (outIccDiag) *outIccDiag = "open_src_failed";
+    return false;
+  }
   HPROFILE hDst = OpenColorProfileW(&dstProf, PROFILE_READ, FILE_SHARE_READ, OPEN_EXISTING);
   if (!hDst) {
     CloseColorProfile(hSrc);
+    if (outIccDiag) *outIccDiag = "open_dst_failed";
     return false;
   }
 
@@ -479,6 +523,11 @@ inline bool ConvertMonitorIccToSrgb(
 
   bool converted = false;
   if (hTransform) {
+    const bool wasBlackBefore = IsImageAllBlackBgra(bgraPixels, width, height);
+    std::vector<uint8_t> backup;
+    if (!wasBlackBefore) {
+      backup = bgraPixels;
+    }
     const DWORD stride = static_cast<DWORD>(width) * 4;
     if (TranslateBitmapBits(
       hTransform,
@@ -497,9 +546,20 @@ inline bool ConvertMonitorIccToSrgb(
       for (size_t i = 3; i < expectedBytes; i += 4) {
         bgraPixels[i] = 255;
       }
-      converted = true;
+      if (!wasBlackBefore && IsImageAllBlackBgra(bgraPixels, width, height)) {
+        // 防止异常 ICC 配置文件将非黑图像错误转换成全黑
+        bgraPixels = std::move(backup);
+        if (outIccDiag) *outIccDiag = "blackout_reverted";
+      } else {
+        converted = true;
+        if (outIccDiag) *outIccDiag = "converted";
+      }
+    } else if (outIccDiag) {
+      *outIccDiag = "translate_failed";
     }
     DeleteColorTransform(hTransform);
+  } else if (outIccDiag) {
+    *outIccDiag = "transform_create_failed";
   }
 
   CloseColorProfile(hDst);
@@ -651,156 +711,22 @@ inline bool CaptureMonitorWithGdi(
   return ok;
 }
 
-/** 通过 DXGI DuplicateOutput1 抓取单个显示器（支持 HDR/ACM FP16 scRGB 与 SDR BGRA8） */
-inline bool CaptureOutputWithDxgi(
-  IDXGIAdapter1* adapter,
-  IDXGIOutput* output,
+/** 将单张 D3D11 staging 纹理映射解码为标准 32bpp BGRA 像素 */
+inline bool DecodeStagingTextureToBgra(
+  ID3D11DeviceContext* context,
+  ID3D11Texture2D* stagingTex,
   const DXGI_OUTPUT_DESC& outDesc,
+  const DXGI_OUTDUPL_DESC& duplDesc,
   const DisplayColorState& colorState,
   std::vector<uint8_t>& outBgra,
   int& outWidth,
   int& outHeight,
-  std::string& outCaptureMethod,
-  std::string& outDiag
+  std::string& outCaptureMethod
 ) {
-  if (!adapter || !output) {
-    outDiag = "null adapter/output";
-    return false;
-  }
-
-  auto fmtHr = [](const char* stage, HRESULT code) -> std::string {
-    char buf[96];
-    snprintf(buf, sizeof(buf), "%s(hr=0x%08lX)", stage, static_cast<unsigned long>(code));
-    return std::string(buf);
-  };
-
-  const D3D_FEATURE_LEVEL featureLevels[] = {
-    D3D_FEATURE_LEVEL_11_1,
-    D3D_FEATURE_LEVEL_11_0,
-    D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_10_0
-  };
-  ScopedCom<ID3D11Device> device;
-  ScopedCom<ID3D11DeviceContext> context;
-  D3D_FEATURE_LEVEL actualLevel = D3D_FEATURE_LEVEL_11_0;
-
-  HRESULT hr = D3D11CreateDevice(
-    adapter,
-    D3D_DRIVER_TYPE_UNKNOWN,
-    nullptr,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    featureLevels,
-    static_cast<UINT>(std::size(featureLevels)),
-    D3D11_SDK_VERSION,
-    device.put(),
-    &actualLevel,
-    context.put()
-  );
-  if (FAILED(hr) || !device || !context) {
-    outDiag = fmtHr("D3D11CreateDevice", hr);
-    return false;
-  }
-
-  ScopedCom<IDXGIOutputDuplication> dupl;
-  ScopedCom<IDXGIOutput5> output5;
-  const bool wantFp16 = (colorState.mode == DisplayColorMode::Hdr || colorState.mode == DisplayColorMode::Acm);
-  if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput5), output5.put_void())) && output5) {
-    const DXGI_FORMAT hdrFormats[] = {
-      DXGI_FORMAT_R16G16B16A16_FLOAT,
-      DXGI_FORMAT_B8G8R8A8_UNORM
-    };
-    const DXGI_FORMAT sdrFormats[] = {
-      DXGI_FORMAT_B8G8R8A8_UNORM
-    };
-    hr = output5->DuplicateOutput1(
-      device.get(),
-      0,
-      wantFp16 ? static_cast<UINT>(std::size(hdrFormats)) : static_cast<UINT>(std::size(sdrFormats)),
-      wantFp16 ? hdrFormats : sdrFormats,
-      dupl.put()
-    );
-    if (FAILED(hr)) {
-      outDiag = fmtHr("DuplicateOutput1", hr);
-    }
-  } else {
-    ScopedCom<IDXGIOutput1> output1;
-    if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput1), output1.put_void())) && output1) {
-      hr = output1->DuplicateOutput(device.get(), dupl.put());
-      if (FAILED(hr)) {
-        outDiag = fmtHr("DuplicateOutput", hr);
-      }
-    }
-  }
-  if (FAILED(hr) || !dupl) {
-    if (outDiag.empty()) outDiag = fmtHr("DuplicateOutputInit", hr);
-    return false;
-  }
-
-  DXGI_OUTDUPL_DESC duplDesc{};
-  dupl->GetDesc(&duplDesc);
-
-  ScopedCom<ID3D11Texture2D> acquiredTex;
-  ScopedCom<ID3D11Texture2D> fallbackTex;
-  HRESULT lastAcquireHr = S_OK;
-  for (int attempt = 0; attempt < kAcquireRetries; ++attempt) {
-    DXGI_OUTDUPL_FRAME_INFO frameInfo{};
-    ScopedCom<IDXGIResource> desktopResource;
-    hr = dupl->AcquireNextFrame(kAcquireTimeoutMs, &frameInfo, desktopResource.put());
-    lastAcquireHr = hr;
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-      continue;
-    }
-    if (FAILED(hr)) {
-      outDiag = fmtHr("AcquireNextFrame", hr);
-      return false;
-    }
-
-    const bool hasDesktopImage = (frameInfo.LastPresentTime.QuadPart != 0)
-                              || (frameInfo.AccumulatedFrames > 0)
-                              || (attempt >= 2);
-    if (desktopResource) {
-      ScopedCom<ID3D11Texture2D> frameTex;
-      if (SUCCEEDED(desktopResource->QueryInterface(__uuidof(ID3D11Texture2D), frameTex.put_void())) && frameTex) {
-        D3D11_TEXTURE2D_DESC desc{};
-        frameTex->GetDesc(&desc);
-        D3D11_TEXTURE2D_DESC stagingDesc = desc;
-        stagingDesc.Usage = D3D11_USAGE_STAGING;
-        stagingDesc.BindFlags = 0;
-        stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        stagingDesc.MiscFlags = 0;
-        stagingDesc.MipLevels = 1;
-        stagingDesc.ArraySize = 1;
-        stagingDesc.SampleDesc.Count = 1;
-        stagingDesc.SampleDesc.Quality = 0;
-
-        ScopedCom<ID3D11Texture2D> staging;
-        if (SUCCEEDED(device->CreateTexture2D(&stagingDesc, nullptr, staging.put())) && staging) {
-          context->CopyResource(staging.get(), frameTex.get());
-          if (hasDesktopImage) {
-            acquiredTex = std::move(staging);
-          } else {
-            fallbackTex = std::move(staging);
-          }
-        }
-      }
-    }
-
-    dupl->ReleaseFrame();
-    if (acquiredTex) {
-      break;
-    }
-  }
-
-  if (!acquiredTex && fallbackTex) {
-    acquiredTex = std::move(fallbackTex);
-  }
-  if (!acquiredTex) {
-    outDiag = fmtHr("NoFrameAcquired", lastAcquireHr);
-    return false;
-  }
+  if (!context || !stagingTex) return false;
 
   D3D11_TEXTURE2D_DESC texDesc{};
-  acquiredTex->GetDesc(&texDesc);
+  stagingTex->GetDesc(&texDesc);
   const int srcW = static_cast<int>(texDesc.Width);
   const int srcH = static_cast<int>(texDesc.Height);
   if (srcW <= 0 || srcH <= 0 || srcW > kMaxCaptureDimension || srcH > kMaxCaptureDimension) {
@@ -821,7 +747,7 @@ inline bool CaptureOutputWithDxgi(
   const int dstH = swapped ? srcW : srcH;
 
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  hr = context->Map(acquiredTex.get(), 0, D3D11_MAP_READ, 0, &mapped);
+  const HRESULT hr = context->Map(stagingTex, 0, D3D11_MAP_READ, 0, &mapped);
   if (FAILED(hr) || !mapped.pData) {
     return false;
   }
@@ -920,7 +846,7 @@ inline bool CaptureOutputWithDxgi(
     decoded = true;
   }
 
-  context->Unmap(acquiredTex.get(), 0);
+  context->Unmap(stagingTex, 0);
   if (!decoded) {
     outBgra.clear();
     return false;
@@ -929,6 +855,259 @@ inline bool CaptureOutputWithDxgi(
   outWidth = dstW;
   outHeight = dstH;
   return true;
+}
+
+/**
+ * 通过 DXGI DuplicateOutput1 抓取单个显示器（支持 HDR/ACM FP16 scRGB 与 SDR BGRA8）。
+ * 严格拒绝未呈现任何桌面画面的 DXGI 初始化空黑帧（LastPresentTime == 0 && AccumulatedFrames == 0），
+ * 并对解码帧执行快速像素抽样防黑校验；SDR 屏幕遇到无桌面更新或可疑全黑帧时早退交由 GDI BitBlt 兜底。
+ */
+inline bool CaptureOutputWithDxgi(
+  IDXGIAdapter1* adapter,
+  IDXGIOutput* output,
+  const DXGI_OUTPUT_DESC& outDesc,
+  const DisplayColorState& colorState,
+  std::vector<uint8_t>& outBgra,
+  int& outWidth,
+  int& outHeight,
+  std::string& outCaptureMethod,
+  std::string& outDiag
+) {
+  if (!adapter || !output) {
+    outDiag = "null adapter/output";
+    return false;
+  }
+
+  std::string adapterName = "unknown";
+  DXGI_ADAPTER_DESC1 adapterDesc{};
+  if (SUCCEEDED(adapter->GetDesc1(&adapterDesc))) {
+    adapterName = WideToUtf8(adapterDesc.Description);
+  }
+
+  auto fmtHr = [](const char* stage, HRESULT code) -> std::string {
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s(hr=0x%08lX)", stage, static_cast<unsigned long>(code));
+    return std::string(buf);
+  };
+
+  const D3D_FEATURE_LEVEL featureLevels[] = {
+    D3D_FEATURE_LEVEL_11_1,
+    D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_10_0
+  };
+  ScopedCom<ID3D11Device> device;
+  ScopedCom<ID3D11DeviceContext> context;
+  D3D_FEATURE_LEVEL actualLevel = D3D_FEATURE_LEVEL_11_0;
+
+  HRESULT hr = D3D11CreateDevice(
+    adapter,
+    D3D_DRIVER_TYPE_UNKNOWN,
+    nullptr,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    featureLevels,
+    static_cast<UINT>(std::size(featureLevels)),
+    D3D11_SDK_VERSION,
+    device.put(),
+    &actualLevel,
+    context.put()
+  );
+  if (FAILED(hr) || !device || !context) {
+    outDiag = fmtHr("D3D11CreateDevice", hr) + " adapter=" + adapterName;
+    return false;
+  }
+
+  ScopedCom<IDXGIOutputDuplication> dupl;
+  ScopedCom<IDXGIOutput5> output5;
+  const bool wantFp16 = (colorState.mode == DisplayColorMode::Hdr || colorState.mode == DisplayColorMode::Acm);
+  if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput5), output5.put_void())) && output5) {
+    const DXGI_FORMAT hdrFormats[] = {
+      DXGI_FORMAT_R16G16B16A16_FLOAT,
+      DXGI_FORMAT_B8G8R8A8_UNORM
+    };
+    const DXGI_FORMAT sdrFormats[] = {
+      DXGI_FORMAT_B8G8R8A8_UNORM
+    };
+    hr = output5->DuplicateOutput1(
+      device.get(),
+      0,
+      wantFp16 ? static_cast<UINT>(std::size(hdrFormats)) : static_cast<UINT>(std::size(sdrFormats)),
+      wantFp16 ? hdrFormats : sdrFormats,
+      dupl.put()
+    );
+    if (FAILED(hr)) {
+      outDiag = fmtHr("DuplicateOutput1", hr) + " adapter=" + adapterName;
+    }
+  } else {
+    ScopedCom<IDXGIOutput1> output1;
+    if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput1), output1.put_void())) && output1) {
+      hr = output1->DuplicateOutput(device.get(), dupl.put());
+      if (FAILED(hr)) {
+        outDiag = fmtHr("DuplicateOutput", hr) + " adapter=" + adapterName;
+      }
+    }
+  }
+  if (FAILED(hr) || !dupl) {
+    if (outDiag.empty()) outDiag = fmtHr("DuplicateOutputInit", hr) + " adapter=" + adapterName;
+    return false;
+  }
+
+  DXGI_OUTDUPL_DESC duplDesc{};
+  dupl->GetDesc(&duplDesc);
+
+  int attempts = 0;
+  int timeouts = 0;
+  int emptyFrames = 0;
+  int blackPresentFrames = 0;
+  int64_t lastPresentTime = 0;
+  UINT lastAccFrames = 0;
+  HRESULT lastAcquireHr = S_OK;
+  bool frameAcquired = false;
+  std::vector<uint8_t> blackFallbackBgra;
+  int blackFallbackW = 0;
+  int blackFallbackH = 0;
+  std::string blackFallbackMethod;
+
+  auto buildLoopSummary = [&](const char* status) -> std::string {
+    char buf[512];
+    snprintf(
+      buf,
+      sizeof(buf),
+      "%s(adapter=%s,wantFp16=%d,attempts=%d,timeouts=%d,empty=%d,blackPresent=%d,present=%lld,acc=%u,lastHr=0x%08lX)",
+      status,
+      adapterName.c_str(),
+      wantFp16 ? 1 : 0,
+      attempts,
+      timeouts,
+      emptyFrames,
+      blackPresentFrames,
+      static_cast<long long>(lastPresentTime),
+      lastAccFrames,
+      static_cast<unsigned long>(lastAcquireHr)
+    );
+    return std::string(buf);
+  };
+
+  for (int attempt = 0; attempt < kAcquireRetries; ++attempt) {
+    attempts = attempt + 1;
+    DXGI_OUTDUPL_FRAME_INFO frameInfo{};
+    ScopedCom<IDXGIResource> desktopResource;
+    hr = dupl->AcquireNextFrame(kAcquireTimeoutMs, &frameInfo, desktopResource.put());
+    lastAcquireHr = hr;
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+      ++timeouts;
+      // SDR 静止桌面下（例如开启 PSR 面板自刷新），DXGI 不会主动重投递帧；早退交由 GDI BitBlt 极速抓取
+      if (!wantFp16 && timeouts >= kSdrEarlyGdiTimeoutThreshold && blackPresentFrames == 0) {
+        outDiag = buildLoopSummary("DxgiTimeoutEarlyGdi");
+        return false;
+      }
+      continue;
+    }
+    if (FAILED(hr)) {
+      outDiag = buildLoopSummary(fmtHr("AcquireNextFrame", hr).c_str());
+      return false;
+    }
+
+    lastPresentTime = frameInfo.LastPresentTime.QuadPart;
+    lastAccFrames = frameInfo.AccumulatedFrames;
+    const bool hasDesktopImage = (frameInfo.LastPresentTime.QuadPart != 0)
+                              || (frameInfo.AccumulatedFrames > 0);
+    if (!hasDesktopImage || !desktopResource) {
+      ++emptyFrames;
+      dupl->ReleaseFrame();
+      // SDR 下连续收到空帧说明桌面尚无有效渲染帧提交，早退走 GDI 避免把初始化空表面当有效帧
+      if (!wantFp16 && emptyFrames >= 2 && timeouts + emptyFrames >= 4) {
+        outDiag = buildLoopSummary("DxgiEmptyFramesEarlyGdi");
+        return false;
+      }
+      continue;
+    }
+
+    ScopedCom<ID3D11Texture2D> staging;
+    {
+      ScopedCom<ID3D11Texture2D> frameTex;
+      if (SUCCEEDED(desktopResource->QueryInterface(__uuidof(ID3D11Texture2D), frameTex.put_void())) && frameTex) {
+        D3D11_TEXTURE2D_DESC desc{};
+        frameTex->GetDesc(&desc);
+        D3D11_TEXTURE2D_DESC stagingDesc = desc;
+        stagingDesc.Usage = D3D11_USAGE_STAGING;
+        stagingDesc.BindFlags = 0;
+        stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        stagingDesc.MiscFlags = 0;
+        stagingDesc.MipLevels = 1;
+        stagingDesc.ArraySize = 1;
+        stagingDesc.SampleDesc.Count = 1;
+        stagingDesc.SampleDesc.Quality = 0;
+
+        if (SUCCEEDED(device->CreateTexture2D(&stagingDesc, nullptr, staging.put())) && staging) {
+          context->CopyResource(staging.get(), frameTex.get());
+        }
+      }
+    }
+    dupl->ReleaseFrame();
+
+    if (!staging) {
+      continue;
+    }
+
+    std::vector<uint8_t> candidateBgra;
+    int candW = 0;
+    int candH = 0;
+    std::string candMethod;
+    if (!DecodeStagingTextureToBgra(
+          context.get(), staging.get(), outDesc, duplDesc, colorState,
+          candidateBgra, candW, candH, candMethod)) {
+      outDiag = buildLoopSummary("DecodeFailed");
+      return false;
+    }
+
+    uint8_t maxChan = 0;
+    const bool allBlack = IsImageAllBlackBgra(candidateBgra, candW, candH, &maxChan);
+    if (!allBlack) {
+      outBgra = std::move(candidateBgra);
+      outWidth = candW;
+      outHeight = candH;
+      outCaptureMethod = std::move(candMethod);
+      frameAcquired = true;
+      char okBuf[64];
+      snprintf(okBuf, sizeof(okBuf), ";maxChan=%u", static_cast<unsigned>(maxChan));
+      outDiag = buildLoopSummary("DxgiOk") + okBuf;
+      break;
+    }
+
+    // 拿到有时间戳的帧但抽样全黑：先暂存并尝试等待下一帧，排除冷启动首帧全黑纹理
+    ++blackPresentFrames;
+    blackFallbackBgra = std::move(candidateBgra);
+    blackFallbackW = candW;
+    blackFallbackH = candH;
+    blackFallbackMethod = std::move(candMethod);
+    if (blackPresentFrames >= 2 && !wantFp16) {
+      // SDR 连续全黑交由 GDI BitBlt 交叉验证/兜底
+      outDiag = buildLoopSummary("DxgiAllBlackEarlyGdi");
+      return false;
+    }
+  }
+
+  if (frameAcquired) {
+    return true;
+  }
+
+  // HDR/ACM 屏幕无法走 GDI，若确实拿到了带时间戳的全黑帧（如用户桌面真为纯黑），回传给上层做交叉验证
+  if (wantFp16 && !blackFallbackBgra.empty()) {
+    outBgra = std::move(blackFallbackBgra);
+    outWidth = blackFallbackW;
+    outHeight = blackFallbackH;
+    outCaptureMethod = std::move(blackFallbackMethod);
+    outDiag = buildLoopSummary("DxgiHdrBlackFallback");
+    return true;
+  }
+
+  if (blackPresentFrames > 0) {
+    outDiag = buildLoopSummary("DxgiRejectedAllBlack");
+  } else {
+    outDiag = buildLoopSummary("NoDesktopImage");
+  }
+  return false;
 }
 
 /** 色彩数学内核自检（供自动化侧车测试在无 HDR 硬件环境下验证色彩映射正确性） */
@@ -978,8 +1157,14 @@ inline int RunColorMathSelfTest() {
   MapScRgbPixelToSrgb(-0.25f, std::numeric_limits<float>::quiet_NaN(), -10.0f, 1.0f, srgbLut, nB, nG, nR);
   const bool negSafeOk = (nR == 0 && nG == 0 && nB == 0);
 
+  // 6. 验证全黑采样器：全零判黑、单像素微亮 (1,0,0) 不误判为全黑
+  std::vector<uint8_t> blackBuf(16 * 16 * 4, 0);
+  std::vector<uint8_t> darkBuf(16 * 16 * 4, 0);
+  darkBuf[0] = 1;
+  const bool blackCheckOk = IsImageAllBlackBgra(blackBuf, 16, 16) && !IsImageAllBlackBgra(darkBuf, 16, 16);
+
   JsonValue out = JsonValue::Object();
-  const bool passed = fp16Ok && whiteOk && yellowOk && hdrHighlightOk && negSafeOk;
+  const bool passed = fp16Ok && whiteOk && yellowOk && hdrHighlightOk && negSafeOk && blackCheckOk;
   out.set("version", JsonValue(1));
   out.set("success", JsonValue(passed));
   out.set("selfTest", JsonValue(true));
@@ -988,6 +1173,7 @@ inline int RunColorMathSelfTest() {
   out.set("yellowOk", JsonValue(yellowOk));
   out.set("hdrHighlightOk", JsonValue(hdrHighlightOk));
   out.set("negSafeOk", JsonValue(negSafeOk));
+  out.set("blackCheckOk", JsonValue(blackCheckOk));
   WriteStdoutJson(out);
   return passed ? 0 : 1;
 }
@@ -998,6 +1184,7 @@ inline int RunColorMathSelfTest() {
 inline int HandleScreenCaptureSubcommand(const std::string& stdinPayload) {
   using namespace screen_capture_detail;
 
+  const ULONGLONG totalStartTick = GetTickCount64();
   bool includeIccConversion = true;
   bool selfTest = false;
 
@@ -1077,6 +1264,7 @@ inline int HandleScreenCaptureSubcommand(const std::string& stdinPayload) {
   uint64_t totalPngBytes = 0;
 
   for (const auto& mon : monitors) {
+    const ULONGLONG monStartTick = GetTickCount64();
     const std::wstring key = ToUpperAscii(mon.deviceName);
     DisplayColorState colorState{};
     if (auto it = colorStates.find(key); it != colorStates.end()) {
@@ -1088,6 +1276,7 @@ inline int HandleScreenCaptureSubcommand(const std::string& stdinPayload) {
     int height = 0;
     std::string captureMethod;
     std::string dxgiDiag;
+    std::string gdiDiag;
     bool gotPixels = false;
 
     if (auto it = dxgiTargets.find(key); it != dxgiTargets.end()) {
@@ -1103,14 +1292,31 @@ inline int HandleScreenCaptureSubcommand(const std::string& stdinPayload) {
         dxgiDiag
       );
     } else {
-      dxgiDiag = "dxgi output not found";
+      dxgiDiag = "dxgi_output_not_found";
     }
 
     // HDR/ACM 屏幕不能盲目用 GDI 兜底（GDI 无法读 HDR scRGB，留给上层回退或报错）
     if (!gotPixels && colorState.mode == DisplayColorMode::Sdr) {
+      const ULONGLONG gdiStart = GetTickCount64();
       gotPixels = CaptureMonitorWithGdi(mon.rcMonitor, bgra, width, height);
+      const ULONGLONG gdiMs = GetTickCount64() - gdiStart;
       if (gotPixels) {
         captureMethod = "gdi-bgra8";
+        uint8_t gdiMaxChan = 0;
+        const bool gdiBlack = IsImageAllBlackBgra(bgra, width, height, &gdiMaxChan);
+        char buf[96];
+        snprintf(
+          buf, sizeof(buf),
+          "gdiFallback(ok=1,allBlack=%d,maxChan=%u,ms=%llu)",
+          gdiBlack ? 1 : 0,
+          static_cast<unsigned>(gdiMaxChan),
+          static_cast<unsigned long long>(gdiMs)
+        );
+        gdiDiag = buf;
+      } else {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "gdiFallback(ok=0,err=%lu,ms=%llu)", GetLastError(), static_cast<unsigned long long>(gdiMs));
+        gdiDiag = buf;
       }
     }
 
@@ -1119,25 +1325,46 @@ inline int HandleScreenCaptureSubcommand(const std::string& stdinPayload) {
         "CAPTURE_FAILED",
         "Failed to capture monitor " + WideToUtf8(mon.deviceName)
           + " (mode=" + std::string(ColorModeToString(colorState.mode))
-          + ", dxgi=" + dxgiDiag + ")"
+          + ", dxgi=" + dxgiDiag
+          + (gdiDiag.empty() ? "" : ", " + gdiDiag) + ")"
       );
     }
 
     bool iccConverted = false;
+    std::string iccDiag = "skipped";
     // 仅普通 SDR 屏幕需要执行显示器 ICC → sRGB 转换；HDR/ACM 已经从 scRGB 精准还原到 sRGB
     if (includeIccConversion && colorState.mode == DisplayColorMode::Sdr && captureMethod != "dxgi-fp16") {
-      iccConverted = ConvertMonitorIccToSrgb(mon.deviceName, bgra, width, height);
+      iccConverted = ConvertMonitorIccToSrgb(mon.deviceName, bgra, width, height, &iccDiag);
     }
 
+    const ULONGLONG encStart = GetTickCount64();
     std::vector<uint8_t> png;
     if (!EncodeBgraToSrgbPng(wicFactory.get(), bgra.data(), width, height, png)) {
       return EmitError("PNG_ENCODE_FAILED", "Failed to encode PNG for monitor: " + WideToUtf8(mon.deviceName));
     }
+    const ULONGLONG encMs = GetTickCount64() - encStart;
+    const ULONGLONG monMs = GetTickCount64() - monStartTick;
 
     if (totalPngBytes + png.size() > kMaxTotalPngBytes) {
       return EmitError("PAYLOAD_TOO_LARGE", "Total captured PNG payload exceeds 64 MiB limit");
     }
     totalPngBytes += png.size();
+
+    char tailBuf[128];
+    snprintf(
+      tailBuf,
+      sizeof(tailBuf),
+      "icc=%s;encMs=%llu;monMs=%llu",
+      iccDiag.c_str(),
+      static_cast<unsigned long long>(encMs),
+      static_cast<unsigned long long>(monMs)
+    );
+    std::string monDiag = dxgiDiag;
+    if (!gdiDiag.empty()) {
+      monDiag += " -> " + gdiDiag;
+    }
+    monDiag += ";";
+    monDiag += tailBuf;
 
     CapturedDisplay item;
     item.deviceNameUtf8 = WideToUtf8(mon.deviceName);
@@ -1148,6 +1375,7 @@ inline int HandleScreenCaptureSubcommand(const std::string& stdinPayload) {
     item.sdrWhiteNits = colorState.sdrWhiteNits;
     item.iccConverted = iccConverted;
     item.captureMethod = std::move(captureMethod);
+    item.diag = std::move(monDiag);
     item.pngBytes = std::move(png);
     captured.push_back(std::move(item));
   }
@@ -1156,6 +1384,7 @@ inline int HandleScreenCaptureSubcommand(const std::string& stdinPayload) {
   JsonValue header = JsonValue::Object();
   header.set("version", JsonValue(1));
   header.set("success", JsonValue(true));
+  header.set("helperMs", JsonValue(static_cast<int64_t>(GetTickCount64() - totalStartTick)));
 
   JsonValue displaysArr = JsonValue::Array();
   uint64_t offset = 0;
@@ -1176,6 +1405,7 @@ inline int HandleScreenCaptureSubcommand(const std::string& stdinPayload) {
     d.set("sdrWhiteNits", JsonValue(item.sdrWhiteNits));
     d.set("iccConverted", JsonValue(item.iccConverted));
     d.set("captureMethod", JsonValue(item.captureMethod));
+    d.set("diag", JsonValue(item.diag));
     d.set("pngOffset", JsonValue(offset));
     d.set("pngByteLength", JsonValue(static_cast<uint64_t>(item.pngBytes.size())));
     displaysArr.push_back(d);

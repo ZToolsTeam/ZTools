@@ -62,6 +62,7 @@ describe('Windows 原生色彩感知抓屏（native-screen-capture）', () => {
             sdrWhiteNits: 240,
             iccConverted: false,
             captureMethod: 'dxgi-fp16',
+            diag: 'DxgiOk(adapter=Intel,wantFp16=1,attempts=1)',
             pngOffset: 0,
             pngByteLength: png1.byteLength
           },
@@ -87,6 +88,7 @@ describe('Windows 原生色彩感知抓屏（native-screen-capture）', () => {
     assert.equal(parsed[0]!.colorMode, 'hdr')
     assert.equal(parsed[0]!.sdrWhiteNits, 240)
     assert.equal(parsed[0]!.captureMethod, 'dxgi-fp16')
+    assert.equal(parsed[0]!.diag, 'DxgiOk(adapter=Intel,wantFp16=1,attempts=1)')
     assert.deepEqual(parsed[0]!.pngBuffer, png1)
     assert.equal(parsed[1]!.colorMode, 'sdr')
     assert.equal(parsed[1]!.iccConverted, true)
@@ -350,6 +352,7 @@ describe('Windows 原生色彩感知抓屏（native-screen-capture）', () => {
     assert.equal(parsed.yellowOk, true)
     assert.equal(parsed.hdrHighlightOk, true)
     assert.equal(parsed.negSafeOk, true)
+    assert.equal(parsed.blackCheckOk, true)
 
     // 破坏性非法 JSON 请求必须 Fail-Fast 返回非零与 INVALID_REQUEST
     const badJsonRes = spawnSync(helperPath, ['screen-capture'], {
@@ -362,5 +365,42 @@ describe('Windows 原生色彩感知抓屏（native-screen-capture）', () => {
     const errObj = JSON.parse(badJsonRes.stdout.trim()) as Record<string, unknown>
     assert.equal(errObj.success, false)
     assert.equal(errObj.errorCode, 'INVALID_REQUEST')
+  })
+
+  it('matchNativeCapturesToDisplays 准确标记全黑与非黑采样状态（不误杀深灰画面）', () => {
+    const displays: NativeCaptureDisplayLike[] = [
+      { id: 1, bounds: { x: 0, y: 0, width: 100, height: 100 }, scaleFactor: 1 }
+    ]
+    const raw: NativeCapturedDisplayRaw[] = [
+      {
+        deviceName: '\\\\.\\DISPLAY1',
+        physicalBounds: { x: 0, y: 0, width: 100, height: 100 },
+        pixelWidth: 100,
+        pixelHeight: 100,
+        colorMode: 'sdr',
+        sdrWhiteNits: 80,
+        iccConverted: false,
+        captureMethod: 'dxgi-bgra8',
+        diag: 'DxgiTest',
+        pngBuffer: makePngBuffer(7)
+      }
+    ]
+
+    const blackSnap = matchNativeCapturesToDisplays(displays, raw, r => r, () => ({
+      ...makeFakeImage(100, 100),
+      toBitmap: () => Buffer.alloc(100 * 100 * 4, 0)
+    }))
+    assert.equal(blackSnap[0]!.allBlack, true)
+    assert.equal(blackSnap[0]!.maxChannel, 0)
+    assert.equal(blackSnap[0]!.diag, 'DxgiTest')
+
+    const darkBuf = Buffer.alloc(100 * 100 * 4, 0)
+    darkBuf[0] = 1
+    const darkSnap = matchNativeCapturesToDisplays(displays, raw, r => r, () => ({
+      ...makeFakeImage(100, 100),
+      toBitmap: () => darkBuf
+    }))
+    assert.equal(darkSnap[0]!.allBlack, false)
+    assert.equal(darkSnap[0]!.maxChannel, 1)
   })
 })

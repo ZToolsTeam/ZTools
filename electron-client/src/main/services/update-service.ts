@@ -85,6 +85,10 @@ export interface UpdateInfo {
   downloadUrl: string
   checksum: string
   minAppVersion?: string
+  maxAppVersion?: string
+  urgency?: 'normal' | 'urgent'
+  signature?: string
+  publishedAt?: string
 }
 
 function normalizeChangelogI18n(value: unknown): Record<string, string> | undefined {
@@ -184,6 +188,20 @@ function normalizeUpdate(value: unknown, label: string): UpdateInfo | null {
           i18nParams: { target: label }
         })
       })()
+  const rawMaxAppVersion = value.maxAppVersion ?? value.max_app_version
+  const maxAppVersion = label === 'App' || rawMaxAppVersion === undefined || rawMaxAppVersion === null || rawMaxAppVersion === ''
+    ? undefined
+    : typeof rawMaxAppVersion === 'string'
+      ? normalizeVersion(rawMaxAppVersion, t('update.target.minHost', { target: label }))
+      : undefined
+  const rawUrgency = value.urgency
+  const urgency = rawUrgency === 'urgent' ? 'urgent' : rawUrgency === 'normal' ? 'normal' : undefined
+  const signature = typeof value.signature === 'string' && value.signature.trim() !== '' ? value.signature.trim() : undefined
+  const publishedAt = typeof value.publishedAt === 'string' && value.publishedAt.trim() !== ''
+    ? value.publishedAt.trim()
+    : typeof value.published_at === 'string' && value.published_at.trim() !== ''
+      ? value.published_at.trim()
+      : undefined
   const changelogI18n = normalizeChangelogI18n(value.changelogI18n ?? value.changelog_i18n)
   return {
     version,
@@ -193,7 +211,11 @@ function normalizeUpdate(value: unknown, label: string): UpdateInfo | null {
     fileSize,
     downloadUrl,
     checksum: normalizedChecksum,
-    ...(minAppVersion ? { minAppVersion } : {})
+    ...(minAppVersion ? { minAppVersion } : {}),
+    ...(maxAppVersion ? { maxAppVersion } : {}),
+    ...(urgency ? { urgency } : {}),
+    ...(signature ? { signature } : {}),
+    ...(publishedAt ? { publishedAt } : {})
   }
 }
 
@@ -259,8 +281,10 @@ function updateType(params: UpdatePackageParams): 'app' | 'web' {
 
 function resolveExpectedPackageExtension(
   platform: NodeJS.Platform,
-  downloadUrl: URL
+  downloadUrl: URL,
+  type: 'app' | 'web' = 'app'
 ): string {
+  if (type === 'web') return '.zip'
   if (platform === 'darwin') return '.dmg'
   return downloadUrl.pathname.toLowerCase().endsWith('.zip') ? '.zip' : '.exe'
 }
@@ -602,6 +626,9 @@ export class UpdateService {
 
   #assertUpdateSupported(params: UpdatePackageParams): void {
     if (this.#platform === 'win32') return
+    if (this.#platform === 'darwin' && updateType(params) === 'web' && this.#webResources) {
+      return
+    }
     if (this.#platform === 'darwin' && this.#macUpdater && updateType(params) === 'app') {
       this.#macUpdater.assertSupported()
       return
@@ -781,6 +808,7 @@ export class UpdateService {
     source: UpdateCheckParams['source']
     app: UpdateInfo | null
     web: UpdateInfo | null
+    webAction?: 'rollback_to_bundled'
   }> {
     if (this.#platform !== 'win32' && this.#platform !== 'darwin') {
       throw new ZToolsError(errorCodes.notSupported, t('update.unsupportedPlatform'))
@@ -800,15 +828,24 @@ export class UpdateService {
       })
       if (!isRecord(envelope)) throw new ZToolsError(errorCodes.dataCorrupt, t('update.invalidServerResponse'))
       const app = normalizeUpdate(envelope.app, 'App')
-      const web = normalizeUpdate(envelope.web, 'Web')
-      if (this.#platform === 'darwin' && web) {
-        throw new ZToolsError(errorCodes.dataCorrupt, t('update.macosFullInstallerRequired'))
+      const rawWeb = normalizeUpdate(envelope.web, 'Web')
+      const webAction = envelope.webAction === 'rollback_to_bundled' ? 'rollback_to_bundled' as const : undefined
+      if (webAction === 'rollback_to_bundled' && this.#webResources && !this.#webResources.isBundled) {
+        await this.#webResources.resetToBundled({ quarantineCurrent: true, reason: 'remote_kill_switch' })
+        this.refreshWebVersion()
       }
+      const web = rawWeb &&
+        compareVersions(rawWeb.version, this.#webVersion) > 0 &&
+        !(this.#webResources?.isQuarantined(rawWeb.version)) &&
+        this.#webResources?.pendingVersion !== rawWeb.version
+        ? rawWeb
+        : null
       return {
         success: true,
         source: params.source,
         app: app && compareVersions(app.version, this.#appVersion) > 0 ? app : null,
-        web: web && compareVersions(web.version, this.#webVersion) > 0 ? web : null
+        web,
+        ...(webAction ? { webAction } : {})
       }
     } catch (error) {
       throw networkError(error, t('update.checkFailed'))
@@ -937,7 +974,7 @@ export class UpdateService {
     ) {
       throw new ZToolsError(errorCodes.permissionDenied, t('update.httpsOnly'))
     }
-    const expectedExtension = resolveExpectedPackageExtension(this.#platform, downloadUrl)
+    const expectedExtension = resolveExpectedPackageExtension(this.#platform, downloadUrl, type)
     const downloadRoot = path.join(this.#runtimePaths.transactionRoot, 'Downloads')
     const existing = await this.#findInMemoryDownload(
       type,
@@ -1078,6 +1115,7 @@ export class UpdateService {
     state: 'started' | 'completed'
     restartRequired: boolean
     reloadRequired?: boolean
+    deferred?: boolean
     version?: string
   }> {
     this.#assertUpdateSupported(params)
@@ -1096,6 +1134,7 @@ export class UpdateService {
     state: 'started' | 'completed'
     restartRequired: boolean
     reloadRequired?: boolean
+    deferred?: boolean
     version?: string
   }> {
     if (updateType(params) === 'web') return this.#installWeb(params, signal)
@@ -1112,7 +1151,7 @@ export class UpdateService {
     let expectedExtension: string | undefined
     if (params.downloadUrl) {
       try {
-        expectedExtension = resolveExpectedPackageExtension(this.#platform, new URL(params.downloadUrl))
+        expectedExtension = resolveExpectedPackageExtension(this.#platform, new URL(params.downloadUrl), type)
       } catch {
         expectedExtension = undefined
       }
@@ -1348,7 +1387,8 @@ export class UpdateService {
     operationId: string
     state: 'completed'
     restartRequired: false
-    reloadRequired: true
+    reloadRequired: boolean
+    deferred?: boolean
     version: string
   }> {
     if (!this.#webResources) {
@@ -1368,6 +1408,12 @@ export class UpdateService {
         throw new ZToolsError(errorCodes.notSupported, t('update.appVersionTooLow'))
       }
     }
+    if (params.maxAppVersion !== undefined) {
+      const maximum = normalizeVersion(params.maxAppVersion, t('update.target.minHost', { target: t('update.target.web') }))
+      if (compareVersions(this.#appVersion, maximum) > 0) {
+        throw new ZToolsError(errorCodes.notSupported, t('update.appVersionTooLow'))
+      }
+    }
     const download = await this.#resolveDownload(params, 'web', version, requestedChecksum, signal)
     if (!download) throw new ZToolsError(errorCodes.invalidRequest, t('update.noWebPackage'))
     if (!download.checksum || !(await isUsableDownload(download, signal))) {
@@ -1382,6 +1428,18 @@ export class UpdateService {
     }
     this.#installing.add(download.operationId)
     try {
+      if (params.mode === 'deferred') {
+        const staged = await this.#webResources.stageArchive(download.path, version, signal)
+        return {
+          success: true,
+          operationId: staged.operationId,
+          state: 'completed',
+          restartRequired: false,
+          reloadRequired: false,
+          deferred: true,
+          version: staged.version
+        }
+      }
       const result = await this.#webResources.applyArchive(download.path, version, signal)
       this.#webVersion = result.version
       return {

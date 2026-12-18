@@ -2500,6 +2500,7 @@
     syncStageGeometry()
 
     // 将主进程传来的 PNG 二进制冻屏高效解码绘制到 backdrop
+    const initStart = performance.now()
     const rawBytes = payload.pngBytes
     if (rawBytes && (rawBytes instanceof Uint8Array || ArrayBuffer.isView(rawBytes) || rawBytes instanceof ArrayBuffer)) {
       const bytes = rawBytes instanceof Uint8Array
@@ -2520,7 +2521,47 @@
         } finally {
           bitmap.close()
         }
+
+        // 抽样 5x5 网格核验 Canvas 实际渲染像素，排查极端硬件加速下解码后黑屏问题
+        if (typeof api.reportDiag === 'function' && pixelWidth > 0 && pixelHeight > 0) {
+          let sampledMaxChannel = 0
+          let nonZeroSamples = 0
+          const grid = 5
+          for (let gy = 0; gy < grid; gy++) {
+            const sy = Math.min(pixelHeight - 1, Math.floor(((gy + 0.5) * pixelHeight) / grid))
+            for (let gx = 0; gx < grid; gx++) {
+              const sx = Math.min(pixelWidth - 1, Math.floor(((gx + 0.5) * pixelWidth) / grid))
+              const pxData = bgCtx.getImageData(sx, sy, 1, 1).data
+              const localMax = Math.max(pxData[0] || 0, pxData[1] || 0, pxData[2] || 0)
+              if (localMax > sampledMaxChannel) sampledMaxChannel = localMax
+              if (localMax > 0) nonZeroSamples += 1
+            }
+          }
+          const allBlackSample = nonZeroSamples === 0
+          api.reportDiag(
+            'init-rendered',
+            {
+              pixelWidth,
+              pixelHeight,
+              innerWidth: window.innerWidth,
+              innerHeight: window.innerHeight,
+              dpr: window.devicePixelRatio || 1,
+              pngBytes: bytes.byteLength,
+              decodeMs: Math.round(performance.now() - initStart),
+              sampledMaxChannel,
+              nonZeroSamples,
+              allBlackSample
+            },
+            allBlackSample ? 'warn' : 'info'
+          )
+        }
       } catch (err) {
+        if (typeof api.reportDiag === 'function') {
+          api.reportDiag('init-decode-error', {
+            error: err && err.message ? err.message : String(err),
+            pngBytes: bytes.byteLength
+          }, 'warn')
+        }
         showToast(err && err.message ? err.message : copy.unavailable, true, 5000)
       }
     } else {
@@ -2528,6 +2569,14 @@
       pixelHeight = payload.pixelHeight || Math.round(displayBounds.height * scaleFactor)
       backdrop.width = pixelWidth
       backdrop.height = pixelHeight
+      if (typeof api.reportDiag === 'function') {
+        api.reportDiag('init-missing-png', {
+          mode: options.mode,
+          pixelWidth,
+          pixelHeight,
+          hasRawBytes: Boolean(rawBytes)
+        }, options.mode === 'select-only' ? 'info' : 'warn')
+      }
     }
 
     ready = true

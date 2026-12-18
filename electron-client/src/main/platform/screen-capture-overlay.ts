@@ -8,7 +8,13 @@ import {
 } from '../../contracts/method-params.js'
 import { getResolvedLocale, t } from '../i18n/index.js'
 import type { ScreenRectangle } from '../services/screen-service.js'
-import { captureWindowsDisplaySnapshots } from './windows/native-screen-capture.js'
+import {
+  captureDesktopSourcesWithBlackFrameRetry,
+  inspectCaptureImage,
+  type DesktopCaptureDisplayLike,
+  type DesktopCaptureSourceLike
+} from './common/capture-diagnostics.js'
+import { captureWindowsDisplaySnapshots, type WindowsDisplaySnapshot } from './windows/native-screen-capture.js'
 
 export const SCREEN_CAPTURE_OVERLAY_URL = 'ztools://web/platform/screen-capture-overlay.html'
 export const SCREEN_CAPTURE_READY_CHANNEL = 'ztools:screen-capture-ready'
@@ -17,6 +23,7 @@ export const SCREEN_CAPTURE_ACTIVE_DISPLAY_CHANNEL = 'ztools:screen-capture-acti
 export const SCREEN_CAPTURE_CLEAR_SELECTION_CHANNEL = 'ztools:screen-capture-clear-selection'
 export const SCREEN_CAPTURE_SUBMIT_CHANNEL = 'ztools:screen-capture-submit'
 export const SCREEN_CAPTURE_CANCEL_CHANNEL = 'ztools:screen-capture-cancel'
+export const SCREEN_CAPTURE_DIAG_CHANNEL = 'ztools:screen-capture-diag'
 
 /** 合法的截图标注工具 ID 列表（与 method-params 共享单一信源） */
 export const ANNOTATION_TOOL_IDS = SCREEN_CAPTURE_ANNOTATION_TOOL_IDS
@@ -165,25 +172,47 @@ function observeDisplayChanges(source: ScreenEventSource, listener: () => void):
   return detach
 }
 
+export interface CaptureAllDisplaySnapshotsDependencies {
+  readonly platform?: NodeJS.Platform
+  readonly captureNative?: (signal?: AbortSignal) => Promise<WindowsDisplaySnapshot[] | undefined>
+  readonly getAllDisplays?: () => readonly DesktopCaptureDisplayLike[]
+  readonly getDesktopSources?: (
+    thumbnailSize: { width: number; height: number }
+  ) => Promise<readonly DesktopCaptureSourceLike[]>
+  readonly retryDelayMs?: number
+}
+
 /**
  * 抓取全部显示器的原始物理分辨率冻结快照（跨 Windows Per-Monitor DPI 与 macOS Retina）。
  * Windows 平台优先走原生侧车（兼容 HDR / Win11 ACM / 广色域 ICC），异常时平滑回退至 desktopCapturer；
+ * 若原生侧车返回全黑样本，自动经 desktopCapturer 交叉验证；desktopCapturer 首次黑帧自动短暂重试。
  * 主进程保留 NativeImage 供无标注直裁，同时编码 pngBytes 下发给覆盖窗显示。
  */
-export async function captureAllDisplaySnapshots(signal?: AbortSignal): Promise<CaptureDisplaySnapshot[]> {
-  if (process.platform === 'win32') {
+export async function captureAllDisplaySnapshots(
+  signal?: AbortSignal,
+  deps: CaptureAllDisplaySnapshotsDependencies = {}
+): Promise<CaptureDisplaySnapshot[]> {
+  const platform = deps.platform ?? process.platform
+  const startedAt = Date.now()
+  let nativeSnapshots: WindowsDisplaySnapshot[] | undefined
+
+  if (platform === 'win32') {
     try {
-      const nativeSnapshots = await captureWindowsDisplaySnapshots({ signal })
+      nativeSnapshots = await (deps.captureNative ?? (sig => captureWindowsDisplaySnapshots({ signal: sig })))(signal)
       if (nativeSnapshots && nativeSnapshots.length > 0) {
-        return nativeSnapshots.map(snap => ({
-          displayId: snap.displayId,
-          bounds: snap.bounds,
-          scaleFactor: snap.scaleFactor,
-          pixelWidth: snap.pixelWidth,
-          pixelHeight: snap.pixelHeight,
-          image: snap.image,
-          pngBytes: snap.pngBytes
-        }))
+        const hasSuspectedBlack = nativeSnapshots.some(snap => snap.allBlack === true)
+        if (!hasSuspectedBlack) {
+          return nativeSnapshots.map(snap => ({
+            displayId: snap.displayId,
+            bounds: snap.bounds,
+            scaleFactor: snap.scaleFactor,
+            pixelWidth: snap.pixelWidth,
+            pixelHeight: snap.pixelHeight,
+            image: snap.image,
+            pngBytes: snap.pngBytes
+          }))
+        }
+        console.warn('[ScreenCaptureOverlay] 原生抓屏包含疑似全黑显示器，尝试使用 desktopCapturer 交叉验证')
       }
     } catch (err) {
       if ((err instanceof Error && err.name === 'AbortError') || signal?.aborted) {
@@ -193,43 +222,110 @@ export async function captureAllDisplaySnapshots(signal?: AbortSignal): Promise<
     }
   }
 
-  const displays = screen.getAllDisplays()
+  const displays = (deps.getAllDisplays ?? (() => screen.getAllDisplays()))()
   if (!displays.length) {
     throw failed(t('screenCapture.error.noDisplay'), 'screenCapture.error.noDisplay')
   }
   const maxWidth = Math.max(...displays.map(d => Math.ceil(d.bounds.width * (d.scaleFactor || 1))))
   const maxHeight = Math.max(...displays.map(d => Math.ceil(d.bounds.height * (d.scaleFactor || 1))))
-  const sources = await desktopCapturer.getSources({
-    types: ['screen'],
-    thumbnailSize: { width: Math.max(1, maxWidth), height: Math.max(1, maxHeight) }
-  })
+  const thumbnailSize = { width: Math.max(1, maxWidth), height: Math.max(1, maxHeight) }
 
+  let retryRes
+  try {
+    retryRes = await captureDesktopSourcesWithBlackFrameRetry({
+      scopeLabel: 'ScreenCaptureOverlay',
+      displays,
+      thumbnailSize,
+      getSources: deps.getDesktopSources ?? (size => desktopCapturer.getSources({ types: ['screen'], thumbnailSize: size })),
+      signal,
+      ...(deps.retryDelayMs !== undefined ? { retryDelayMs: deps.retryDelayMs } : {})
+    })
+  } catch (err) {
+    if ((err instanceof Error && err.name === 'AbortError') || signal?.aborted) {
+      throw cancelled()
+    }
+    if (nativeSnapshots && nativeSnapshots.length > 0) {
+      console.warn('[ScreenCaptureOverlay] desktopCapturer 交叉验证异常，保留原生抓屏结果:', err instanceof Error ? err.message : String(err))
+      return nativeSnapshots.map(snap => ({
+        displayId: snap.displayId,
+        bounds: snap.bounds,
+        scaleFactor: snap.scaleFactor,
+        pixelWidth: snap.pixelWidth,
+        pixelHeight: snap.pixelHeight,
+        image: snap.image,
+        pngBytes: snap.pngBytes
+      }))
+    }
+    throw err
+  }
+
+  const nativeById = new Map<number, WindowsDisplaySnapshot>(
+    (nativeSnapshots ?? []).map(snap => [snap.displayId, snap])
+  )
   const snapshots: CaptureDisplaySnapshot[] = []
+  const diagParts: string[] = []
+
   for (const display of displays) {
-    const matches = sources.filter(src => src.display_id === String(display.id))
-    const source = matches.length === 1
-      ? matches[0]
-      : sources.length === 1 && displays.length === 1
-        ? sources[0]
-        : undefined
-    if (!source || source.thumbnail.isEmpty()) {
+    const matched = retryRes.matchedByDisplayId.get(display.id)
+    const nativeSnap = nativeById.get(display.id)
+
+    // 如果是在对原生全黑结果做交叉验证，仅当 desktopCapturer 拿到非黑帧时才替换；否则保留原生快照（含颜色信息）
+    if (nativeSnap) {
+      if (nativeSnap.allBlack && matched && !matched.inspection.allBlack) {
+        const thumb = matched.source.thumbnail as unknown as CaptureImageLike
+        const pngBuffer = thumb.toPNG()
+        if (pngBuffer.length > 0) {
+          diagParts.push(`display=${display.id}:cross_verified_desktop_replaced(${matched.inspection.width}x${matched.inspection.height},maxChan=${matched.inspection.maxChannel})`)
+          snapshots.push({
+            displayId: display.id,
+            bounds: { ...display.bounds },
+            scaleFactor: display.scaleFactor || 1,
+            pixelWidth: matched.inspection.width,
+            pixelHeight: matched.inspection.height,
+            image: thumb,
+            pngBytes: new Uint8Array(pngBuffer)
+          })
+          continue
+        }
+      }
+      diagParts.push(`display=${display.id}:kept_native(allBlack=${Boolean(nativeSnap.allBlack)})`)
+      snapshots.push({
+        displayId: nativeSnap.displayId,
+        bounds: nativeSnap.bounds,
+        scaleFactor: nativeSnap.scaleFactor,
+        pixelWidth: nativeSnap.pixelWidth,
+        pixelHeight: nativeSnap.pixelHeight,
+        image: nativeSnap.image,
+        pngBytes: nativeSnap.pngBytes
+      })
+      continue
+    }
+
+    if (!matched) {
       throw failed(t('screenCapture.error.captureFailed'), 'screenCapture.error.captureFailed')
     }
-    const size = source.thumbnail.getSize()
-    const pngBuffer = source.thumbnail.toPNG()
+    const thumb = matched.source.thumbnail as unknown as CaptureImageLike
+    const size = thumb.getSize()
+    const pngBuffer = thumb.toPNG()
     if (pngBuffer.length === 0) {
       throw failed(t('screenCapture.error.captureFailed'), 'screenCapture.error.captureFailed')
     }
+    const insp = inspectCaptureImage(matched.source.thumbnail)
+    diagParts.push(`display=${display.id}:${size.width}x${size.height},png=${pngBuffer.length},allBlack=${insp.allBlack},maxChan=${insp.maxChannel}`)
     snapshots.push({
       displayId: display.id,
       bounds: { ...display.bounds },
       scaleFactor: display.scaleFactor || 1,
       pixelWidth: size.width,
       pixelHeight: size.height,
-      image: source.thumbnail,
+      image: thumb,
       pngBytes: new Uint8Array(pngBuffer)
     })
   }
+
+  console.info(
+    `[ScreenCaptureOverlay] desktopCapturer 快照就绪 (${Date.now() - startedAt}ms, attempts=${retryRes.attempts}, hadBlack=${retryRes.hadBlackFrame}): ${diagParts.join(' | ')}`
+  )
   return snapshots
 }
 
@@ -242,6 +338,7 @@ export interface InteractiveScreenCaptureDependencies {
   listenReady?: (callback: (event: ScreenCaptureOverlayEvent, value: unknown) => void) => () => void
   listenActiveDisplay?: (callback: (event: ScreenCaptureOverlayEvent, value: unknown) => void) => () => void
   listenCancel?: (callback: (event: ScreenCaptureOverlayEvent, value: unknown) => void) => () => void
+  listenDiag?: (callback: (event: ScreenCaptureOverlayEvent, value: unknown) => void) => () => void
   handleSubmit?: (
     callback: (event: ScreenCaptureOverlayEvent, value: unknown) => Promise<ScreenCaptureSubmitReply> | ScreenCaptureSubmitReply
   ) => () => void
@@ -312,6 +409,7 @@ export class InteractiveScreenCapture implements InteractiveCaptureBackend {
     let detachReady = () => {}
     let detachActiveDisplay = () => {}
     let detachCancel = () => {}
+    let detachDiag = () => {}
     let detachSubmit = () => {}
     let detachDisplayChanges = () => {}
     let timer: NodeJS.Timeout | undefined
@@ -321,13 +419,18 @@ export class InteractiveScreenCapture implements InteractiveCaptureBackend {
     const resolvedTools = resolveTools(options.tools)
 
     try {
+      const snapStart = Date.now()
       snapshots = await (this.dependencies.captureSnapshots ?? (() => captureAllDisplaySnapshots(combined)))()
+      const snapCostMs = Date.now() - snapStart
       if (combined.aborted) {
         throw cancelled()
       }
       if (!Array.isArray(snapshots) || snapshots.length === 0) {
         throw failed(t('screenCapture.error.noDisplay'), 'screenCapture.error.noDisplay')
       }
+      console.info(
+        `[ScreenCaptureOverlay] 会话 ${nonce.slice(0, 8)} 冻屏采集完成 (${snapCostMs}ms, displays=${snapshots.length}): ${snapshots.map(s => `${s.displayId}:${s.pixelWidth}x${s.pixelHeight}@${s.scaleFactor}x(png=${s.pngBytes.byteLength})`).join(', ')}`
+      )
 
       const initialCursor = (this.dependencies.getCursorPoint ?? (() => screen.getCursorScreenPoint()))()
 
@@ -378,6 +481,9 @@ export class InteractiveScreenCapture implements InteractiveCaptureBackend {
           if (!entry) return
           const [win, snap] = entry
           const actualBounds = typeof win.getBounds === 'function' ? win.getBounds() : snap.bounds
+          console.info(
+            `[ScreenCaptureOverlay] 会话 ${nonce.slice(0, 8)} 覆盖窗就绪，下发冻屏 init: display=${snap.displayId}, bounds=${JSON.stringify(snap.bounds)}, actualBounds=${JSON.stringify(actualBounds)}, png=${snap.pngBytes.byteLength}`
+          )
           win.webContents.send(SCREEN_CAPTURE_INIT_CHANNEL, {
             nonce,
             displayId: snap.displayId,
@@ -422,7 +528,29 @@ export class InteractiveScreenCapture implements InteractiveCaptureBackend {
           if (!isPlainRecord(value) || value.nonce !== nonce) return
           const entry = findEntry(event)
           if (!entry) return
+          console.info(`[ScreenCaptureOverlay] 会话 ${nonce.slice(0, 8)} 用户取消截图 (display=${entry[1].displayId})`)
           finish(undefined)
+        })
+
+        detachDiag = (this.dependencies.listenDiag ?? (cb => {
+          if (!ipcMain || typeof ipcMain.on !== 'function') {
+            return () => {}
+          }
+          const listener = (event: Electron.IpcMainEvent, value: unknown) => cb(event, value)
+          ipcMain.on(SCREEN_CAPTURE_DIAG_CHANNEL, listener)
+          return () => ipcMain.removeListener(SCREEN_CAPTURE_DIAG_CHANNEL, listener)
+        }))((event, value) => {
+          if (!isPlainRecord(value) || value.nonce !== nonce) return
+          const entry = findEntry(event)
+          if (!entry) return
+          const stage = typeof value.stage === 'string' ? value.stage.slice(0, 64) : 'unknown'
+          const detail = isPlainRecord(value.detail) ? JSON.stringify(value.detail).slice(0, 512) : ''
+          const sessionTag = nonce.slice(0, 8)
+          if (value.level === 'warn') {
+            console.warn(`[ScreenCaptureOverlay:Renderer] session=${sessionTag} display=${entry[1].displayId} stage=${stage} ${detail}`)
+          } else {
+            console.info(`[ScreenCaptureOverlay:Renderer] session=${sessionTag} display=${entry[1].displayId} stage=${stage} ${detail}`)
+          }
         })
 
         detachSubmit = (this.dependencies.handleSubmit ?? (cb => {
@@ -684,6 +812,7 @@ export class InteractiveScreenCapture implements InteractiveCaptureBackend {
         detachDisplayChanges,
         detachSubmit,
         detachCancel,
+        detachDiag,
         detachActiveDisplay,
         detachReady
       ]

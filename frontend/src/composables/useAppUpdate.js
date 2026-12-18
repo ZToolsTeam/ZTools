@@ -5,6 +5,23 @@ import { t } from '@/i18n'
 
 // 防止 web 静默更新重复触发
 let _webUpdateInProgress = false
+export const AUTO_WEB_OTA_STORAGE_KEY = 'ztools_auto_web_ota'
+
+export function isAutoWebOtaEnabled() {
+  try {
+    return window.localStorage?.getItem(AUTO_WEB_OTA_STORAGE_KEY) !== 'false'
+  } catch {
+    return true
+  }
+}
+
+export function setAutoWebOtaEnabled(enabled) {
+  try {
+    window.localStorage?.setItem(AUTO_WEB_OTA_STORAGE_KEY, enabled ? 'true' : 'false')
+  } catch {
+    // 忽略受限存储环境
+  }
+}
 
 /**
  * 当前平台是否不支持更新操作（主进程以 NOT_SUPPORTED 明确声明）。
@@ -35,11 +52,16 @@ export function useAppUpdate() {
   }
 
   /**
-   * Web 静默更新：校验最低 exe 版本后直接执行，不弹通知
+   * Web 静默更新：校验最低 exe 版本后执行；默认使用 deferred 模式静默写入待激活槽位，不强刷打断用户工作
    * @param {Object} data - web 更新数据（含 version, url/downloadUrl, minAppVersion 等）
+   * @param {Object} [options] - { mode?: 'deferred' | 'immediate', source?: 'startup' | 'manual' }
    * @returns {Promise<boolean>} 是否成功发起更新
    */
-  async function silentWebUpdate(data) {
+  async function silentWebUpdate(data, options = {}) {
+    if (options.source === 'startup' && !isAutoWebOtaEnabled()) {
+      console.info('[update] 用户已关闭自动界面热更新，跳过启动期静默拉取')
+      return false
+    }
     if (_webUpdateInProgress) {
       console.log('[update] Web 静默更新已在进行中，跳过')
       return false
@@ -77,12 +99,18 @@ export function useAppUpdate() {
         console.warn('[update] Web 更新缺少版本、下载地址或完整性校验值，已跳过')
         return false
       }
+      const mode = options.mode === 'immediate' ? 'immediate' : 'deferred'
       const result = await window.ztools.sys.performUpdate('web', {
         version,
         downloadUrl,
         checksum,
         fileSize: Number.isSafeInteger(data.fileSize) ? data.fileSize : 0,
-        ...(typeof data.minAppVersion === 'string' ? { minAppVersion: data.minAppVersion } : {})
+        ...(typeof data.minAppVersion === 'string' ? { minAppVersion: data.minAppVersion } : {}),
+        ...(typeof data.maxAppVersion === 'string' ? { maxAppVersion: data.maxAppVersion } : {}),
+        ...(typeof data.signature === 'string' && data.signature ? { signature: data.signature } : {}),
+        ...(typeof data.publishedAt === 'string' && data.publishedAt ? { publishedAt: data.publishedAt } : {}),
+        ...(data.urgency === 'urgent' || data.urgency === 'normal' ? { urgency: data.urgency } : {}),
+        ...(options.mode ? { mode } : {})
       })
       return result === true || result?.success === true
     } catch (err) {

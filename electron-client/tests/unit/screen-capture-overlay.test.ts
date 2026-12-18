@@ -7,6 +7,7 @@ import vm from 'node:vm'
 import ts from 'typescript'
 import {
   ANNOTATION_TOOL_IDS,
+  captureAllDisplaySnapshots,
   InteractiveScreenCapture,
   SCREEN_CAPTURE_CLEAR_SELECTION_CHANNEL,
   SCREEN_CAPTURE_INIT_CHANNEL,
@@ -17,6 +18,7 @@ import {
   type ScreenCaptureOverlayEvent,
   type ScreenCaptureSubmitReply
 } from '../../src/main/platform/screen-capture-overlay.js'
+import { inspectCaptureImage } from '../../src/main/platform/common/capture-diagnostics.js'
 import { validateMethodParams } from '../../src/contracts/method-params.js'
 import { MediaOcrHostPluginHandler } from '../../src/main/services/host-plugins/media-ocr-host.js'
 import type { HostPluginContext } from '../../src/main/services/host-plugins/shared-utils.js'
@@ -80,6 +82,7 @@ function createHarness(config: {
   let readyHandler: ((event: ScreenCaptureOverlayEvent, value: unknown) => void) | null = null
   let activeDisplayHandler: ((event: ScreenCaptureOverlayEvent, value: unknown) => void) | null = null
   let cancelHandler: ((event: ScreenCaptureOverlayEvent, value: unknown) => void) | null = null
+  let diagHandler: ((event: ScreenCaptureOverlayEvent, value: unknown) => void) | null = null
   let submitHandler: ((event: ScreenCaptureOverlayEvent, value: unknown) => Promise<ScreenCaptureSubmitReply> | ScreenCaptureSubmitReply) | null = null
 
   const createdWindows: Array<{
@@ -145,6 +148,10 @@ function createHarness(config: {
     listenCancel: cb => {
       cancelHandler = cb
       return () => { cancelHandler = null }
+    },
+    listenDiag: cb => {
+      diagHandler = cb
+      return () => { diagHandler = null }
     },
     handleSubmit: cb => {
       submitHandler = cb
@@ -216,6 +223,13 @@ function createHarness(config: {
       cancelHandler?.(
         { sender: win.webContents, senderFrame: win.webContents.mainFrame },
         { nonce: nonceOverride ?? win.nonce }
+      )
+    },
+    emitDiag: (payload: Record<string, unknown>, winIndex = 0, nonceOverride?: string) => {
+      const win = createdWindows[winIndex]!
+      diagHandler?.(
+        { sender: win.webContents, senderFrame: win.webContents.mainFrame },
+        { nonce: nonceOverride ?? win.nonce, ...payload }
       )
     },
     invokeSubmit: async (
@@ -730,14 +744,17 @@ describe('IPC 契约与预加载桥校验', () => {
     const api = env.exposed.__ztoolsScreenCapture!
     assert.ok(api)
     assert.ok(Object.isFrozen(api))
-    assert.deepEqual(Object.keys(api), ['ready', 'onInit', 'onClearSelection', 'notifySelectionStarted', 'submit', 'cancel'])
+    assert.deepEqual(Object.keys(api), ['ready', 'onInit', 'onClearSelection', 'notifySelectionStarted', 'submit', 'reportDiag', 'cancel'])
 
     api.ready!()
     api.notifySelectionStarted!()
+    api.reportDiag!('', { ignored: true })
+    api.reportDiag!('init-rendered', { allBlackSample: false }, 'info')
     api.cancel!()
     assert.deepEqual(JSON.parse(JSON.stringify(env.sent)), [
       ['ztools:screen-capture-ready', { nonce }],
       ['ztools:screen-capture-active-display', { nonce }],
+      ['ztools:screen-capture-diag', { nonce, stage: 'init-rendered', level: 'info', detail: { allBlackSample: false } }],
       ['ztools:screen-capture-cancel', { nonce }]
     ])
 
@@ -834,5 +851,119 @@ describe('IPC 契约与预加载桥校验', () => {
     assert.equal(events[1], 'direct-capture')
     assert.equal(events[2], 'restore')
     assert.ok(events[3]?.startsWith('recognize:'))
+  })
+
+  it('desktopCapturer 首次返回全黑帧时自动重试并恢复非黑画面；原生黑帧触发交叉验证替换', async () => {
+    const blackBitmap = Buffer.alloc(64 * 64 * 4, 0)
+    const brightBitmap = Buffer.alloc(64 * 64 * 4, 0)
+    brightBitmap[0] = 200
+    brightBitmap[1] = 180
+    brightBitmap[2] = 160
+    brightBitmap[3] = 255
+
+    const makeBitmapThumb = (bitmap: Buffer, tag: number) => ({
+      isEmpty: () => false,
+      getSize: () => ({ width: 64, height: 64 }),
+      toBitmap: () => bitmap,
+      crop: () => {
+        throw new Error('unused')
+      },
+      toPNG: () => Buffer.from(makePngBytes([tag]))
+    })
+
+    // 1. desktopCapturer 首次黑帧、第 2 次恢复正常
+    let desktopCalls = 0
+    const retriedSnaps = await captureAllDisplaySnapshots(undefined, {
+      platform: 'win32',
+      retryDelayMs: 10,
+      captureNative: async () => undefined,
+      getAllDisplays: () => [{ id: 1, bounds: { x: 0, y: 0, width: 64, height: 64 }, scaleFactor: 1 }],
+      getDesktopSources: async () => {
+        desktopCalls += 1
+        return [{
+          display_id: '1',
+          thumbnail: desktopCalls === 1 ? makeBitmapThumb(blackBitmap, 1) : makeBitmapThumb(brightBitmap, 2)
+        }]
+      }
+    })
+    assert.equal(desktopCalls, 2)
+    assert.equal(retriedSnaps.length, 1)
+    assert.equal(retriedSnaps[0]!.pngBytes[8], 2)
+
+    // 2. 原生侧车疑似全黑时自动经 desktopCapturer 交叉验证并替换为非黑画面
+    let crossChecks = 0
+    const replacedSnaps = await captureAllDisplaySnapshots(undefined, {
+      platform: 'win32',
+      retryDelayMs: 10,
+      captureNative: async () => [{
+        displayId: 1,
+        bounds: { x: 0, y: 0, width: 64, height: 64 },
+        scaleFactor: 1,
+        pixelWidth: 64,
+        pixelHeight: 64,
+        image: {
+          ...makeBitmapThumb(blackBitmap, 9),
+          resize: () => {
+            throw new Error('unused')
+          },
+          toDataURL: () => ''
+        },
+        pngBytes: makePngBytes([9]),
+        colorMode: 'hdr',
+        sdrWhiteNits: 240,
+        iccConverted: false,
+        captureMethod: 'dxgi-fp16',
+        allBlack: true,
+        maxChannel: 0
+      }],
+      getAllDisplays: () => [{ id: 1, bounds: { x: 0, y: 0, width: 64, height: 64 }, scaleFactor: 1 }],
+      getDesktopSources: async () => {
+        crossChecks += 1
+        return [{ display_id: '1', thumbnail: makeBitmapThumb(brightBitmap, 3) }]
+      }
+    })
+    assert.equal(crossChecks, 1)
+    assert.equal(replacedSnaps[0]!.pngBytes[8], 3)
+
+    // 3. 真实纯黑桌面（原生和 desktopCapturer 均全黑）不报错阻塞，保留原生快照
+    const pureBlackDesktop = await captureAllDisplaySnapshots(undefined, {
+      platform: 'win32',
+      retryDelayMs: 10,
+      captureNative: async () => [{
+        displayId: 1,
+        bounds: { x: 0, y: 0, width: 64, height: 64 },
+        scaleFactor: 1,
+        pixelWidth: 64,
+        pixelHeight: 64,
+        image: {
+          ...makeBitmapThumb(blackBitmap, 8),
+          resize: () => {
+            throw new Error('unused')
+          },
+          toDataURL: () => ''
+        },
+        pngBytes: makePngBytes([8]),
+        colorMode: 'sdr',
+        sdrWhiteNits: 80,
+        iccConverted: false,
+        captureMethod: 'gdi-bgra8',
+        allBlack: true,
+        maxChannel: 0
+      }],
+      getAllDisplays: () => [{ id: 1, bounds: { x: 0, y: 0, width: 64, height: 64 }, scaleFactor: 1 }],
+      getDesktopSources: async () => [{ display_id: '1', thumbnail: makeBitmapThumb(blackBitmap, 4) }]
+    })
+    assert.equal(pureBlackDesktop.length, 1)
+    assert.equal(pureBlackDesktop[0]!.pngBytes[8], 8)
+
+    // 4. 空图与异常读取兜底不抛异常
+    assert.equal(inspectCaptureImage(undefined).allBlack, true)
+    assert.equal(inspectCaptureImage({
+      isEmpty: () => false,
+      getSize: () => ({ width: 10, height: 10 }),
+      toBitmap: () => {
+        throw new Error('boom')
+      }
+    }).allBlack, false)
   })
 })

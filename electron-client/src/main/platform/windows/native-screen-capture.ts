@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { app, nativeImage, screen } from 'electron'
 import type { ScreenRectangle } from '../../services/screen-service.js'
+import { inspectCaptureImage } from '../common/capture-diagnostics.js'
 import { resolveExistingWinHelperPath } from './win-helper-path.js'
 
 /**
@@ -14,7 +15,7 @@ import { resolveExistingWinHelperPath } from './win-helper-path.js'
 export const WIN_SCREEN_CAPTURE_MAGIC = 'ZCAP'
 export const MAX_WIN_CAPTURE_HEADER_BYTES = 1024 * 1024
 export const MAX_WIN_CAPTURE_TOTAL_BYTES = 66 * 1024 * 1024 // 64 MiB PNG + 1 MiB header + 1 MiB 余量
-export const DEFAULT_WIN_CAPTURE_TIMEOUT_MS = 3_500
+export const DEFAULT_WIN_CAPTURE_TIMEOUT_MS = 6_000
 
 const PNG_MAGIC = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] as const
 
@@ -29,6 +30,7 @@ export interface NativeCapturedDisplayRaw {
   readonly sdrWhiteNits: number
   readonly iccConverted: boolean
   readonly captureMethod: string
+  readonly diag?: string
   readonly pngBuffer: Buffer
 }
 
@@ -60,6 +62,9 @@ export interface WindowsDisplaySnapshot {
   readonly sdrWhiteNits: number
   readonly iccConverted: boolean
   readonly captureMethod: string
+  readonly diag?: string
+  readonly allBlack?: boolean
+  readonly maxChannel?: number
 }
 
 export interface CaptureWindowsSnapshotsDependencies {
@@ -216,6 +221,7 @@ export function parseWinScreenCaptureFrame(raw: Buffer): NativeCapturedDisplayRa
       sdrWhiteNits,
       iccConverted: entry.iccConverted === true,
       captureMethod: typeof entry.captureMethod === 'string' ? entry.captureMethod : 'unknown',
+      ...(typeof entry.diag === 'string' && entry.diag ? { diag: entry.diag } : {}),
       pngBuffer
     })
   }
@@ -381,6 +387,7 @@ export function matchNativeCapturesToDisplays(
       throw new Error(`Failed to decode native PNG for display ${display.id}`)
     }
     const size = image.getSize()
+    const inspection = inspectCaptureImage(image)
 
     snapshots.push({
       displayId: display.id,
@@ -393,7 +400,10 @@ export function matchNativeCapturesToDisplays(
       colorMode: cap.colorMode,
       sdrWhiteNits: cap.sdrWhiteNits,
       iccConverted: cap.iccConverted,
-      captureMethod: cap.captureMethod
+      captureMethod: cap.captureMethod,
+      ...(cap.diag ? { diag: cap.diag } : {}),
+      allBlack: inspection.allBlack,
+      maxChannel: inspection.maxChannel
     })
   }
 
@@ -424,6 +434,7 @@ export async function captureWindowsDisplaySnapshots(
     includeIccConversion: deps.includeIccConversion !== false
   })
 
+  const startedAt = Date.now()
   const runBinary = deps.runHelperBinary ?? runWinHelperScreenCaptureBinary
   const rawFrame = await runBinary(
     helperPath,
@@ -441,5 +452,17 @@ export async function captureWindowsDisplaySnapshots(
   })
   const createImage = deps.createNativeImage ?? ((buf: Buffer) => nativeImage.createFromBuffer(buf) as unknown as NativeCaptureImageLike)
 
-  return matchNativeCapturesToDisplays(displays, parsed, toDipRect, createImage)
+  const snapshots = matchNativeCapturesToDisplays(displays, parsed, toDipRect, createImage)
+  const elapsedMs = Date.now() - startedAt
+  const summary = snapshots
+    .map(s =>
+      `display=${s.displayId}(${s.pixelWidth}x${s.pixelHeight}@${s.scaleFactor}x,mode=${s.colorMode},method=${s.captureMethod},icc=${s.iccConverted},png=${s.pngBytes.byteLength},allBlack=${Boolean(s.allBlack)},maxChan=${s.maxChannel ?? -1}${s.diag ? `,diag=${s.diag}` : ''})`
+    )
+    .join(' | ')
+  if (snapshots.some(s => s.allBlack)) {
+    console.warn(`[NativeScreenCapture] 原生抓屏检测到疑似全黑画面 (${elapsedMs}ms): ${summary}`)
+  } else {
+    console.info(`[NativeScreenCapture] 原生抓屏完成 (${elapsedMs}ms): ${summary}`)
+  }
+  return snapshots
 }

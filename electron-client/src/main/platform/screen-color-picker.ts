@@ -1,10 +1,10 @@
-import { BrowserWindow, desktopCapturer, ipcMain, screen } from 'electron'
+import { BrowserWindow, ipcMain, screen } from 'electron'
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
 import { getResolvedLocale, t } from '../i18n/index.js'
 import type { ScreenRectangle } from '../services/screen-service.js'
-import { captureWindowsDisplaySnapshots } from './windows/native-screen-capture.js'
+import { captureAllDisplaySnapshots as captureOverlayDisplaySnapshots } from './screen-capture-overlay.js'
 
 export const COLOR_PICKER_OVERLAY_URL = 'ztools://web/platform/color-picker-overlay.html'
 export const COLOR_PICKER_RESULT_CHANNEL = 'ztools:color-picker'
@@ -128,63 +128,18 @@ function observeDisplayChanges(source: ScreenEventSource, listener: () => void):
 
 /**
  * 抓取全部显示器的原始物理分辨率冻结快照（跨 Windows Per-Monitor DPI 与 macOS Retina）。
- * Windows 平台优先走原生色彩感知抓屏（兼容 HDR / Win11 ACM / 广色域 ICC），异常时回退 desktopCapturer。
+ * 直接复用统一的跨平台防黑帧抓屏管道，避免重复维护两套回退与重试逻辑。
  */
 async function captureAllDisplaySnapshots(signal?: AbortSignal): Promise<DisplaySnapshot[]> {
-  if (process.platform === 'win32') {
-    try {
-      const nativeSnapshots = await captureWindowsDisplaySnapshots({ signal })
-      if (nativeSnapshots && nativeSnapshots.length > 0) {
-        return nativeSnapshots.map(snap => ({
-          displayId: snap.displayId,
-          bounds: snap.bounds,
-          scaleFactor: snap.scaleFactor,
-          dataUrl: `data:image/png;base64,${Buffer.from(snap.pngBytes).toString('base64')}`,
-          pixelWidth: snap.pixelWidth,
-          pixelHeight: snap.pixelHeight
-        }))
-      }
-    } catch (err) {
-      if ((err instanceof Error && err.name === 'AbortError') || signal?.aborted) {
-        throw cancelled()
-      }
-      console.warn('[ScreenColorPicker] Windows 原生色彩抓屏失败，回退至 desktopCapturer:', err instanceof Error ? err.message : String(err))
-    }
-  }
-
-  const displays = screen.getAllDisplays()
-  if (!displays.length) {
-    throw failed(t('colorPicker.error.noDisplay'))
-  }
-  const maxWidth = Math.max(...displays.map(d => Math.ceil(d.bounds.width * (d.scaleFactor || 1))))
-  const maxHeight = Math.max(...displays.map(d => Math.ceil(d.bounds.height * (d.scaleFactor || 1))))
-  const sources = await desktopCapturer.getSources({
-    types: ['screen'],
-    thumbnailSize: { width: Math.max(1, maxWidth), height: Math.max(1, maxHeight) }
-  })
-
-  const snapshots: DisplaySnapshot[] = []
-  for (const display of displays) {
-    const matches = sources.filter(src => src.display_id === String(display.id))
-    const source = matches.length === 1
-      ? matches[0]
-      : sources.length === 1 && displays.length === 1
-        ? sources[0]
-        : undefined
-    if (!source || source.thumbnail.isEmpty()) {
-      throw failed(t('colorPicker.error.captureFailed'))
-    }
-    const size = source.thumbnail.getSize()
-    snapshots.push({
-      displayId: display.id,
-      bounds: { ...display.bounds },
-      scaleFactor: display.scaleFactor || 1,
-      dataUrl: source.thumbnail.toDataURL(),
-      pixelWidth: size.width,
-      pixelHeight: size.height
-    })
-  }
-  return snapshots
+  const snapshots = await captureOverlayDisplaySnapshots(signal)
+  return snapshots.map(snap => ({
+    displayId: snap.displayId,
+    bounds: snap.bounds,
+    scaleFactor: snap.scaleFactor,
+    dataUrl: `data:image/png;base64,${Buffer.from(snap.pngBytes).toString('base64')}`,
+    pixelWidth: snap.pixelWidth,
+    pixelHeight: snap.pixelHeight
+  }))
 }
 
 /**

@@ -49,6 +49,10 @@ type PreloadMethod =
   | 'update_download_start'
   | 'update_install_start'
   | 'update_cancel'
+  | 'update_web_status'
+  | 'update_web_apply_pending'
+  | 'update_web_reset_bundled'
+  | 'update_web_confirm_health'
   | 'privileged_execute'
   | 'builtin_reg_write'
   | 'builtin_reg_delete'
@@ -780,6 +784,10 @@ const bridge = Object.freeze({
       update_download_start: (request: unknown) => invokeMethod('update_download_start', request),
       update_install_start: (request: unknown) => invokeMethod('update_install_start', request),
       update_cancel: (request: unknown) => invokeMethod('update_cancel', request),
+      update_web_status: (request: unknown) => invokeMethod('update_web_status', request),
+      update_web_apply_pending: (request: unknown) => invokeMethod('update_web_apply_pending', request),
+      update_web_reset_bundled: (request: unknown) => invokeMethod('update_web_reset_bundled', request),
+      update_web_confirm_health: (request: unknown) => invokeMethod('update_web_confirm_health', request),
       privileged_execute: (request: unknown) => invokeMethod('privileged_execute', request),
       builtin_reg_write: (request: unknown) => invokeMethod('builtin_reg_write', request),
       builtin_reg_delete: (request: unknown) => invokeMethod('builtin_reg_delete', request),
@@ -1221,6 +1229,15 @@ if (screenCaptureToken && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(s
         action,
         annotated: record.annotated === true,
         ...(pngBytes ? { pngBytes } : {})
+      })
+    },
+    reportDiag: (stage: unknown, detail?: unknown, level?: unknown) => {
+      if (typeof stage !== 'string' || !stage.trim()) return
+      ipcRenderer.send('ztools:screen-capture-diag', {
+        nonce: screenCaptureToken,
+        stage: stage.slice(0, 64),
+        level: level === 'warn' ? 'warn' : 'info',
+        detail: detail && typeof detail === 'object' && !Array.isArray(detail) ? detail : {}
       })
     },
     cancel: () => ipcRenderer.send('ztools:screen-capture-cancel', { nonce: screenCaptureToken })

@@ -2813,6 +2813,92 @@ export class IpcRouter {
       async update_cancel() {
         return services.update.cancel()
       },
+      async update_web_status() {
+        if (!services.webResources) {
+          return {
+            success: true,
+            enabled: false,
+            version: services.webVersion,
+            isBundled: true,
+            pendingVersion: null,
+            bootingVersion: null,
+            quarantinedVersions: []
+          }
+        }
+        return {
+          success: true,
+          enabled: true,
+          ...services.webResources.getState()
+        }
+      },
+      async update_web_confirm_health() {
+        if (services.webResources) {
+          await services.webResources.confirmBootHealthy()
+          services.update.refreshWebVersion()
+        }
+        return { success: true }
+      },
+      async update_web_apply_pending() {
+        if (!services.webResources) {
+          return { success: false, applied: false }
+        }
+        const activated = await services.webResources.activatePending()
+        if (!activated) {
+          return { success: true, applied: false }
+        }
+        services.update.refreshWebVersion()
+        if (options.reloadMainWindow) {
+          setTimeout(() => {
+            void options.reloadMainWindow?.()
+              .then(async () => {
+                await services.webResources?.confirmBootHealthy()
+                publishUpdateComplete({
+                  type: 'web',
+                  success: true,
+                  operationId: activated.operationId,
+                  version: activated.version
+                })
+              })
+              .catch(async (error: unknown) => {
+                const message = error instanceof Error ? error.message : 'Web main interface health check failed'
+                await services.webResources?.quarantineAndRollbackToBundled(activated.version, 'apply_pending_reload_failed')
+                  .catch((rollbackError: unknown) => {
+                    console.error('Web 热更新激活失败后的回滚失败', rollbackError)
+                  })
+                services.update.refreshWebVersion()
+                await options.reloadMainWindow?.().catch(() => undefined)
+                publishUpdateComplete({
+                  type: 'web',
+                  success: false,
+                  operationId: activated.operationId,
+                  message
+                })
+              })
+          }, 0)
+        }
+        return {
+          success: true,
+          applied: true,
+          version: activated.version,
+          operationId: activated.operationId
+        }
+      },
+      async update_web_reset_bundled() {
+        if (!services.webResources) {
+          return { success: false, restoredVersion: services.webVersion }
+        }
+        const restored = await services.webResources.resetToBundled()
+        services.update.refreshWebVersion()
+        if (options.reloadMainWindow) {
+          setTimeout(() => {
+            void options.reloadMainWindow?.().catch(() => undefined)
+          }, 0)
+        }
+        return {
+          success: true,
+          restoredVersion: restored.restoredVersion
+        }
+      },
       async privileged_execute() {
         return deferredCapability('Privileged command execution', 'M3')
       },
@@ -3648,6 +3734,10 @@ export class IpcRouter {
         if (restore) {
           await new Promise(resolve => setTimeout(resolve, 160))
         }
+        const captureStartedAt = Date.now()
+        console.info(
+          `[IpcRouter] screen_capture_region 开始: caller=${caller.type}${caller.pluginId ? `(${caller.pluginId})` : ''}, hidCaller=${Boolean(restore)}, showToolbar=${showToolbar}`
+        )
         try {
           const outcome = await sharedScreenCapture.capture({
             mode: 'capture',
@@ -3662,8 +3752,12 @@ export class IpcRouter {
             allowSaveAs: showToolbar
           }, signal)
           if (!outcome || !outcome.pngBuffer) {
+            console.info(`[IpcRouter] screen_capture_region 已取消 (${Date.now() - captureStartedAt}ms)`)
             return { ok: false, canceled: true }
           }
+          console.info(
+            `[IpcRouter] screen_capture_region 成功 (${Date.now() - captureStartedAt}ms): action=${outcome.action}, rect=${JSON.stringify(outcome.rect)}, px=${outcome.pixelWidth ?? '?'}x${outcome.pixelHeight ?? '?'}, bytes=${outcome.pngBuffer.byteLength}`
+          )
           const png = outcome.pngBuffer
           const image = nativeImage.createFromBuffer(png)
           if (image.isEmpty()) {
