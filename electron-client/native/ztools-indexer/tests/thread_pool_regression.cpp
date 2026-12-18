@@ -19,6 +19,7 @@
 #include "file_scanner.hpp"
 #include "flat_trie.hpp"
 #include "index_cache.hpp"
+#include "indexer_engine.hpp"
 #include "json_rpc.hpp"
 #ifdef _WIN32
 #include "usn_watcher.hpp"
@@ -520,6 +521,277 @@ void TestUsnCorridorFilterAndWatcherQuota() {
   std::cout << "PASS usn-corridor-filter-and-watcher-quota\n";
 }
 
+void TestUsnBrokenChainAndRootFrnRegression() {
+  using ztools::indexer::UsnJournalScanner;
+
+  constexpr uint64_t kRootFrnPlain = 5ULL;
+  constexpr uint64_t kRootFrnWithSeq = 0x0005000000000005ULL;
+
+  if (!UsnJournalScanner::IsNtfsVolumeRootFrn(kRootFrnPlain) ||
+      !UsnJournalScanner::IsNtfsVolumeRootFrn(kRootFrnWithSeq) ||
+      UsnJournalScanner::IsNtfsVolumeRootFrn(0ULL) ||
+      UsnJournalScanner::IsNtfsVolumeRootFrn(5000ULL)) {
+    throw std::runtime_error("IsNtfsVolumeRootFrn returned unexpected result");
+  }
+
+  // a) 模拟 #287 完整链路：WindowsApps（黑名单）-> OpenAI.ChatGPT-Desktop（第 1 层跳过哨兵）
+  //    -> app（第 2 层子目录）-> ChatGPT.exe，绝不能被拼成 C:\app\ChatGPT.exe
+  std::unordered_map<uint64_t, UsnJournalScanner::DirNode> dir_map;
+  dir_map[100] = {kRootFrnWithSeq, "Program Files", false};
+  dir_map[101] = {100, "", true}; // C:\Program Files\WindowsApps (excluded sentinel)
+  dir_map[200] = {kRootFrnWithSeq, "Users", false};
+  dir_map[201] = {200, "Alice", false};
+  dir_map[202] = {201, "TempFolder", false};
+  dir_map[203] = {202, "Nested", false};
+
+  // b) 合法根目录文件（parent_frn 低 48 位 = 5，含带序列号与不带序列号）必须正常拼出 C:\foo.txt / C:\bar.txt
+  {
+    std::string root_parent_path;
+    const auto p1 = UsnJournalScanner::EvaluateParentFrnPolicy(kRootFrnPlain, "C:", dir_map, &root_parent_path);
+    if (p1 != UsnJournalScanner::DirPathPolicy::AllowAll || root_parent_path != "C:") {
+      throw std::runtime_error("EvaluateParentFrnPolicy failed for plain root FRN 5");
+    }
+    const auto p2 = UsnJournalScanner::EvaluateParentFrnPolicy(kRootFrnWithSeq, "C:", dir_map, &root_parent_path);
+    if (p2 != UsnJournalScanner::DirPathPolicy::AllowAll || root_parent_path != "C:") {
+      throw std::runtime_error("EvaluateParentFrnPolicy failed for sequenced root FRN");
+    }
+
+    std::vector<UsnJournalScanner::RawItem> root_items = {
+      {901, kRootFrnPlain, "foo.txt", 100, false, false},
+      {902, kRootFrnWithSeq, "bar.txt", 100, false, false},
+      {903, 0ULL, "zero_parent_orphan.txt", 100, false, false}
+    };
+    std::vector<ztools::indexer::FileEntry> resolved;
+    UsnJournalScanner::ResolveEntries("C:", "", dir_map, root_items, resolved);
+    if (resolved.size() != 2 ||
+        resolved[0].path != "C:\\foo.txt" ||
+        resolved[1].path != "C:\\bar.txt") {
+      throw std::runtime_error("ResolveEntries failed for valid volume root files or leaked FRN=0 orphan");
+    }
+  }
+
+#ifdef _WIN32
+  auto make_usn_v2 = [](uint64_t frn, uint64_t parent_frn, DWORD reason, DWORD attrs, const std::wstring& wname) {
+    const size_t name_bytes = wname.size() * sizeof(wchar_t);
+    const size_t total = offsetof(USN_RECORD_V2, FileName) + name_bytes;
+    std::vector<BYTE> buf(total, 0);
+    auto* rec = reinterpret_cast<USN_RECORD_V2*>(buf.data());
+    rec->RecordLength = static_cast<DWORD>(total);
+    rec->MajorVersion = 2;
+    rec->MinorVersion = 0;
+    rec->FileReferenceNumber = frn;
+    rec->ParentFileReferenceNumber = parent_frn;
+    rec->Reason = reason;
+    rec->FileAttributes = attrs;
+    rec->FileNameOffset = static_cast<WORD>(offsetof(USN_RECORD_V2, FileName));
+    rec->FileNameLength = static_cast<WORD>(name_bytes);
+    std::memcpy(buf.data() + rec->FileNameOffset, wname.data(), name_bytes);
+    return buf;
+  };
+
+  std::unordered_map<uint64_t, UsnJournalScanner::RawItem> raw_by_frn;
+  raw_by_frn[203] = {203, 202, "Nested", 100, true, false};
+  raw_by_frn[204] = {204, 203, "ephemeral.txt", 100, false, false};
+
+  // 第 1 层：WindowsApps 下新建 OpenAI.ChatGPT-Desktop_1.0（父已排除，不写 dir_map 哨兵）
+  {
+    auto rec_pkg = make_usn_v2(
+      102, 101, USN_REASON_FILE_CREATE, FILE_ATTRIBUTE_DIRECTORY, L"OpenAI.ChatGPT-Desktop_1.0"
+    );
+    ztools::indexer::UsnRealtimeWatcher::ApplyUsnRecordForTest(
+      "C:", 100, dir_map, raw_by_frn, reinterpret_cast<const USN_RECORD_V2*>(rec_pkg.data())
+    );
+    if (dir_map.find(102) != dir_map.end() || raw_by_frn.find(102) != raw_by_frn.end()) {
+      throw std::runtime_error("Excluded subtree child directory unexpectedly entered dir_map/raw_by_frn");
+    }
+  }
+
+  // 第 2 层：OpenAI.ChatGPT-Desktop_1.0 (102) 下新建 app (103)
+  {
+    auto rec_app = make_usn_v2(103, 102, USN_REASON_FILE_CREATE, FILE_ATTRIBUTE_DIRECTORY, L"app");
+    ztools::indexer::UsnRealtimeWatcher::ApplyUsnRecordForTest(
+      "C:", 100, dir_map, raw_by_frn, reinterpret_cast<const USN_RECORD_V2*>(rec_app.data())
+    );
+    if (dir_map.find(103) != dir_map.end() || raw_by_frn.find(103) != raw_by_frn.end()) {
+      throw std::runtime_error("Second-level directory 'app' under excluded subtree leaked into dir_map/raw_by_frn");
+    }
+  }
+
+  // 第 3 层：app (103) 下新建 ChatGPT.exe (104)
+  {
+    auto rec_exe = make_usn_v2(104, 103, USN_REASON_FILE_CREATE, FILE_ATTRIBUTE_ARCHIVE, L"ChatGPT.exe");
+    ztools::indexer::UsnRealtimeWatcher::ApplyUsnRecordForTest(
+      "C:", 100, dir_map, raw_by_frn, reinterpret_cast<const USN_RECORD_V2*>(rec_exe.data())
+    );
+    if (raw_by_frn.find(104) != raw_by_frn.end()) {
+      throw std::runtime_error("ChatGPT.exe under broken excluded chain leaked into raw_by_frn");
+    }
+  }
+
+  // 即使 ResolveEntries 直接收到断链项（app->102, ChatGPT.exe->103），也必须丢弃而非拼成 C:\app\ChatGPT.exe
+  {
+    std::vector<UsnJournalScanner::RawItem> orphan_items = {
+      {103, 102, "app", 100, true, false},
+      {104, 103, "ChatGPT.exe", 100, false, false}
+    };
+    std::vector<ztools::indexer::FileEntry> resolved;
+    UsnJournalScanner::ResolveEntries("C:", "", dir_map, orphan_items, resolved);
+    if (!resolved.empty()) {
+      throw std::runtime_error("ResolveEntries grafted broken-chain item onto drive root: " + resolved[0].path);
+    }
+  }
+
+  // c) 父目录 TempFolder (202) 被 USN_REASON_FILE_DELETE 删除导致 Nested (203) 与 ephemeral.txt (204) 断链
+  {
+    auto rec_del = make_usn_v2(202, 201, USN_REASON_FILE_DELETE, FILE_ATTRIBUTE_DIRECTORY, L"TempFolder");
+    ztools::indexer::UsnRealtimeWatcher::ApplyUsnRecordForTest(
+      "C:", 100, dir_map, raw_by_frn, reinterpret_cast<const USN_RECORD_V2*>(rec_del.data())
+    );
+    if (UsnJournalScanner::EvaluateParentFrnPolicy(203, "C:", dir_map) !=
+        UsnJournalScanner::DirPathPolicy::ExcludeSubtree) {
+      throw std::runtime_error("Deleted-parent orphan directory did not evaluate to ExcludeSubtree");
+    }
+
+    std::vector<UsnJournalScanner::RawItem> remaining;
+    for (const auto& [_, item] : raw_by_frn) {
+      remaining.push_back(item);
+    }
+    std::vector<ztools::indexer::FileEntry> resolved;
+    UsnJournalScanner::ResolveEntries("C:", "", dir_map, remaining, resolved);
+    if (!resolved.empty()) {
+      throw std::runtime_error("Orphan items after parent deletion were grafted onto C:\\: " + resolved[0].path);
+    }
+  }
+#endif
+
+  // d) 环路目录（A -> B -> A 与自环 C -> C）必须安全排除，绝不死循环或拼出伪路径
+  {
+    std::unordered_map<uint64_t, UsnJournalScanner::DirNode> cycle_map;
+    cycle_map[701] = {702, "LoopA", false};
+    cycle_map[702] = {701, "LoopB", false};
+    cycle_map[703] = {703, "SelfLoop", false};
+    if (UsnJournalScanner::EvaluateParentFrnPolicy(701, "C:", cycle_map) !=
+        UsnJournalScanner::DirPathPolicy::ExcludeSubtree ||
+        UsnJournalScanner::EvaluateParentFrnPolicy(703, "C:", cycle_map) !=
+        UsnJournalScanner::DirPathPolicy::ExcludeSubtree) {
+      throw std::runtime_error("Cycle in dir_map was not rejected by EvaluateParentFrnPolicy");
+    }
+    std::vector<UsnJournalScanner::RawItem> cycle_items = {
+      {801, 701, "a.txt", 100, false, false},
+      {802, 703, "b.txt", 100, false, false}
+    };
+    std::vector<ztools::indexer::FileEntry> resolved;
+    UsnJournalScanner::ResolveEntries("C:", "", cycle_map, cycle_items, resolved);
+    if (!resolved.empty()) {
+      throw std::runtime_error("ResolveEntries did not discard cyclic dir_map items");
+    }
+  }
+
+  std::cout << "PASS usn-broken-chain-and-root-frn-regression\n";
+}
+
+void TestHydrateWindowsFileStatsAndCachePersistPolicy() {
+  using ztools::indexer::FileEntry;
+  using ztools::indexer::FlatTrieIndex;
+  using ztools::indexer::IndexerEngine;
+  using ztools::indexer::IndexSnapshotCache;
+
+  static_assert(IndexerEngine::kDebouncedCachePersistIntervalSec == 1800,
+                "Debounced cache persist interval must be 1800 seconds (30 minutes)");
+
+  const std::filesystem::path tmp_dir =
+    std::filesystem::temp_directory_path() / L"ztools_hydrate_and_cache_regression";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+
+  const std::filesystem::path real_file = tmp_dir / L"real.txt";
+  {
+    std::ofstream out(real_file, std::ios::binary | std::ios::trunc);
+    out << "hello ztools";
+  }
+  const std::filesystem::path real_subdir = tmp_dir / L"real_dir";
+  std::filesystem::create_directories(real_subdir, ec);
+
+  const std::string real_file_utf8 = ztools::indexer::WideToUtf8(real_file.wstring());
+  const std::string real_dir_utf8 = ztools::indexer::WideToUtf8(real_subdir.wstring());
+  const std::string ghost_file_utf8 = ztools::indexer::WideToUtf8((tmp_dir / L"ghost_chatgpt.exe").wstring());
+  const std::string ghost_dir_utf8 = ztools::indexer::WideToUtf8((tmp_dir / L"ghost_app_dir").wstring());
+
+#ifdef _WIN32
+  std::vector<FileEntry> entries;
+  {
+    FileEntry e;
+    e.path = real_file_utf8;
+    e.name = "real.txt";
+    e.is_dir = false;
+    e.size = 0; // 触发懒补齐
+    entries.push_back(std::move(e));
+  }
+  {
+    FileEntry e;
+    e.path = ghost_file_utf8;
+    e.name = "ghost_chatgpt.exe";
+    e.is_dir = false;
+    e.size = 123456; // 即使 size != 0 也必须核验存在性并剔除
+    entries.push_back(std::move(e));
+  }
+  {
+    FileEntry e;
+    e.path = real_dir_utf8;
+    e.name = "real_dir";
+    e.is_dir = true;
+    entries.push_back(std::move(e));
+  }
+  {
+    FileEntry e;
+    e.path = ghost_dir_utf8;
+    e.name = "ghost_app_dir";
+    e.is_dir = true; // 目录不存在时也必须剔除
+    entries.push_back(std::move(e));
+  }
+
+  IndexerEngine::HydrateWindowsFileStats(entries);
+  if (entries.size() != 2 ||
+      entries[0].path != real_file_utf8 ||
+      entries[0].size != 12 ||
+      entries[0].mtime == 0 ||
+      entries[1].path != real_dir_utf8) {
+    std::filesystem::remove_all(tmp_dir, ec);
+    throw std::runtime_error("HydrateWindowsFileStats failed to prune ghost entries or hydrate real file stats");
+  }
+#endif
+
+  // 验证 SaveIndex(write_through=false) 与 SaveIndex(write_through=true) 均可正常落盘并往返读取
+  FlatTrieIndex idx(false);
+  FileEntry sample;
+  sample.path = real_file_utf8;
+  sample.name = "real.txt";
+  sample.size = 12;
+  ztools::indexer::FinalizeFileEntryMetadata(sample);
+  idx.Build({sample});
+
+  const std::string zidx_path = ztools::indexer::WideToUtf8((tmp_dir / L"persist_policy.zidx").wstring());
+  std::vector<ztools::indexer::ConcurrentDirectoryScanner::DriveVolumeInfo> vols = {
+    {L"C:\\", "C:\\", "fixed", 999u}
+  };
+  if (!IndexSnapshotCache::SaveIndex(zidx_path, idx, vols, false) ||
+      !IndexSnapshotCache::SaveIndex(zidx_path, idx, vols, true)) {
+    std::filesystem::remove_all(tmp_dir, ec);
+    throw std::runtime_error("IndexSnapshotCache::SaveIndex failed with write_through toggle");
+  }
+
+  std::vector<FileEntry> reloaded;
+  std::vector<ztools::indexer::ConcurrentDirectoryScanner::DriveVolumeInfo> reloaded_vols;
+  if (!IndexSnapshotCache::Load(zidx_path, reloaded, reloaded_vols) || reloaded.size() != 1) {
+    std::filesystem::remove_all(tmp_dir, ec);
+    throw std::runtime_error("IndexSnapshotCache::Load failed after write_through toggle");
+  }
+
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::cout << "PASS hydrate-windows-file-stats-and-cache-persist-policy\n";
+}
+
 }  // namespace
 
 int main() {
@@ -537,6 +809,8 @@ int main() {
     TestJsonRpcSurrogateAndDepthLimit();
     TestCompactMemoryBudgetAndIncrementalReplace();
     TestUsnCorridorFilterAndWatcherQuota();
+    TestUsnBrokenChainAndRootFrnRegression();
+    TestHydrateWindowsFileStatsAndCachePersistPolicy();
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

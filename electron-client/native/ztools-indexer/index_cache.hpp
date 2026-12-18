@@ -71,7 +71,8 @@ public:
   static bool SaveIndex(
     const std::string& cache_path,
     const FlatTrieIndex& index,
-    const std::vector<ConcurrentDirectoryScanner::DriveVolumeInfo>& volumes
+    const std::vector<ConcurrentDirectoryScanner::DriveVolumeInfo>& volumes,
+    bool write_through = true
   ) {
     if (cache_path.empty()) return false;
 
@@ -152,12 +153,14 @@ public:
 #ifdef _WIN32
     const std::wstring wtmp = Utf8ToWide(tmp_path);
     const std::wstring wdst = Utf8ToWide(cache_path);
-    if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    const DWORD move_flags = MOVEFILE_REPLACE_EXISTING | (write_through ? MOVEFILE_WRITE_THROUGH : 0);
+    if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), move_flags)) {
       RemoveFileUtf8(tmp_path);
       return false;
     }
     return true;
 #else
+    (void)write_through;
     if (std::rename(tmp_path.c_str(), cache_path.c_str()) != 0) {
       RemoveFileUtf8(tmp_path);
       return false;
@@ -169,7 +172,8 @@ public:
   static bool Save(
     const std::string& cache_path,
     const std::vector<FileEntry>& entries,
-    const std::vector<ConcurrentDirectoryScanner::DriveVolumeInfo>& volumes
+    const std::vector<ConcurrentDirectoryScanner::DriveVolumeInfo>& volumes,
+    bool write_through = true
   ) {
     if (cache_path.empty()) return false;
 
@@ -228,12 +232,14 @@ public:
 #ifdef _WIN32
     const std::wstring wtmp = Utf8ToWide(tmp_path);
     const std::wstring wdst = Utf8ToWide(cache_path);
-    if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    const DWORD move_flags = MOVEFILE_REPLACE_EXISTING | (write_through ? MOVEFILE_WRITE_THROUGH : 0);
+    if (!MoveFileExW(wtmp.c_str(), wdst.c_str(), move_flags)) {
       RemoveFileUtf8(tmp_path);
       return false;
     }
     return true;
 #else
+    (void)write_through;
     if (std::rename(tmp_path.c_str(), cache_path.c_str()) != 0) {
       RemoveFileUtf8(tmp_path);
       return false;

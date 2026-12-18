@@ -612,7 +612,11 @@ export class PluginInstallService implements PluginDirectoryProvider {
         !(this.#allowDevDrafts && (isRevoked || staleDevRevoked)) &&
         !(await this.#pluginState.isEnabled(manifest.id, manifest.enabled !== false))
       ) {
-        throw new ZToolsError(errorCodes.pluginNotFound, 'Plugin is disabled')
+        throw new ZToolsError(errorCodes.pluginNotFound, 'Plugin is disabled', {
+          hostCode: 'PLUGIN_DISABLED',
+          errorCode: 'PLUGIN_DISABLED',
+          i18nKey: 'pluginWindow.error.pluginDisabled'
+        })
       }
       return action(manifest, runtimeMetadata)
     }, true)

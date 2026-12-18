@@ -280,7 +280,12 @@ export function discoverHistorySources(env: BrowserHistoryEnvironment): {
           ['chrome', 'Chrome', path.join(macSupport, 'Google', 'Chrome')],
           ['edge', 'Edge', path.join(macSupport, 'Microsoft Edge')],
           ['brave', 'Brave', path.join(macSupport, 'BraveSoftware', 'Brave-Browser')],
-          ['arc', 'Arc', path.join(macSupport, 'Arc', 'User Data')]
+          ['arc', 'Arc', path.join(macSupport, 'Arc', 'User Data')],
+          ['chrome', 'Vivaldi', path.join(macSupport, 'Vivaldi')],
+          ['chrome', 'Opera', path.join(macSupport, 'com.operasoftware.Opera')],
+          ['chrome', 'Opera GX', path.join(macSupport, 'com.operasoftware.OperaGX')],
+          ['chrome', 'QQ Browser', path.join(macSupport, 'QQBrowser')],
+          ['chrome', '360 Extreme', path.join(macSupport, '360Chrome')]
         ]
       : [
           ['chrome', 'Chrome', path.join(env.localAppData, 'Google', 'Chrome', 'User Data')],
@@ -299,7 +304,15 @@ export function discoverHistorySources(env: BrowserHistoryEnvironment): {
               'Arc',
               'User Data'
             )
-          ]
+          ],
+          ['chrome', 'Vivaldi', path.join(env.localAppData, 'Vivaldi', 'User Data')],
+          ['chrome', 'Opera', path.join(env.appData, 'Opera Software', 'Opera Stable')],
+          ['chrome', 'Opera GX', path.join(env.appData, 'Opera Software', 'Opera GX Stable')],
+          ['chrome', 'QQ Browser', path.join(env.localAppData, 'Tencent', 'QQBrowser', 'User Data')],
+          ['chrome', 'QQ Browser', path.join(env.localAppData, 'Tencent', 'QQBrowser')],
+          ['chrome', '360 Extreme', path.join(env.localAppData, '360ChromeX', 'Chrome', 'User Data')],
+          ['chrome', '360 Extreme', path.join(env.localAppData, '360Chrome', 'Chrome', 'User Data')],
+          ['chrome', '360 Secure', path.join(env.appData, '360se6', 'User Data')]
         ]
 
   for (const [browser, browserLabel, root] of chromiumRoots) {

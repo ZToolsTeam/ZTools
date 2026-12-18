@@ -179,6 +179,32 @@ test('resolvePluginOpenTarget 区分已安装声明式、传统网页插件与�
   )
   assert.equal(bundledCalled, false)
 
+  // 已安装插件处于禁用态时，即使报错文案为本地化中文或结构化错误码，也绝不能回退 bundled
+  let bundledCalledStructured = false
+  await assert.rejects(
+    () =>
+      resolvePluginOpenTarget('calculator', {
+        readInstalled: async () => {
+          throw new ZToolsError(errorCodes.pluginNotFound, '该插件已被禁用', {
+            hostCode: 'PLUGIN_DISABLED',
+            errorCode: 'PLUGIN_DISABLED',
+            i18nKey: 'pluginWindow.error.pluginDisabled'
+          })
+        },
+        readBundled: async () => {
+          bundledCalledStructured = true
+          return { id: 'calculator', entry: 'dist/index.js' }
+        },
+        isEnabled: async () => true,
+        isRevoked: async () => ({ revoked: false })
+      }),
+    (err: unknown) =>
+      err instanceof ZToolsError &&
+      err.code === errorCodes.pluginNotFound &&
+      err.details?.hostCode === 'PLUGIN_DISABLED'
+  )
+  assert.equal(bundledCalledStructured, false)
+
   // 内置插件已下架或被禁用时必须 Fail-Fast 拒绝
   await assert.rejects(
     () =>

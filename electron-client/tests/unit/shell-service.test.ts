@@ -200,3 +200,80 @@ test('concurrent searches preserve grants but an in-flight search cannot reautho
     await fs.rm(context.root, { recursive: true, force: true })
   }
 })
+
+test('ShellService 支持合法 shell:AppsFolder 启动、拦截注入与越权，并对缺失路径返回结构化 PATH_NOT_FOUND', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-shell-uwp-'))
+  const registry = {
+    onRemoved() {
+      return () => {}
+    }
+  } as unknown as WindowRegistry
+  const calls: Array<{ method: string; value?: string }> = []
+  const launchedApps: string[] = []
+  const adapter: ShellAdapter = {
+    async openPath(value) { calls.push({ method: 'openPath', value }); return '' },
+    async trashItem(value) { calls.push({ method: 'trashItem', value }) },
+    showItemInFolder(value) { calls.push({ method: 'showItemInFolder', value }) },
+    async openExternal(value) { calls.push({ method: 'openExternal', value }) },
+    beep() { calls.push({ method: 'beep' }) }
+  }
+  const files = new FileSystemService(registry, path.join(root, 'cache'))
+  const service = new ShellService(files, adapter, async (target) => {
+    launchedApps.push(target)
+  })
+  try {
+    // 1. 合法 UWP/MSIX AppsFolder 目标仅允许宿主 main 窗口启动
+    const validTarget = 'shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App'
+    assert.deepEqual(await service.openPath({ fullPath: validTarget }, caller), { success: true })
+    assert.deepEqual(launchedApps, [validTarget])
+
+    // 2. 插件调用方无权直接启动 AppsFolder 应用
+    await assert.rejects(
+      service.openPath({ fullPath: validTarget }, otherCaller),
+      (error: unknown) => error instanceof ZToolsError && error.code === errorCodes.permissionDenied
+    )
+
+    // 3. 恶意命令注入 / 缺少 ! / 路径穿越必须严格拦截
+    for (const bad of [
+      'shell:AppsFolder\\Microsoft.Calc!App & calc.exe',
+      'shell:AppsFolder\\Microsoft.Calc!App;whoami',
+      'shell:AppsFolder\\Microsoft.Calc!App" /c calc',
+      'shell:AppsFolder\\NoExclamationMark',
+      'shell:AppsFolder\\..\\Evil!App',
+      'shell:AppsFolder\\'
+    ]) {
+      await assert.rejects(
+        service.openPath({ fullPath: bad }, caller),
+        (error: unknown) =>
+          error instanceof ZToolsError &&
+          error.code === errorCodes.invalidRequest &&
+          error.details?.errorCode === 'INVALID_APPS_FOLDER_ID'
+      )
+    }
+
+    // 4. 目标文件被删除后：openPath 抛带 PATH_NOT_FOUND 的错误；showItemInFolder 打开父目录并返回 targetMissing: true
+    const folder = path.join(root, 'dir')
+    await fs.mkdir(folder)
+    const vanished = path.join(folder, 'vanished.txt')
+    await fs.writeFile(vanished, 'bye')
+    await files.grantOpenPath(vanished, caller)
+    await fs.unlink(vanished)
+
+    await assert.rejects(
+      service.openPath({ fullPath: vanished }, caller),
+      (error: unknown) =>
+        error instanceof ZToolsError &&
+        error.code === errorCodes.shellError &&
+        error.details?.errorCode === 'PATH_NOT_FOUND'
+    )
+
+    const revealMissing = await service.showItemInFolder({ fullPath: vanished }, caller)
+    assert.equal(revealMissing.success, true)
+    assert.equal(revealMissing.targetMissing, true)
+    assert.equal(revealMissing.errorCode, 'PATH_NOT_FOUND')
+    assert.ok(calls.some((c) => c.method === 'openPath' && c.value === folder))
+  } finally {
+    files.stop()
+    await fs.rm(root, { recursive: true, force: true })
+  }
+})

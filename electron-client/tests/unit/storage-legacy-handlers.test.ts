@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
-import { StorageHostPluginHandler } from '../../src/main/services/host-plugins/storage-host.js'
+import {
+  StorageHostPluginHandler,
+  parseWindowsUserShellDocumentsPath
+} from '../../src/main/services/host-plugins/storage-host.js'
 import { PowerShellError, type HostPluginContext } from '../../src/main/services/host-plugins/shared-utils.js'
 
 type Result = { ok?: boolean; success: boolean; errorCode?: string; error?: string; message?: string; [key: string]: unknown }
@@ -50,4 +56,50 @@ test('清空回收站旧接口：部分未清空、PowerShell 失败、输出无
       assert.equal(bad.success, false, `输出 ${JSON.stringify(out)} 不能当成功`); assert.equal(bad.errorCode, 'RECYCLE_BIN_FAILED')
     }
   })
+})
+
+test('Windows 我的文档真实路径解析：展开 %USERPROFILE%、支持迁移到非 C 盘，并在注册表失败时安全回退', async () => {
+  assert.equal(
+    parseWindowsUserShellDocumentsPath(
+      'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders\r\n    Personal    REG_EXPAND_SZ    %USERPROFILE%\\Documents\r\n',
+      'C:\\Users\\alice'
+    ),
+    'C:\\Users\\alice\\Documents'
+  )
+  assert.equal(
+    parseWindowsUserShellDocumentsPath(
+      '    Personal    REG_SZ    D:\\UserData\\Documents\r\n',
+      'C:\\Users\\alice'
+    ),
+    'D:\\UserData\\Documents'
+  )
+  assert.equal(parseWindowsUserShellDocumentsPath('ERROR: unable to find key', 'C:\\Users\\alice'), null)
+  assert.equal(parseWindowsUserShellDocumentsPath('    Personal    REG_EXPAND_SZ    %UNKNOWN_VAR%\\Docs', 'C:\\Users\\alice'), null)
+
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-docs-reg-'))
+  try {
+    const customDocs = path.join(tempRoot, 'MovedDocs')
+    await fs.mkdir(customDocs, { recursive: true })
+    await asWindows(async () => {
+      const handler = new StorageHostPluginHandler({} as HostPluginContext, {
+        runCommand: async (command, args) => {
+          assert.equal(command, 'reg')
+          assert.ok(args.includes('Personal'))
+          return { exitCode: 0, stdout: `    Personal    REG_SZ    ${customDocs}\r\n`, stderr: '' }
+        }
+      })
+      const backupRes = await handler.handleSystemBackup('listBackups', {}) as Result & { backupDir: string }
+      assert.equal(backupRes.success, true)
+      assert.equal(backupRes.backupDir, path.join(customDocs, 'ZTools_Backups'))
+
+      // 注册表查询失败时安全回退，不抛错
+      const fallbackHandler = new StorageHostPluginHandler({} as HostPluginContext, {
+        runCommand: async () => ({ exitCode: 1, stdout: '', stderr: 'ERROR' })
+      })
+      const moverRes = await fallbackHandler.handleMover('scan', { skipSize: true }) as Result
+      assert.equal(moverRes.success, true)
+    })
+  } finally {
+    await fs.rm(tempRoot, { recursive: true, force: true })
+  }
 })

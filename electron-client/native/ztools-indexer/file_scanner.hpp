@@ -387,6 +387,14 @@ public:
     return DirPathPolicy::AllowAll;
   }
 
+  // NTFS 卷根目录固定位于 MFT 记录 5（FRN 高 16 位为序列号，低 48 位为 MFT 记录号）
+  static constexpr uint64_t kNtfsFrnNumberMask = 0x0000FFFFFFFFFFFFULL;
+  static constexpr uint64_t kNtfsRootDirFrnNumber = 5ULL;
+
+  static constexpr bool IsNtfsVolumeRootFrn(uint64_t frn) noexcept {
+    return (frn & kNtfsFrnNumberMask) == kNtfsRootDirFrnNumber;
+  }
+
   // 供 USN 实时增量监听快速判定父目录策略，避免把黑名单/走廊外的新增噪声写入常驻 raw_by_frn
   static DirPathPolicy EvaluateParentFrnPolicy(
     uint64_t parent_frn,
@@ -394,18 +402,46 @@ public:
     const std::unordered_map<uint64_t, DirNode>& dir_map,
     std::string* out_parent_path = nullptr
   ) {
+    if (parent_frn == 0) {
+      return DirPathPolicy::ExcludeSubtree;
+    }
+
     std::vector<std::string_view> segments;
+    std::vector<uint64_t> visited;
     segments.reserve(16);
+    visited.reserve(16);
     uint64_t curr = parent_frn;
+    bool reached_root = false;
+
     for (int depth = 0; depth < 128; ++depth) {
+      if (curr == 0) {
+        return DirPathPolicy::ExcludeSubtree;
+      }
+      if (IsNtfsVolumeRootFrn(curr)) {
+        reached_root = true;
+        break;
+      }
+      if (std::find(visited.begin(), visited.end(), curr) != visited.end()) {
+        return DirPathPolicy::ExcludeSubtree;
+      }
       auto it = dir_map.find(curr);
-      if (it == dir_map.end()) break;
+      if (it == dir_map.end()) {
+        // 断链孤儿（例如父目录位于被跳过的黑名单子树内或已被删除），严禁嫁接到卷根目录
+        return DirPathPolicy::ExcludeSubtree;
+      }
       if (it->second.excluded) {
         return DirPathPolicy::ExcludeSubtree;
       }
-      if (it->second.parent_frn == curr) break;
+      if (it->second.parent_frn == curr) {
+        return DirPathPolicy::ExcludeSubtree;
+      }
+      visited.push_back(curr);
       segments.push_back(it->second.name);
       curr = it->second.parent_frn;
+    }
+
+    if (!reached_root) {
+      return DirPathPolicy::ExcludeSubtree;
     }
 
     std::string full = drive_root_utf8;
@@ -451,33 +487,55 @@ public:
       std::vector<std::string> segments;
       std::vector<uint64_t> chain;
       uint64_t curr = frn;
-      bool excluded = false;
+      bool excluded = (curr == 0);
+      bool reached_valid_base = false;
       std::string base = drive_root_utf8;
 
-      for (int depth = 0; depth < 128; ++depth) {
-        auto it_cached = resolved_dir_paths.find(curr);
-        if (it_cached != resolved_dir_paths.end()) {
-          if (it_cached->second.policy == DirPathPolicy::ExcludeSubtree) {
+      if (!excluded) {
+        for (int depth = 0; depth < 128; ++depth) {
+          if (curr == 0) {
             excluded = true;
-          } else {
-            base = it_cached->second.path;
+            break;
           }
-          break;
+          if (IsNtfsVolumeRootFrn(curr)) {
+            reached_valid_base = true;
+            break;
+          }
+          auto it_cached = resolved_dir_paths.find(curr);
+          if (it_cached != resolved_dir_paths.end()) {
+            if (it_cached->second.policy == DirPathPolicy::ExcludeSubtree) {
+              excluded = true;
+            } else {
+              base = it_cached->second.path;
+              reached_valid_base = true;
+            }
+            break;
+          }
+          if (std::find(chain.begin(), chain.end(), curr) != chain.end()) {
+            excluded = true;
+            break;
+          }
+          auto it = dir_map.find(curr);
+          if (it == dir_map.end()) {
+            // 断链孤儿严禁回落到卷根目录，直接丢弃
+            excluded = true;
+            break;
+          }
+          if (it->second.excluded) {
+            excluded = true;
+            break;
+          }
+          if (it->second.parent_frn == curr) {
+            excluded = true;
+            break;
+          }
+          segments.push_back(it->second.name);
+          chain.push_back(curr);
+          curr = it->second.parent_frn;
         }
-        auto it = dir_map.find(curr);
-        if (it == dir_map.end()) {
-          break;
-        }
-        if (it->second.excluded) {
+        if (!reached_valid_base) {
           excluded = true;
-          break;
         }
-        if (it->second.parent_frn == curr) {
-          break;
-        }
-        segments.push_back(it->second.name);
-        chain.push_back(curr);
-        curr = it->second.parent_frn;
       }
 
       if (excluded) {

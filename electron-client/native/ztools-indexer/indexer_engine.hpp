@@ -153,6 +153,48 @@ public:
     bg_cv_.notify_one();
   }
 
+  // 运行期非强制落盘最小间隔：30 分钟（全盘扫描完成与停服/空闲退出前已有 force 强制落盘）
+  static constexpr int64_t kDebouncedCachePersistIntervalSec = 1800;
+
+  // 对分页后的 Top-K 命中结果（默认 <= 50 条）核验磁盘存在性（剔除不存在的幽灵条目），并按需懒补齐真实文件大小与修改时间
+  static void HydrateWindowsFileStats(std::vector<FileEntry>& files) {
+#ifdef _WIN32
+    size_t write_idx = 0;
+    for (size_t read_idx = 0; read_idx < files.size(); ++read_idx) {
+      auto& f = files[read_idx];
+      const std::wstring wpath = ToWindowsLongPath(Utf8ToWide(f.path));
+      if (!wpath.empty()) {
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        if (GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &attr) != FALSE) {
+          const bool need_hydrate = !f.is_dir && f.size == 0;
+          if (need_hydrate && (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            f.size = (static_cast<uint64_t>(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
+          }
+          if (need_hydrate || f.mtime == 0) {
+            const uint64_t ft = (static_cast<uint64_t>(attr.ftLastWriteTime.dwHighDateTime) << 32) |
+                                attr.ftLastWriteTime.dwLowDateTime;
+            if (ft > 0) {
+              f.mtime = ft;
+            }
+          }
+        } else {
+          const DWORD err = GetLastError();
+          if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            continue;
+          }
+        }
+      }
+      if (write_idx != read_idx) {
+        files[write_idx] = std::move(f);
+      }
+      ++write_idx;
+    }
+    files.resize(write_idx);
+#else
+    (void)files;
+#endif
+  }
+
   // 立即将当前不可变快照原子落盘（供服务空闲 5 分钟退出或 SCM 停服前调用）
   bool SaveSnapshotNow(const std::string& override_cache_path = "") {
     std::string target_path = override_cache_path;
@@ -485,30 +527,6 @@ private:
     }
   }
 
-  // 对分页后的 Top-K 命中结果（默认 <= 50 条）按需懒补齐真实文件大小与修改时间
-  static void HydrateWindowsFileStats(std::vector<FileEntry>& files) {
-#ifdef _WIN32
-    for (auto& f : files) {
-      if (f.is_dir || f.size != 0) continue;
-      const std::wstring wpath = ToWindowsLongPath(Utf8ToWide(f.path));
-      if (wpath.empty()) continue;
-      WIN32_FILE_ATTRIBUTE_DATA attr{};
-      if (GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &attr) != FALSE) {
-        if ((attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-          f.size = (static_cast<uint64_t>(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
-        }
-        const uint64_t ft = (static_cast<uint64_t>(attr.ftLastWriteTime.dwHighDateTime) << 32) |
-                            attr.ftLastWriteTime.dwLowDateTime;
-        if (ft > 0) {
-          f.mtime = ft;
-        }
-      }
-    }
-#else
-    (void)files;
-#endif
-  }
-
   ztools::sidecar::JsonRpcResponse HandleFastRpc(
     const ztools::sidecar::JsonRpcRequest& req,
     const ClientAccessContext& access_ctx
@@ -797,21 +815,21 @@ private:
   void MaybePersistCacheDebounced(const std::shared_ptr<const IndexSnapshot>& snap, bool force) {
     if (!snap || snap->index.Size() == 0 || global_stop_.load(std::memory_order_acquire)) return;
 
+    const auto now = std::chrono::steady_clock::now();
     std::string target_path;
     {
       std::lock_guard<std::mutex> lk(cache_path_mutex_);
       target_path = active_cache_path_;
-    }
-    if (target_path.empty()) return;
-
-    const auto now = std::chrono::steady_clock::now();
-    if (!force) {
-      const auto since_last = std::chrono::duration_cast<std::chrono::seconds>(now - last_cache_save_time_).count();
-      if (since_last < 30) {
-        return;
+      if (target_path.empty()) return;
+      if (!force) {
+        const auto since_last = std::chrono::duration_cast<std::chrono::seconds>(now - last_cache_save_time_).count();
+        if (since_last < kDebouncedCachePersistIntervalSec) {
+          return;
+        }
       }
     }
-    if (IndexSnapshotCache::SaveIndex(target_path, snap->index, snap->tracked_volumes)) {
+    if (IndexSnapshotCache::SaveIndex(target_path, snap->index, snap->tracked_volumes, force)) {
+      std::lock_guard<std::mutex> lk(cache_path_mutex_);
       last_cache_save_time_ = now;
     }
   }

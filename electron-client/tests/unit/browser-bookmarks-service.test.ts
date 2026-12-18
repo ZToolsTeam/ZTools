@@ -646,3 +646,34 @@ test('书签写回参数校验与异常路径：非法协议、未知字段、�
     f.close()
   }
 })
+
+test('书签发现覆盖 Arc、Vivaldi、Opera 与 Opera GX（Windows 与 macOS）', () => {
+  const win = fixture('win32')
+  try {
+    put(path.join(win.env.localAppData, 'Arc', 'User Data', 'Default', 'Bookmarks'), JSON.stringify(tree(1)))
+    put(path.join(win.env.localAppData, 'Vivaldi', 'User Data', 'Default', 'Bookmarks'), JSON.stringify(tree(1)))
+    put(path.join(win.env.appData, 'Opera Software', 'Opera Stable', 'Bookmarks'), JSON.stringify(tree(1)))
+    put(path.join(win.env.appData, 'Opera Software', 'Opera GX Stable', 'Bookmarks'), JSON.stringify(tree(1)))
+
+    const discovered = discoverBookmarks(win.env)
+    const labels = discovered.sources.map((s) => s.browserLabel).sort()
+    assert.deepEqual(labels, ['Arc', 'Opera', 'Opera GX', 'Vivaldi'])
+  } finally {
+    win.close()
+  }
+
+  const mac = fixture('darwin')
+  try {
+    const support = path.join(mac.env.home, 'Library', 'Application Support')
+    put(path.join(support, 'Arc', 'User Data', 'Default', 'Bookmarks'), JSON.stringify(tree(1)))
+    put(path.join(support, 'Vivaldi', 'Default', 'Bookmarks'), JSON.stringify(tree(1)))
+    put(path.join(support, 'com.operasoftware.Opera', 'Bookmarks'), JSON.stringify(tree(1)))
+    put(path.join(support, 'com.operasoftware.OperaGX', 'Bookmarks'), JSON.stringify(tree(1)))
+
+    const discovered = discoverBookmarks(mac.env)
+    const labels = discovered.sources.map((s) => s.browserLabel).sort()
+    assert.deepEqual(labels, ['Arc', 'Opera', 'Opera GX', 'Vivaldi'])
+  } finally {
+    mac.close()
+  }
+})

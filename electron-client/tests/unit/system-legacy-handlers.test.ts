@@ -33,6 +33,7 @@ function fakeSystem(commands: Record<string, CommandResult | CommandResult[]>, p
       if (!next) throw new Error('未预设 PowerShell')
       return next(script)
     },
+    fileExists: () => false,
     ...extra
   }
   return { calls, scripts, deps }
@@ -764,5 +765,49 @@ test('防休眠：等待保持进程就绪期间被取消或被停止，结束�
     const superseded = await start as Result
     assert.equal(superseded.errorCode, 'KEEP_AWAKE_SUPERSEDED'); assert.equal(late.at(0).child.killed, true)
     assert.equal((await h2.handleCaffeine('getStatus', {}) as Result).active, false)
+  })
+})
+
+test('软件管理去 150 截断、合并 UWP/MSIX 应用与 installPathExists 标注，及微信 4.0 注册表探测', async () => {
+  await asWindows(async () => {
+    const existingDir = process.cwd()
+    const payload = [
+      ...Array.from({ length: 180 }, (_, idx) => ({
+        DisplayName: `App-${idx}`,
+        DisplayVersion: '1.0.0',
+        InstallLocation: idx === 0 ? existingDir : 'Z:\\NonExistent\\InstallDir',
+        UninstallString: `C:\\Apps\\App-${idx}\\uninstall.exe`,
+        PSChildName: `App-${idx}`
+      })),
+      {
+        DisplayName: 'Microsoft.WindowsTerminal',
+        DisplayVersion: '1.20.0',
+        Publisher: 'CN=Microsoft Corporation',
+        InstallLocation: existingDir,
+        PSChildName: 'Microsoft.WindowsTerminal_1.20',
+        PackageFamilyName: 'Microsoft.WindowsTerminal_8wekyb3d8bbwe',
+        IsStoreApp: true
+      }
+    ]
+    const sw = fakeSystem({}, [psOut(JSON.stringify(payload))])
+    const res = await new SystemRegistryHostPluginHandler(ctx, sw.deps).handleSoftwareManager('list', {}) as Result & {
+      apps: Array<Record<string, unknown>>
+    }
+    assert.equal(res.success, true)
+    assert.equal(res.apps.length, 181, '应突破旧 150 条硬截断并合并商店应用')
+    assert.doesNotMatch(sw.scripts[0]!, /Select-Object -First 150\b/)
+    assert.match(sw.scripts[0]!, /Get-AppxPackage/)
+    assert.equal(res.apps[0]!.installPathExists, true)
+    assert.equal(res.apps[1]!.installPathExists, false)
+    const storeApp = res.apps.find((a) => a.name === 'Microsoft.WindowsTerminal')
+    assert.ok(storeApp)
+    assert.equal(storeApp.isStoreApp, true)
+    assert.equal(storeApp.installPathExists, true)
+
+    // 微信 4.0 注册表探测脚本包含 Tencent\Weixin 键
+    const wx = fakeSystem({}, [psOut(''), psOut('[]')])
+    await new SystemRegistryHostPluginHandler(ctx, wx.deps).handleWeChatMulti('getStatus', {})
+    assert.match(wx.scripts[0]!, /HKCU:\\Software\\Tencent\\Weixin/)
+    assert.match(wx.scripts[0]!, /HKCU:\\Software\\Tencent\\WeChat/)
   })
 })

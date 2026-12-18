@@ -40,7 +40,7 @@ export function unreadableSourcesError(warnings: readonly string[], platform: st
  * 经 worker 只剩字符串。原因本身也可能含 “; ”，因此只在下一个已知浏览器标签（bookmark-discovery 的固定标签）处切分，拆回逐个来源原因。
  */
 const UNREADABLE_PREFIX = 'Failed to read any browser bookmarks: '
-const SOURCE_BOUNDARY = /; (?=(?:Chrome|Edge|Brave|QQ Browser|360 Extreme|360 Secure|Firefox|Safari)\b[^:;]*: )/
+const SOURCE_BOUNDARY = /; (?=(?:Chrome|Edge|Brave|Arc|Vivaldi|Opera GX|Opera|QQ Browser|360 Extreme|360 Secure|Firefox|Safari)\b[^:;]*: )/
 export function parseUnreadableWarnings(message: string): string[] | null {
   if (!message.startsWith(UNREADABLE_PREFIX)) return null
   const warnings = message.slice(UNREADABLE_PREFIX.length).split(SOURCE_BOUNDARY).map(w => w.trim()).filter(Boolean)

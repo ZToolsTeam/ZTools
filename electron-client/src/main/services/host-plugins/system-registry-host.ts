@@ -30,6 +30,8 @@ export interface SystemRegistryHostDeps extends HostSystemCommands {
   killProcess: (pid: number) => void
   /** 启动常驻子进程（防休眠保持进程）；语义同 child_process.spawn，失败经返回进程的 error 事件报告 */
   spawnProcess: typeof spawn
+  /** 检测文件/目录是否存在；默认使用 fs.existsSync，测试可注入隔离宿主机磁盘 */
+  fileExists: (targetPath: string) => boolean
 }
 
 export class SystemRegistryHostPluginHandler {
@@ -37,12 +39,14 @@ export class SystemRegistryHostPluginHandler {
   readonly #sys: HostSystemCommands
   readonly #killProcess: (pid: number) => void
   readonly #spawnProcess: typeof spawn
+  readonly #fileExists: (targetPath: string) => boolean
 
   constructor(ctx: HostPluginContext, deps: Partial<SystemRegistryHostDeps> = {}) {
     this.#ctx = ctx
     this.#sys = resolveHostSystemCommands(deps)
     this.#killProcess = deps.killProcess ?? ((pid) => { process.kill(pid) })
     this.#spawnProcess = deps.spawnProcess ?? spawn
+    this.#fileExists = deps.fileExists ?? fsSync.existsSync
   }
 
   /**
@@ -482,18 +486,31 @@ export class SystemRegistryHostPluginHandler {
     signal?: AbortSignal
   ): Promise<unknown> {
     const lowerFn = fn.toLowerCase()
-    const candidatePaths = [
-      'C:\\Program Files\\Tencent\\WeChat\\WeChat.exe',
-      'C:\\Program Files (x86)\\Tencent\\WeChat\\WeChat.exe',
-      'D:\\Program Files\\Tencent\\WeChat\\WeChat.exe',
-      'D:\\Program Files (x86)\\Tencent\\WeChat\\WeChat.exe',
-      'C:\\Program Files\\Tencent\\Weixin\\Weixin.exe'
-    ]
+    const driveLetters = process.platform === 'win32'
+      ? ['C', 'D', 'E', 'F', 'G', 'H'].filter((d) => {
+          try {
+            return this.#fileExists(`${d}:\\`)
+          } catch {
+            return false
+          }
+        })
+      : []
+    const candidatePaths: string[] = []
+    for (const d of driveLetters) {
+      candidatePaths.push(
+        `${d}:\\Program Files\\Tencent\\Weixin\\Weixin.exe`,
+        `${d}:\\Program Files (x86)\\Tencent\\Weixin\\Weixin.exe`,
+        `${d}:\\Tencent\\Weixin\\Weixin.exe`,
+        `${d}:\\Program Files\\Tencent\\WeChat\\WeChat.exe`,
+        `${d}:\\Program Files (x86)\\Tencent\\WeChat\\WeChat.exe`,
+        `${d}:\\Tencent\\WeChat\\WeChat.exe`
+      )
+    }
 
     const rawParamPath = String(params.executablePath ?? params.wechatPath ?? params.path ?? '').trim()
     let detectedPath = rawParamPath
-    if (!detectedPath || !fsSync.existsSync(detectedPath)) {
-      detectedPath = candidatePaths.find((p) => fsSync.existsSync(p)) ?? ''
+    if (!detectedPath || !this.#fileExists(detectedPath)) {
+      detectedPath = candidatePaths.find((p) => this.#fileExists(p)) ?? ''
     }
 
     // 读取安装路径失败（超时等）不能当成“未安装”：记下原因，随结果如实返回
@@ -503,15 +520,25 @@ export class SystemRegistryHostPluginHandler {
       // 否则最后一条命令写过非终止错误会让 powershell.exe 退出码为 1，runPowerShell 随之抛错
       try {
         const regOut = await this.#sys.runPowerShell(
-          `$v = (Get-ItemProperty -LiteralPath 'HKCU:\\Software\\Tencent\\WeChat' -Name 'InstallPath' -ErrorAction SilentlyContinue).InstallPath
-          if ($v) { Write-Output $v }
+          `$vWeixin = (Get-ItemProperty -LiteralPath 'HKCU:\\Software\\Tencent\\Weixin' -Name 'InstallPath' -ErrorAction SilentlyContinue).InstallPath
+          if (-not $vWeixin) { $vWeixin = (Get-ItemProperty -LiteralPath 'HKLM:\\Software\\Tencent\\Weixin' -Name 'InstallPath' -ErrorAction SilentlyContinue).InstallPath }
+          if (-not $vWeixin) { $vWeixin = (Get-ItemProperty -LiteralPath 'HKLM:\\Software\\WOW6432Node\\Tencent\\Weixin' -Name 'InstallPath' -ErrorAction SilentlyContinue).InstallPath }
+          $vWeChat = (Get-ItemProperty -LiteralPath 'HKCU:\\Software\\Tencent\\WeChat' -Name 'InstallPath' -ErrorAction SilentlyContinue).InstallPath
+          if ($vWeixin) { Write-Output $vWeixin }
+          if ($vWeChat) { Write-Output $vWeChat }
           exit 0`,
           5_000,
           signal
         )
-        if (regOut.trim()) {
-          const exe = path.join(regOut.trim(), 'WeChat.exe')
-          if (fsSync.existsSync(exe)) detectedPath = exe
+        for (const rawDir of regOut.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) {
+          const candidates = /\.exe$/i.test(rawDir)
+            ? [rawDir]
+            : [path.join(rawDir, 'Weixin.exe'), path.join(rawDir, 'WeChat.exe')]
+          const found = candidates.find((exe) => this.#fileExists(exe))
+          if (found) {
+            detectedPath = found
+            break
+          }
         }
       } catch (err) {
         detectWarning = t('hostPlugin.sys.wechat.readPathFailed', { detail: err instanceof Error ? err.message : String(err) })
@@ -978,12 +1005,30 @@ export class SystemRegistryHostPluginHandler {
           )
           $list = @(Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue |
             Where-Object { $_.DisplayName -and ($_.UninstallString -or $_.InstallLocation) -and $_.SystemComponent -ne 1 } |
-            Select-Object -First 150 DisplayName, DisplayVersion, Publisher, InstallDate, EstimatedSize, InstallLocation, UninstallString, QuietUninstallString, PSChildName)
+            Select-Object -First 2000 DisplayName, DisplayVersion, Publisher, InstallDate, EstimatedSize, InstallLocation, UninstallString, QuietUninstallString, PSChildName)
+          $appx = @(Get-AppxPackage -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -and $_.InstallLocation -and (-not $_.IsFramework) -and (-not $_.NonRemovable) -and $_.SignatureKind -ne 'System' } |
+            Select-Object -First 500 | ForEach-Object {
+              [PSCustomObject]@{
+                DisplayName = $_.Name
+                DisplayVersion = $_.Version
+                Publisher = $_.Publisher
+                InstallDate = ''
+                EstimatedSize = 0
+                InstallLocation = $_.InstallLocation
+                UninstallString = ''
+                QuietUninstallString = ''
+                PSChildName = $_.PackageFullName
+                PackageFamilyName = $_.PackageFamilyName
+                IsStoreApp = $true
+              }
+            })
+          $list = @($list) + @($appx)
           ConvertTo-Json -InputObject $list -Compress
         `
         let raw: string
         try {
-          raw = await this.#sys.runPowerShell(ps, 8_000, signal)
+          raw = await this.#sys.runPowerShell(ps, 12_000, signal)
         } catch (err) {
           return SystemRegistryHostPluginHandler.#psFailure(err, 'SCAN_FAILED', t('hostPlugin.sys.software.scanFailed'))
         }
@@ -1008,6 +1053,9 @@ export class SystemRegistryHostPluginHandler {
             const installLocation = String(rec.InstallLocation ?? '').trim()
             const uninstallString = String(rec.UninstallString ?? '').trim()
             const quietUninstallString = String(rec.QuietUninstallString ?? '').trim()
+            const packageFamilyName = String(rec.PackageFamilyName ?? '').trim()
+            const isStoreApp = rec.IsStoreApp === true || Boolean(packageFamilyName)
+            const installPathExists = Boolean(installLocation && fsSync.existsSync(installLocation))
             const rawDate = String(rec.InstallDate ?? '').trim()
             const formattedDate =
               /^\d{8}$/.test(rawDate)
@@ -1024,8 +1072,11 @@ export class SystemRegistryHostPluginHandler {
               publisher: String(rec.Publisher ?? '').trim() || t('hostPlugin.sys.software.unknownPublisher'),
               path: installLocation || uninstallString,
               installLocation,
+              installPathExists,
               uninstallString,
               ...(quietUninstallString ? { quietUninstallString } : {}),
+              ...(isStoreApp ? { isStoreApp: true, source: 'store' } : {}),
+              ...(packageFamilyName ? { packageFamilyName } : {}),
               sizeBytes,
               sizeText: formatBytes(sizeBytes),
               ...(formattedDate ? { installDate: formattedDate, installedAt: formattedDate } : {})

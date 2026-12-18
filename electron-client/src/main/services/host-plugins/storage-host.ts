@@ -75,15 +75,57 @@ async function parseWindowsRecycleMetadata(
   }
 }
 
+/** 解析 Windows `reg query ... User Shell Folders /v Personal` 输出，展开 `%USERPROFILE%` 获取真实「我的文档」路径 */
+export function parseWindowsUserShellDocumentsPath(regOutput: string, home: string): string | null {
+  const match = /^\s*Personal\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/im.exec(regOutput)
+  const raw = match?.[1]?.trim()
+  if (!raw) return null
+  const expanded = raw.replace(/%USERPROFILE%/gi, home).trim()
+  if (!expanded || /%[^%]+%/.test(expanded)) return null
+  return path.win32.isAbsolute(expanded) ? expanded : null
+}
+
 export class StorageHostPluginHandler {
   readonly #ctx: HostPluginContext
   readonly #sys: HostSystemCommands
   #sqlJsPromise: Promise<SqlJsStatic> | null = null
+  #documentsDirPromise: Promise<string> | null = null
 
   /** deps 只供测试注入命令替身，插件调用参数无法切换 */
   constructor(ctx: HostPluginContext, deps: Partial<HostSystemCommands> = {}) {
     this.#ctx = ctx
     this.#sys = resolveHostSystemCommands(deps)
+  }
+
+  async #resolveDocumentsDir(signal?: AbortSignal): Promise<string> {
+    if (!this.#documentsDirPromise) {
+      this.#documentsDirPromise = (async () => {
+        const home = os.homedir()
+        const fallback = path.join(home, 'Documents')
+        if (process.platform !== 'win32') return fallback
+        try {
+          const res = await this.#sys.runCommand(
+            'reg',
+            [
+              'query',
+              'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders',
+              '/v',
+              'Personal'
+            ],
+            3_000,
+            signal
+          )
+          if (res.exitCode === 0) {
+            const parsed = parseWindowsUserShellDocumentsPath(res.stdout, home)
+            if (parsed) return parsed
+          }
+        } catch {
+          // 注册表读取失败时安全回退到用户主目录下的 Documents
+        }
+        return fallback
+      })()
+    }
+    return this.#documentsDirPromise
   }
 
   async #getSqlJs(): Promise<SqlJsStatic> {
@@ -101,6 +143,7 @@ export class StorageHostPluginHandler {
   ): Promise<unknown> {
     const lowerFn = fn.toLowerCase()
     const home = os.homedir()
+    const documentsDir = await this.#resolveDocumentsDir(signal)
     const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
     const roamingAppData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
 
@@ -120,11 +163,11 @@ export class StorageHostPluginHandler {
         { name: t('hostPlugin.storage.mover.dir.cargoCache'), path: path.join(home, '.cargo', 'registry'), category: t('hostPlugin.storage.mover.cat.devCache') },
         { name: t('hostPlugin.storage.mover.dir.gradleCache'), path: path.join(home, '.gradle', 'caches'), category: t('hostPlugin.storage.mover.cat.devCache') },
         { name: t('hostPlugin.storage.mover.dir.dockerWsl'), path: path.join(localAppData, 'Docker', 'wsl'), category: t('hostPlugin.storage.mover.cat.containerVm') },
-        { name: t('hostPlugin.storage.mover.dir.wechatFiles'), path: path.join(home, 'Documents', 'WeChat Files'), category: t('hostPlugin.storage.mover.cat.social') },
-        { name: 'xwechat_files', path: path.join(home, 'Documents', 'xwechat_files'), category: t('hostPlugin.storage.mover.cat.social') },
-        { name: t('hostPlugin.storage.mover.dir.qqFiles'), path: path.join(home, 'Documents', 'Tencent Files'), category: t('hostPlugin.storage.mover.cat.social') },
+        { name: t('hostPlugin.storage.mover.dir.wechatFiles'), path: path.join(documentsDir, 'WeChat Files'), category: t('hostPlugin.storage.mover.cat.social') },
+        { name: 'xwechat_files', path: path.join(documentsDir, 'xwechat_files'), category: t('hostPlugin.storage.mover.cat.social') },
+        { name: t('hostPlugin.storage.mover.dir.qqFiles'), path: path.join(documentsDir, 'Tencent Files'), category: t('hostPlugin.storage.mover.cat.social') },
         { name: 'Downloads', path: path.join(home, 'Downloads'), category: t('hostPlugin.storage.mover.cat.appConfig') },
-        { name: 'Documents', path: path.join(home, 'Documents'), category: t('hostPlugin.storage.mover.cat.appConfig') },
+        { name: 'Documents', path: documentsDir, category: t('hostPlugin.storage.mover.cat.appConfig') },
         { name: 'Videos', path: path.join(home, 'Videos'), category: t('hostPlugin.storage.mover.cat.appConfig') },
         { name: t('hostPlugin.storage.mover.dir.vscodeExt'), path: path.join(home, '.vscode', 'extensions'), category: t('hostPlugin.storage.mover.cat.ide') },
         { name: t('hostPlugin.storage.mover.dir.cursorExt'), path: path.join(home, '.cursor', 'extensions'), category: t('hostPlugin.storage.mover.cat.ide') },
@@ -572,7 +615,7 @@ export class StorageHostPluginHandler {
     caller?: CallerIdentity
   ): Promise<unknown> {
     const lowerFn = fn.toLowerCase()
-    const defaultBackupDir = path.join(os.homedir(), 'Documents', 'ZTools_Backups')
+    const defaultBackupDir = path.join(await this.#resolveDocumentsDir(), 'ZTools_Backups')
     const rawDirParam = String(
       params.backupDir ?? params.vaultDir ?? params.outputDir ?? params.targetDir ?? ''
     ).trim()
@@ -1853,7 +1896,7 @@ export class StorageHostPluginHandler {
     path: string
   }>> {
     const home = os.homedir()
-    const docs = path.join(home, 'Documents')
+    const docs = await this.#resolveDocumentsDir()
     const sysDownloads = path.join(home, 'Downloads')
     const seen = new Set<string>()
     const sources: Array<{

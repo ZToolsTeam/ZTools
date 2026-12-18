@@ -350,3 +350,43 @@ test('检索服务按范围分流：程序列表回显范围且只含程序，�
     assert.equal(legacy.scope, undefined, '不带范围的旧调用方结果不变')
   }
 })
+
+test('Windows 开始菜单扫描：合并 UWP/MSIX 商店应用、按名称去重、拦截非法 AppID 并过滤坏 .lnk', async t => {
+  const root = await tempDir(t, 'ztools-start-menu-uwp-')
+  const user = path.join(root, 'user')
+  await fs.mkdir(user, { recursive: true })
+  const validLnk = path.join(user, 'Terminal.lnk')
+  const emptyLnk = path.join(user, 'BrokenEmpty.lnk')
+  const deadTargetLnk = path.join(user, 'DeadTarget.lnk')
+  await fs.writeFile(validLnk, 'shortcut')
+  await fs.writeFile(emptyLnk, '')
+  await fs.writeFile(deadTargetLnk, 'shortcut')
+
+  const apps = await scanStartMenuApplications([user], {
+    includeStoreApps: true,
+    readShortcutTarget: async (lnkPath) => {
+      if (lnkPath === deadTargetLnk) return 'C:\\NonExistent\\MissingApp\\app.exe'
+      return null
+    },
+    fileExists: () => false,
+    listStoreApps: async () => [
+      { name: 'Calculator', appId: 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' },
+      // 与已有 .lnk 同名，应该去重
+      { name: 'Terminal', appId: 'Microsoft.WindowsTerminal_8wekyb3d8bbwe!App' },
+      // 卸载类名称应被过滤
+      { name: 'Uninstall Helper', appId: 'Vendor.Uninstall_1234!App' },
+      // 恶意注入或缺少 ! 的非法 AppID 必须拦截
+      { name: 'EvilInject', appId: 'Vendor.App!Main & calc.exe' },
+      { name: 'NoBang', appId: 'Vendor.PlainId' },
+      { name: 'Traversal', appId: 'Vendor..Evil!App' }
+    ]
+  })
+
+  assert.deepEqual(
+    apps.map((item) => ({ name: item.display_name, path: item.path })),
+    [
+      { name: 'Terminal', path: validLnk },
+      { name: 'Calculator', path: 'shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' }
+    ]
+  )
+})

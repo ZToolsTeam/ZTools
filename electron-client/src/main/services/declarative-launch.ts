@@ -127,11 +127,18 @@ export async function resolvePluginOpenTarget(
       isDeclarative: isDeclarativeManifest(manifest, 'installed')
     }
   } catch (installedError) {
-    const isMissingPlugin =
+    const isPluginNotFoundError =
       installedError instanceof ZToolsError &&
-      installedError.code === errorCodes.pluginNotFound &&
-      installedError.message !== 'Plugin is disabled'
-    if (!isMissingPlugin) {
+      installedError.code === errorCodes.pluginNotFound
+    const isStructuredDisabledError =
+      isPluginNotFoundError &&
+      (installedError.details?.hostCode === 'PLUGIN_DISABLED' ||
+        installedError.details?.errorCode === 'PLUGIN_DISABLED' ||
+        installedError.details?.i18nKey === 'pluginWindow.error.pluginDisabled')
+    if (!isPluginNotFoundError || isStructuredDisabledError) {
+      throw installedError
+    }
+    if (!(await deps.isEnabled(pluginId, true))) {
       throw installedError
     }
 

@@ -17,6 +17,7 @@ import {
   SAFARI_EPOCH_OFFSET_SEC,
   WEBKIT_EPOCH_OFFSET_MS,
   chromiumWebKitUsToUnixMs,
+  discoverHistorySources,
   firefoxUsToUnixMs,
   safariCoreDataSecToUnixMs,
   withSnapshotDatabaseCopy,
@@ -806,6 +807,38 @@ test('Safari History.db 真实写回（update/delete/URL 冲突）与非法写�
     }
   } finally {
     await service.stop()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('历史记录发现覆盖国产浏览器（QQ / 360 极速 / 360 安全）及 Vivaldi / Opera / Opera GX', () => {
+  const root = makeTempRoot('ztools-hist-extra-browsers-')
+  try {
+    const localAppData = path.join(root, 'Local')
+    const appData = path.join(root, 'Roaming')
+    const files = [
+      path.join(localAppData, 'Tencent', 'QQBrowser', 'User Data', 'Default', 'History'),
+      path.join(localAppData, '360ChromeX', 'Chrome', 'User Data', 'Default', 'History'),
+      path.join(appData, '360se6', 'User Data', 'Default', 'History'),
+      path.join(localAppData, 'Vivaldi', 'User Data', 'Default', 'History'),
+      path.join(appData, 'Opera Software', 'Opera Stable', 'History'),
+      path.join(appData, 'Opera Software', 'Opera GX Stable', 'History')
+    ]
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, 'placeholder')
+    }
+    const res = discoverHistorySources({
+      platform: 'win32',
+      home: root,
+      localAppData,
+      appData
+    })
+    assert.deepEqual(
+      res.sources.map((s) => s.browserLabel).sort(),
+      ['360 Extreme', '360 Secure', 'Opera', 'Opera GX', 'QQ Browser', 'Vivaldi']
+    )
+  } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
