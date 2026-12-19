@@ -62,6 +62,7 @@
         :descriptor="currentDescriptor"
         :initialSnapshot="listInitialSnapshot"
         :activeActions="activeActions"
+        :footerActions="visibleFooterActions"
         @select="onItemSelected"
         @trigger-primary="triggerPrimaryAction"
         @trigger-action="executeAction"
@@ -162,7 +163,7 @@
           class="decl-foot-btn min-w-0"
           :class="isDestructiveAction(primaryAction) ? 'is-destructive' : 'is-primary'"
           :kbd="primaryShortcutCombo"
-          :title="t('declarative.footer.primaryTitle', { shortcut: primaryShortcutCombo })"
+          :title="footerTitle(primaryAction, primaryShortcutCombo, 'declarative.footer.primaryTitle')"
           data-decl-primary
           @click="executeAction(primaryAction)"
         >
@@ -176,7 +177,7 @@
           class="decl-foot-btn min-w-0"
           :class="isDestructiveAction(secondaryAction) ? 'is-destructive' : 'is-neutral'"
           :kbd="secondaryShortcutCombo"
-          :title="t('declarative.footer.secondaryTitle', { shortcut: secondaryShortcutCombo })"
+          :title="footerTitle(secondaryAction, secondaryShortcutCombo, 'declarative.footer.secondaryTitle')"
           data-decl-secondary
           @click="executeAction(secondaryAction)"
         >
@@ -204,7 +205,7 @@
           class="decl-foot-btn min-w-0"
           :class="isDestructiveAction(visibleTertiaryAction) ? 'is-destructive' : 'is-neutral'"
           :kbd="tertiaryShortcutCombo || undefined"
-          :title="tertiaryTitle"
+          :title="footerTitle(visibleTertiaryAction, tertiaryShortcutCombo, 'declarative.footer.tertiaryTitle')"
           data-decl-tertiary
           @click="executeAction(visibleTertiaryAction)"
         >
@@ -1058,12 +1059,10 @@ const tertiaryShortcutCombo = computed(() => {
   return resolvedBindings.value.hintOf(visibleTertiaryAction.value) || "";
 });
 
-const tertiaryTitle = computed(() => {
-  if (!visibleTertiaryAction.value) return "";
-  return tertiaryShortcutCombo.value
-    ? t("declarative.footer.tertiaryTitle", { shortcut: tertiaryShortcutCombo.value })
-    : resolveActionTitle(visibleTertiaryAction.value);
-});
+function footerTitle(action, combo, key) {
+  const title = resolveActionTitle(action);
+  return combo ? `${title} · ${t(key, { shortcut: shortcutLabel(combo) })}` : title;
+}
 
 const panelTargetTitle = computed(() => {
   const desc = currentDescriptor.value;
@@ -1104,13 +1103,13 @@ const toggleDetailAction = computed(() => {
   );
 });
 
-// 收起在动作面板里的动作数量：不含已在底栏露出的主 / 次 / 第三动作与详情切换
-const collapsedActionCount = computed(() => {
-  const shown = new Set(
-    [primaryAction.value, secondaryAction.value, visibleTertiaryAction.value, toggleDetailAction.value].filter(Boolean)
-  );
-  return activeActions.value.filter((act) => !shown.has(act)).length;
-});
+// 顶栏去重与面板计数共用当前真正可见的动作，收进子菜单或窄屏折叠的动作不在其中。
+const visibleFooterActions = computed(() =>
+  [primaryAction.value, secondaryAction.value, visibleTertiaryAction.value, toggleDetailAction.value].filter(Boolean)
+);
+const collapsedActionCount = computed(() =>
+  activeActions.value.filter((act) => !visibleFooterActions.value.includes(act)).length
+);
 
 function onItemSelected(item) {
   currentSelectedItem.value = item || null;
@@ -1526,7 +1525,8 @@ useKeymap(KEYMAP_SCOPES.DECLARATIVE, {
       closeActionPanel();
       return true;
     }
-    if (isFocusInWorkbenchField(e)) {
+    // Form 与工作台字段共用 data-decl-field-id。只有列表里的工作台先退出编辑。
+    if (currentDescriptor.value?.type === "List" && isFocusInWorkbenchField(e)) {
       e?.target?.blur?.();
       return true;
     }

@@ -31,6 +31,13 @@ export interface PluginOpenTargetDeps {
   readonly allowDevRevoked?: boolean
 }
 
+// PLUGIN_NOT_FOUND 也用于已禁用的插件，只有两处清单都缺失才允许启动入口引导安装。
+export function isPluginNotInstalled(error: unknown): boolean {
+  return error instanceof ZToolsError &&
+    error.code === errorCodes.pluginNotFound &&
+    error.details?.hostCode === 'PLUGIN_NOT_INSTALLED'
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -143,6 +150,12 @@ export async function resolvePluginOpenTarget(
     }
 
     const rawBundled = await deps.readBundled(pluginId)
+    if (rawBundled === undefined && !(await deps.isRevoked(pluginId)).revoked) {
+      throw new ZToolsError(errorCodes.pluginNotFound, installedError.message, {
+        ...installedError.details,
+        hostCode: 'PLUGIN_NOT_INSTALLED'
+      })
+    }
     if (!isRecord(rawBundled)) {
       throw installedError
     }

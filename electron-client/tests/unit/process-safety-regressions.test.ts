@@ -4,6 +4,8 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import vm from 'node:vm'
+import { dockerErrorCodes } from '../../src/contracts/docker-manager.js'
+import { errorCodes, ZToolsError } from '../../src/contracts/errors.js'
 import { runBoundedProcess } from '../../src/main/services/bounded-process.js'
 import { runDnsWriteCommand } from '../../src/main/services/dns-write-command.js'
 import { runDockerCommand } from '../../src/main/services/docker-cli.js'
@@ -41,7 +43,8 @@ test('dns/docker/recent-projects 子进程封装在 ENOENT 时必须立即 rejec
     ),
     assert.rejects(
       runDockerCommand(NON_EXISTENT_EXE, [], controller.signal, process.env, 15_000),
-      (err: unknown) => err instanceof Error && ((err as NodeJS.ErrnoException).code === 'ENOENT' || /ENOENT/i.test(err.message))
+      (err: unknown) => err instanceof ZToolsError && err.code === errorCodes.nativeHostUnavailable &&
+        err.details?.hostCode === dockerErrorCodes.cliNotFound
     ),
     assert.rejects(
       runProjectCommand(NON_EXISTENT_EXE, [], controller.signal, 15_000),

@@ -11,10 +11,16 @@ import {
   buildDeclarativePopoutUrl,
   isDeclarativeManifest,
   isDeclarativeNoViewFeature,
+  isPluginNotInstalled,
   resolveDeclarativeFeatureCode,
-  resolvePluginOpenTarget
+  resolvePluginOpenTarget,
+  type PluginOpenTargetDeps
 } from '../../src/main/services/declarative-launch.js'
+import { parseLaunchIntent } from '../../src/main/runtime/launch-intent.js'
+import { createBundledManifestReader } from '../../src/main/services/declarative-plugin-attribution-service.js'
 import type { FileSystemService } from '../../src/main/services/file-system-service.js'
+import { PluginInstallService } from '../../src/main/services/plugin-install-service.js'
+import { PluginStateService } from '../../src/main/services/plugin-state-service.js'
 import { TriggerService } from '../../src/main/services/trigger-service.js'
 import { WindowService } from '../../src/main/services/window-service.js'
 import { WindowRegistry } from '../../src/main/windows/window-registry.js'
@@ -231,6 +237,58 @@ test('resolvePluginOpenTarget 区分已安装声明式、传统网页插件与�
       }),
     (err: unknown) => err instanceof ZToolsError && err.code === errorCodes.pluginNotFound
   )
+})
+
+test('启动插件仅在未安装且非内置时可跳转详情，禁用、下架和损坏的插件不能误判', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-launch-details-'))
+  const state = new PluginStateService(root)
+  const plugins = new PluginInstallService(root, {
+    publishHostToMain: () => assert.fail('解析启动目标不应产生安装事件')
+  }, { state, runtimeTarget: { platform: 'win32', runtime: 'electron', arch: 'x64' } })
+  t.after(async () => {
+    await plugins.stop()
+    await fs.rm(root, { recursive: true, force: true })
+  })
+  const deps: PluginOpenTargetDeps = {
+    readInstalled: id => plugins.withPluginManifest(id, async manifest => manifest),
+    readBundled: createBundledManifestReader(root),
+    isEnabled: (id, fallback) => state.isEnabled(id, fallback),
+    isRevoked: id => plugins.isRevoked(id)
+  }
+  const id = parseLaunchIntent([], { ZTOOLS_PLUGIN_ID: 'base64image', ZTOOLS_SOURCE: 'test' })?.pluginId
+  assert.ok(id)
+  const resolve = () => resolvePluginOpenTarget(id, deps)
+  const blocked = (error: unknown) => error instanceof ZToolsError &&
+    error.code === errorCodes.pluginNotFound && !isPluginNotInstalled(error)
+  await assert.rejects(resolve, isPluginNotInstalled)
+  await assert.rejects(() => resolvePluginOpenTarget(id, {
+    ...deps, isRevoked: async () => ({ revoked: true })
+  }), blocked)
+  await state.setRevoked(id, true)
+  await assert.rejects(resolve, blocked)
+  await state.remove(id)
+
+  const bundled = path.join(root, 'bundled-plugins', id)
+  await fs.mkdir(bundled, { recursive: true })
+  await fs.writeFile(path.join(bundled, 'plugin.json'), 'null')
+  await assert.rejects(resolve, blocked)
+  const manifest = JSON.stringify({
+    id, name: '图片 Base64', version: '1.0.0', entry: 'index.js',
+    targets: [{ id: 'win-x64', platform: 'windows', runtime: 'electron', arch: 'x64' }],
+    nativeComponents: []
+  })
+  await fs.writeFile(path.join(bundled, 'plugin.json'), manifest)
+  assert.equal((await resolve()).source, 'bundled')
+
+  const local = path.join(root, 'Plugins', id)
+  await fs.mkdir(local)
+  await assert.rejects(resolve, { code: errorCodes.pluginPackageInvalid })
+  await fs.writeFile(path.join(local, 'plugin.json'), manifest)
+  await fs.writeFile(path.join(local, 'index.js'), 'export default function main() {}')
+  assert.equal((await resolve()).source, 'installed')
+  await state.toggleEnabled(id, true)
+  await assert.rejects(resolve, (error: unknown) =>
+    error instanceof ZToolsError && error.details?.hostCode === 'PLUGIN_DISABLED' && !isPluginNotInstalled(error))
 })
 
 test('真实装配集成测试：TriggerService 触发声明式启动快捷键、视图功能快捷键与 no-view 快捷键全链路贯通', async () => {

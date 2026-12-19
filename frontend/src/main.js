@@ -2,6 +2,7 @@ import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 
 import router, { preloadCoreRoutes } from './router'
+import { createHostNavigation } from './router/hostNavigation'
 import App from './App.vue'
 import i18n from './i18n'
 import '@/assets/css/index.css'
@@ -149,6 +150,7 @@ document.addEventListener(
 
 // ===== 更新检查与工作台导航回调（仅主工作台注册，避免辅助窗口双端重复弹窗） =====
 if (!isAuxiliaryWindow) {
+  const navigate = createHostNavigation(router)
   // 更新编排由 Delphi 端统一管理，前端只负责展示通知
   function update_handler(msgType, msgData) {
     // console.log('[update]', msgType, JSON.stringify(msgData))
@@ -176,11 +178,7 @@ if (!isAuxiliaryWindow) {
     } else if (msgType === 'update.checkError') {
       console.error('[update] 检查更新失败:', msgData.error)
     } else if (msgType === 'navigation.open') {
-      // 悬浮条请求工作台跳到指定页面；只接受站内已注册的 hash 路由
-      const route = msgData?.route
-      if (typeof route !== 'string' || !route.startsWith('/') || route.startsWith('//')) return
-      if (router.resolve(route).matched.length === 0) return
-      router.push(route).catch((err) => {
+      navigate(msgData).catch((err) => {
         console.warn('[main] navigation.open 路由跳转失败:', err)
       })
     } else if (msgType === 'update.complete') {

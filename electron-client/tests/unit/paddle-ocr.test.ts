@@ -484,7 +484,7 @@ test('按需下载：CDN 失败或被篡改时自动回退单文件 upstreamUrl�
   })
 })
 
-test('按需下载调度：未就绪非阻塞后台下载、失败退避冷却、就绪后自动启用 PP-OCRv5、运行中删文件自动失效、stop 清理下载与子进程', async () => {
+test('按需下载调度：未就绪非阻塞后台下载、失败退避冷却、就绪后自动启用 PP-OCRv5、运行中删文件自动失效、stop 清理下载与子进程', { timeout: 15_000 }, async t => {
   await withTempDir(async dir => {
     const det = Buffer.from('det-bytes-v5')
     const model = buildSmallOcrModel({
@@ -502,6 +502,16 @@ test('按需下载调度：未就绪非阻塞后台下载、失败退避冷却�
         return new Response(det, { status: 200, headers: { 'content-length': String(det.length) } })
       }
     })
+    const download = t.mock.method(store, 'download')
+    const waitForDownload = async (attempt: number) => {
+      assert.equal(download.mock.callCount(), attempt)
+      // download 异步登记任务，先等待本次调用返回，再等落盘及调度器更新冷却状态。
+      const started = download.mock.calls[attempt - 1]?.result
+      assert.ok(started)
+      await started
+      await store.settled()
+      await tick()
+    }
     const forkedArgs: string[][] = []
     let workerKilled = 0
     let respondError: string | undefined
@@ -535,8 +545,7 @@ test('按需下载调度：未就绪非阻塞后台下载、失败退避冷却�
     // 1. 离线未就绪：triggerBackgroundDownload 非阻塞触发一次后失败，进入 10 分钟退避冷却
     assert.equal(local.isReady(), false)
     local.triggerBackgroundDownload?.()
-    await store.settled()
-    await new Promise(resolve => setTimeout(resolve, 10))
+    await waitForDownload(1)
     const failedAttemptCount = requests.length
     assert.equal(failedAttemptCount, 2, '首次离线会依次尝试 CDN 与 upstreamUrl')
     assert.equal(local.isReady(), false)
@@ -544,15 +553,14 @@ test('按需下载调度：未就绪非阻塞后台下载、失败退避冷却�
     // 冷却期内重复触发不再发起网络请求
     now += 60_000
     local.triggerBackgroundDownload?.()
-    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(download.mock.callCount(), 1, '冷却期内不应调度下载')
     assert.equal(requests.length, failedAttemptCount, '冷却期内绝不重复拉起网络请求')
 
     // 2. 冷却结束且恢复联网：重新触发后台下载并就绪，下次识别自动启用 PP-OCRv5
     online = true
     now += 600_000
     local.triggerBackgroundDownload?.()
-    await store.settled()
-    await new Promise(resolve => setTimeout(resolve, 10))
+    await waitForDownload(2)
     assert.equal(local.isReady(), true)
     assert.deepEqual(await local.recognizeImage('sample.png'), ['PP-OCRv5 识别结果'])
     assert.deepEqual(forkedArgs, [[dir]])
@@ -563,8 +571,7 @@ test('按需下载调度：未就绪非阻塞后台下载、失败退避冷却�
     fs.rmSync(path.join(dir, 'det.onnx'))
     respondError = `ENOENT: no such file or directory, open '${path.join(dir, 'det.onnx')}'`
     await expectCode(local.recognizeImage('sample.png'), errorCodes.fileError, /model files are missing/)
-    await store.settled()
-    await new Promise(resolve => setTimeout(resolve, 10))
+    await waitForDownload(3)
     assert.equal(local.isReady(), false)
     assert.ok(workerKilled >= 1)
 

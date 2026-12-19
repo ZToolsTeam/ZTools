@@ -856,6 +856,10 @@ const props = defineProps({
     type: Object,
     default: null
   },
+  footerActions: {
+    type: Array,
+    default: () => []
+  },
   activeActions: {
     type: Array,
     default: () => []
@@ -1527,7 +1531,14 @@ const visibleGlobalActions = computed(() => {
   const filtered = (subListData.value || workbenchPanelData.value)
     ? actions.filter((a) => !isRedundantBatchPrimaryAction(a))
     : actions;
-  return (filtered.length > 0 ? filtered : actions.slice(-1)).slice(0, 4);
+  // 只合并相同的本地回调。同名动作可能针对不同对象，禁用状态和徽标也不能丢失。
+  const visible = filtered.length > 0 ? filtered : actions.slice(-1);
+  return visible.filter((button) =>
+    button.disabled || button.badge !== undefined || typeof button.onAction !== "function" ||
+    !props.footerActions.some(({ type, props: action }) =>
+      type === "Action" && !action?.remote && !action?.sessionId && action?.onAction === button.onAction
+    )
+  ).slice(0, 4);
 });
 
 const visibleFilterGroups = computed(() => {

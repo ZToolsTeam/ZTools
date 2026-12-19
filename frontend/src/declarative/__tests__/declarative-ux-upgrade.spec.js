@@ -161,6 +161,59 @@ describe('声明式渲染器小白交互升级与 P0/P1 底座修复集成测试
     expect(wrapper.find('[data-decl-action-panel]').text()).toContain('更多操作 (3)')
   })
 
+  it('顶栏只合并底栏已显示的同一回调，保留同名异义、禁用状态与计数', async () => {
+    const choose = vi.fn()
+    const other = vi.fn()
+    const wrapper = mountView(() =>
+      List({
+        filterBar: { actions: [
+          { id: 'same', title: '选择文件', onAction: choose },
+          { id: 'other', title: '选择文件', onAction: other },
+          { id: 'pending', title: '等待授权', disabled: true, onAction: choose },
+          { id: 'count', title: '队列', badge: 0, onAction: choose }
+        ] },
+        actions: ActionPanel({}, [Action({ title: '选择文件…', onAction: choose })])
+      }, [List.EmptyView({ title: '没有文件' })])
+    )
+    await flush()
+    const buttons = wrapper.findAll('.decl-global-action-btn')
+    expect(buttons.map(btn => btn.text())).toEqual(['选择文件', '等待授权', '队列0'])
+    expect(buttons[1].element.disabled).toBe(true)
+    await buttons[0].trigger('click')
+    expect(other).toHaveBeenCalledTimes(1)
+    expect(choose).not.toHaveBeenCalled()
+    const primary = wrapper.get('[data-decl-primary]')
+    expect(primary.attributes('title')).toContain('选择文件…')
+    await primary.trigger('click')
+    expect(choose).toHaveBeenCalledTimes(1)
+  })
+
+  it('第三动作随窗口收起或选中项变化时，顶栏入口保持可用', async () => {
+    const pick = vi.fn()
+    const wrapper = mountView(() => List({
+      filterBar: { actions: [{ id: 'pick', title: '选择文件', onAction: pick }] }
+    }, [
+      List.Item({ id: 'a', title: '首项', actions: ActionPanel({}, [
+        Action({ title: '打开' }), Action({ title: '定位' }), Action({ title: '选择文件', onAction: pick })
+      ]) }),
+      List.Item({ id: 'b', title: '次项', actions: ActionPanel({}, [Action({ title: '查看' })]) })
+    ]))
+    await flush()
+    expect(wrapper.get('[data-decl-tertiary]').text()).toContain('选择文件')
+    expect(wrapper.find('.decl-global-action-btn').exists()).toBe(false)
+    for (const width of [580, 1024]) {
+      Object.defineProperty(window, 'innerWidth', { value: width, configurable: true })
+      window.dispatchEvent(new Event('resize'))
+      await flush()
+      expect(wrapper.find('.decl-global-action-btn').exists()).toBe(width === 580)
+    }
+    press(wrapper.get('[data-decl-role="search-input"]').element, 'ArrowDown')
+    await flush()
+    expect(wrapper.get('[data-decl-primary]').text()).toContain('查看')
+    await wrapper.get('.decl-global-action-btn').trigger('click')
+    expect(pick).toHaveBeenCalledTimes(1)
+  })
+
   it('4. 二级列表页 Esc 顺序：关动作面板 → 清空搜索 → 退回上一页 → 退出插件', async () => {
     const ChildList = () => {
       const [q, setQ] = useState('')

@@ -163,11 +163,17 @@ test('search handler integrates real index matching, caller grants and shell act
     await assert.rejects(context.service.openPath({ fullPath: privateFile }, caller), denied)
     const empty = await searchFilesForCaller({ query: 'not-indexed' }, caller, sidecars, context.files)
     assert.deepEqual(empty.files, [])
+    indexTestFiles(sidecars, [found, privateFile])
     const boundedCaller: CallerIdentity = { type: 'main', webContentsId: 3 }
     const limited = await searchFilesForCaller({ query: '', limit: 1 }, boundedCaller, sidecars, context.files)
     assert.equal(limited.count, 1)
-    await assert.rejects(context.service.openPath({ fullPath: privateFile }, boundedCaller), denied)
-    assert.equal(context.calls.length, 2)
+    assert.equal(limited.files.length, 1)
+    const returned = limited.files[0]?.path
+    assert.ok(returned === found || returned === privateFile)
+    const excluded = returned === found ? privateFile : found
+    await assert.rejects(context.service.openPath({ fullPath: excluded }, boundedCaller), denied)
+    assert.deepEqual(await context.service.openPath({ fullPath: returned }, boundedCaller), { success: true })
+    assert.equal(context.calls.length, 3)
   } finally {
     await sidecars.stop()
     await context.files.stop()

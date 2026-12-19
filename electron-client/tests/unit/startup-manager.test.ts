@@ -13,6 +13,8 @@ import { StartupTransactions } from '../../src/main/services/startup-transaction
 import { MacStartupWriter, type StartupWriter } from '../../src/main/services/startup-writer.js'
 import { runStartupProcess } from '../../src/main/services/startup-command.js'
 import { StartupManagerService } from '../../src/main/services/startup-manager-service.js'
+import { WinStartupReader } from '../../src/main/services/win-startup-reader.js'
+import { WinStartupBackupStore } from '../../src/main/services/win-startup-writer.js'
 import { canCall, type CallerIdentity } from '../../src/contracts/capabilities.js'
 import { validateMethodParams } from '../../src/contracts/method-params.js'
 const macTest = process.platform === 'darwin' ? test : test.skip
@@ -54,17 +56,32 @@ macTest('真实服务链路绑定扫描窗口，写入后清除旧记录，关�
     await service.stop(); await assert.rejects(service.handle({ action: 'scan', operationId: 'scan3' }, caller, signal()), /unavailable/i)
   } finally { await service.stop(); await f.close() }
 })
-test('Windows 没有 getuid 仍可构造路由依赖，Mac 操作才被平台检查拒绝', async () => {
+test('Windows 无 getuid 仍走 Windows 启动项扫描，未支持的平台拒绝扫描', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-startup-platform-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true }))
   const descriptor = Object.getOwnPropertyDescriptor(process, 'getuid')
-  let service: StartupManagerService | undefined
+  const caller: CallerIdentity = { type: 'main', webContentsId: 2 }
+  const request = { action: 'scan', operationId: 'platform-scan' }
+  const runPowerShell = t.mock.fn(async () => JSON.stringify({ isAdmin: false, items: [], warnings: [] }))
+  const createService = (platform: NodeJS.Platform) => new StartupManagerService(
+    new StartupBackupStore(path.join(root, 'mac')), async () => undefined,
+    { apply: async () => { throw new Error('不应调用 Mac 写入器') } }, undefined, platform,
+    { reader: new WinStartupReader({ runPowerShell }), backups: new WinStartupBackupStore(path.join(root, 'win')) }
+  )
   try {
     Object.defineProperty(process, 'getuid', { value: undefined, configurable: true })
-    service = new StartupManagerService(new StartupBackupStore('/unused'), async () => {}, { apply: async () => { throw new Error('不应调用') } }, undefined, 'win32')
-    await assert.rejects(service.handle({ action: 'scan', operationId: 'windows' }, { type: 'main', webContentsId: 2 }, signal()), /unavailable/i)
+    const windows = createService('win32')
+    t.after(() => windows.stop())
+    const result = await windows.handle(request, caller, signal())
+    assert.deepEqual(result, { success: true, items: [], warnings: [], backups: [] })
+    assert.equal(runPowerShell.mock.callCount(), 1)
+    const unsupported = createService('linux')
+    t.after(() => unsupported.stop())
+    await assert.rejects(unsupported.handle(request, caller, signal()), /unavailable/i)
+    assert.equal(runPowerShell.mock.callCount(), 1)
   } finally {
     if (descriptor) Object.defineProperty(process, 'getuid', descriptor)
     else Reflect.deleteProperty(process, 'getuid')
-    await service?.stop()
   }
 })
 macTest('真实 IPC 服务到原生安全组件：清理、恢复、状态变化和拒绝覆盖的完整链路', async () => {

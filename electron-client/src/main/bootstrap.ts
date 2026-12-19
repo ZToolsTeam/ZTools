@@ -83,6 +83,7 @@ import { resolveRuntimeAppVersion } from './runtime/runtime-app-version.js'
 import { RuntimeLock } from './runtime/runtime-lock.js'
 import { resolveRuntimePaths } from './runtime/runtime-paths.js'
 import { PluginStateService } from './services/plugin-state-service.js'
+import { isPluginNotInstalled } from './services/declarative-launch.js'
 import { SystemToolsService } from './services/system-tools-service.js'
 import {
   LaunchIntentDeduplicator,
@@ -570,21 +571,24 @@ function showMainWindow(): void {
   }, 300)
 }
 
-function navigateMainWindow(route: string): void {
+type MainWindowDestination = string | { marketPluginId: string }
+
+function navigateMainWindow(destination: MainWindowDestination): void {
   const target = mainWindow
   if (!target || target.isDestroyed()) return
   const deliver = (): void => {
     if (!target.isDestroyed()) {
-      target.webContents.send(IPC_EVENT_CHANNEL, { msgType: 'navigation.open', msgData: { route } })
+      const msgData = typeof destination === 'string' ? { route: destination } : destination
+      target.webContents.send(IPC_EVENT_CHANNEL, { msgType: 'navigation.open', msgData })
     }
   }
   if (target.webContents.isLoading()) target.webContents.once('did-finish-load', deliver)
   else deliver()
 }
 
-function openMainWindowAt(route: string): void {
+function openMainWindowAt(destination: MainWindowDestination): void {
   showMainWindow()
-  navigateMainWindow(route)
+  navigateMainWindow(destination)
 }
 
 function openLauncherWindow(): void {
@@ -974,18 +978,20 @@ async function dispatchLaunchIntent(intent: LaunchIntent): Promise<void> {
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      console.error(`启动插件失败: pluginId=${intent.pluginId}`, error)
+      const notInstalled = isPluginNotInstalled(error)
+      if (!notInstalled) console.error(`启动插件失败: pluginId=${intent.pluginId}`, error)
       try {
         currentRouter.publishLaunchIntent({
           ...context,
           pluginId: intent.pluginId,
-          status: 'failed',
+          status: notInstalled ? 'not-installed' : 'failed',
           error: message
         })
       } catch (publishError) {
         console.warn('Publishing failed launch intent failed', publishError)
       }
-      showMainWindow()
+      if (notInstalled) openMainWindowAt({ marketPluginId: intent.pluginId })
+      else showMainWindow()
     }
     return
   }

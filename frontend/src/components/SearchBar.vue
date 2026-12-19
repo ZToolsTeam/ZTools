@@ -273,6 +273,16 @@ async function executeCandidate(item) {
       const copied = await item.action?.()
       if (copied === false) throw new Error(t('launcher.copyResultFailed'))
       toastSuccess?.(t('search.copiedResult', { answer: item.answer }))
+    } else if (item.type === 'system-tool') {
+      const bridge = window.__ztoolsLauncher
+      if (typeof bridge?.openPanelItem !== 'function') {
+        throw new Error(t('launcher.launchItemUnsupported'))
+      }
+      const itemType = item.panelItemType || 'system_tool'
+      const res = await bridge.openPanelItem(item.id, itemType, searchQuery.value)
+      if (res === false || res?.success === false) {
+        throw new Error(resolveErrorMessage(res, 'launcher.openItemFailed'))
+      }
     } else if (item.type === 'file') {
       if (
         item.isPinnedTile &&
