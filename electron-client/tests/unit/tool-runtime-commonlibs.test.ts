@@ -576,3 +576,225 @@ test('方案 A：CommonLibsManager.ensureAndVerifyToolDir 与签名原生插件 
     await fs.rm(tempRoot, { recursive: true, force: true })
   }
 })
+
+test('跨平台隔离门禁：仅 Windows 工具禁止 macOS 拉取（反之亦然），零归档请求且零验签告警污染', async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-commonlibs-platform-gate-'))
+  const key = generateTestEcdsaKey('platform-gate-key', ['commonlibs'])
+
+  const winBin = Buffer.from('MZ-win-only-tool', 'utf8')
+  const macBin = Buffer.from('#!/bin/sh\necho mac-only\n', 'utf8')
+  const crossWinBin = Buffer.from('MZ-cross-win', 'utf8')
+  const crossMacBin = Buffer.from('#!/bin/sh\necho cross-mac\n', 'utf8')
+
+  const winZip = buildZipArchive([{ name: 'bin/win-tool.exe', content: winBin }])
+  const macZip = buildZipArchive([{ name: 'bin/mac-tool', content: macBin }])
+  const crossWinZip = buildZipArchive([{ name: 'bin/cross.exe', content: crossWinBin }])
+  const crossMacZip = buildZipArchive([{ name: 'bin/cross', content: crossMacBin }])
+
+  const archiveRequests: string[] = []
+  const archiveMap = new Map<string, Buffer>([
+    ['/archives/win-only-1.0.0-win32-x64.zip', winZip],
+    ['/archives/mac-only-1.0.0-darwin-arm64.zip', macZip],
+    ['/archives/cross-1.0.0-win32-x64.zip', crossWinZip],
+    ['/archives/cross-1.0.0-darwin-arm64.zip', crossMacZip]
+  ])
+
+  const server = http.createServer((req, res) => {
+    const urlPath = req.url ?? ''
+    if (archiveMap.has(urlPath)) {
+      archiveRequests.push(urlPath)
+      const buf = archiveMap.get(urlPath)!
+      res.writeHead(200, { 'Content-Type': 'application/zip', 'Content-Length': String(buf.length) })
+      res.end(buf)
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const address = server.address() as { port: number }
+  const origin = `http://127.0.0.1:${address.port}`
+
+  try {
+    const signed = signCatalog(
+      {
+        schemaVersion: 1,
+        catalogType: 'public',
+        keyId: key.entry.keyId,
+        generatedAt: '2026-12-01T00:00:00.000Z',
+        tools: [
+          {
+            toolId: 'win-only-1.0.0',
+            toolName: 'win-only',
+            version: '1.0.0',
+            abiMajor: 1,
+            packages: {
+              'win32-x64': {
+                url: `${origin}/archives/win-only-1.0.0-win32-x64.zip`,
+                size: winZip.length,
+                archiveSha256: sha256(winZip),
+                executables: ['bin/win-tool.exe'],
+                files: [{ path: 'bin/win-tool.exe', size: winBin.length, sha256: sha256(winBin) }]
+              }
+            }
+          },
+          {
+            toolId: 'mac-only-1.0.0',
+            toolName: 'mac-only',
+            version: '1.0.0',
+            abiMajor: 1,
+            packages: {
+              'darwin-arm64': {
+                url: `${origin}/archives/mac-only-1.0.0-darwin-arm64.zip`,
+                size: macZip.length,
+                archiveSha256: sha256(macZip),
+                executables: ['bin/mac-tool'],
+                files: [{ path: 'bin/mac-tool', size: macBin.length, sha256: sha256(macBin) }]
+              }
+            }
+          },
+          {
+            toolId: 'cross-1.0.0',
+            toolName: 'cross',
+            version: '1.0.0',
+            abiMajor: 1,
+            packages: {
+              'win32-x64': {
+                url: `${origin}/archives/cross-1.0.0-win32-x64.zip`,
+                size: crossWinZip.length,
+                archiveSha256: sha256(crossWinZip),
+                executables: ['bin/cross.exe'],
+                files: [{ path: 'bin/cross.exe', size: crossWinBin.length, sha256: sha256(crossWinBin) }]
+              },
+              'darwin-arm64': {
+                url: `${origin}/archives/cross-1.0.0-darwin-arm64.zip`,
+                size: crossMacZip.length,
+                archiveSha256: sha256(crossMacZip),
+                executables: ['bin/cross'],
+                files: [{ path: 'bin/cross', size: crossMacBin.length, sha256: sha256(crossMacBin) }]
+              }
+            }
+          }
+        ]
+      },
+      key.entry.keyId,
+      key.privateKeyPem
+    )
+
+    const bundle = loadCommonLibsTrustBundle(undefined, {
+      replaceBuiltinKeysForTest: true,
+      extraPublicKeys: [key.entry]
+    })
+
+    // 1. macOS ARM64 客户端：禁止拉取仅 Windows 工具，零归档下载与零埋点污染
+    const macEvents: Array<{ event: CommonLibAnalyticsEventName; payload: CommonLibAnalyticsPayload }> = []
+    const macManager = new CommonLibsManager({
+      dataRoot: path.join(tempRoot, 'mac-arm64'),
+      trustBundle: bundle,
+      platform: 'darwin',
+      processArch: 'arm64',
+      allowedOrigins: [origin],
+      catalogSource: { fetchCatalog: async () => signed },
+      excludeFromBackupImpl: async () => undefined,
+      onAnalyticsEvent: (event, payload) => macEvents.push({ event, payload })
+    })
+
+    const macCatalogTools = await macManager.listCatalogToolsForCurrentPlatform()
+    assert.deepEqual(
+      macCatalogTools.map((t) => t.toolId),
+      ['mac-only-1.0.0', 'cross-1.0.0']
+    )
+
+    const winCheckOnMac = await macManager.checkToolPlatformSupport('win-only-1.0.0')
+    assert.equal(winCheckOnMac.found, true)
+    assert.equal(winCheckOnMac.supported, false)
+    assert.equal(winCheckOnMac.reason, 'os_platform_mismatch')
+    assert.deepEqual([...winCheckOnMac.supportedPlatforms], ['windows'])
+    assert.equal(winCheckOnMac.currentPlatform, 'macos')
+
+    await assert.rejects(
+      () => macManager.ensureTool('win-only-1.0.0'),
+      (err: unknown) => {
+        const hostCode = (err as { details?: { hostCode?: string } } | null)?.details?.hostCode
+        assert.equal(hostCode, 'TOOL_CAPABILITY_UNSUPPORTED')
+        return true
+      }
+    )
+    assert.equal(archiveRequests.length, 0, 'macOS 拦截仅 Windows 工具时严禁发起任何归档下载请求')
+    assert.equal(macEvents.length, 0, '平台不兼容拦截严禁上报 download_start / verify_failed / install_failed')
+
+    // macOS 拉取仅 macOS 工具应正常成功
+    const installedMacDir = await macManager.ensureTool('mac-only-1.0.0')
+    assert.ok(installedMacDir.endsWith('mac-only-1.0.0'))
+    assert.deepEqual(archiveRequests, ['/archives/mac-only-1.0.0-darwin-arm64.zip'])
+
+    // 2. macOS x64 客户端：对仅提供 darwin-arm64 的工具判定为 arch_not_available，同样零归档下载
+    const macX64Events: Array<{ event: CommonLibAnalyticsEventName; payload: CommonLibAnalyticsPayload }> = []
+    const macX64Manager = new CommonLibsManager({
+      dataRoot: path.join(tempRoot, 'mac-x64'),
+      trustBundle: bundle,
+      platform: 'darwin',
+      processArch: 'x64',
+      runningUnderARM64Translation: false,
+      allowedOrigins: [origin],
+      catalogSource: { fetchCatalog: async () => signed },
+      excludeFromBackupImpl: async () => undefined,
+      onAnalyticsEvent: (event, payload) => macX64Events.push({ event, payload })
+    })
+    const archCheck = await macX64Manager.checkToolPlatformSupport('mac-only-1.0.0')
+    assert.equal(archCheck.supported, false)
+    assert.equal(archCheck.reason, 'arch_not_available')
+    await assert.rejects(() => macX64Manager.ensureTool('mac-only-1.0.0'), /no signed package for architecture/i)
+    assert.equal(macX64Events.length, 0)
+
+    // 3. Windows x64 客户端：禁止拉取仅 macOS 工具，零归档请求与零埋点污染
+    archiveRequests.length = 0
+    const winEvents: Array<{ event: CommonLibAnalyticsEventName; payload: CommonLibAnalyticsPayload }> = []
+    const winManager = new CommonLibsManager({
+      dataRoot: path.join(tempRoot, 'win-x64'),
+      trustBundle: bundle,
+      platform: 'win32',
+      processArch: 'x64',
+      allowedOrigins: [origin],
+      catalogSource: { fetchCatalog: async () => signed },
+      onAnalyticsEvent: (event, payload) => winEvents.push({ event, payload })
+    })
+
+    const winCatalogTools = await winManager.listCatalogToolsForCurrentPlatform()
+    assert.deepEqual(
+      winCatalogTools.map((t) => t.toolId),
+      ['win-only-1.0.0', 'cross-1.0.0']
+    )
+
+    await assert.rejects(
+      () => winManager.ensureTool('mac-only-1.0.0'),
+      (err: unknown) => {
+        const hostCode = (err as { details?: { hostCode?: string } } | null)?.details?.hostCode
+        assert.equal(hostCode, 'TOOL_CAPABILITY_UNSUPPORTED')
+        return true
+      }
+    )
+    assert.equal(archiveRequests.length, 0, 'Windows 拦截仅 macOS 工具时严禁发起任何归档下载请求')
+    assert.equal(winEvents.length, 0, 'Windows 平台不兼容拦截严禁污染下载/验签埋点')
+
+    // 目录缺失工具应归类为 install_failed，绝不误报为 verify_failed
+    await assert.rejects(() => winManager.ensureTool('missing-tool-9.9.9'), /not found in signed CommonLibs catalog/i)
+    assert.equal(
+      winEvents.some((e) => e.event === 'commonlib_verify_failed'),
+      false,
+      '目录未找到工具绝不可误报为验签失败'
+    )
+    assert.equal(
+      winEvents.some((e) => e.event === 'commonlib_install_failed' && e.payload.toolId === 'missing-tool-9.9.9'),
+      true
+    )
+
+    // Windows 拉取仅 Windows 工具应正常成功
+    const installedWinDir = await winManager.ensureTool('win-only-1.0.0')
+    assert.ok(installedWinDir.endsWith('win-only-1.0.0'))
+    assert.deepEqual(archiveRequests, ['/archives/win-only-1.0.0-win32-x64.zip'])
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    await fs.rm(tempRoot, { recursive: true, force: true })
+  }
+})

@@ -106,6 +106,7 @@ export const methodCapabilities = {
   system_hibernate: ['main', 'plugin'],
   system_prevent_sleep: ['main', 'plugin'],
   system_power_session: ['main', 'plugin'],
+  system_power_schedule: ['main', 'plugin'],
   system_toggle_dark_mode: ['main', 'plugin'],
   system_simulate_key_press: ['main', 'plugin'],
   system_simulate_key_combo: ['main', 'plugin'],

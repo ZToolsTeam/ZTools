@@ -52,6 +52,150 @@ export const SUPPORTED_PLATFORM_ARCH_KEYS: readonly ToolPlatformArchKey[] = Obje
 
 const SUPPORTED_PLATFORM_ARCH_SET: ReadonlySet<string> = new Set<string>(SUPPORTED_PLATFORM_ARCH_KEYS)
 
+/** 公共工具池面向平台判定的规范操作系统标识 */
+export type CommonLibOsPlatform = 'windows' | 'macos'
+
+export type CommonLibPlatformIncompatibilityReason =
+  | 'unsupported_host_platform'
+  | 'os_platform_mismatch'
+  | 'arch_not_available'
+
+export type CommonLibPlatformCompatibilityResult =
+  | {
+      readonly compatible: true
+      readonly osPlatform: CommonLibOsPlatform
+      readonly platformArch: ToolPlatformArchKey
+      readonly pkg: CommonLibPlatformPackage
+      readonly supportedPlatforms: readonly CommonLibOsPlatform[]
+      readonly supportedPlatformArches: readonly ToolPlatformArchKey[]
+    }
+  | {
+      readonly compatible: false
+      readonly reason: CommonLibPlatformIncompatibilityReason
+      readonly osPlatform: CommonLibOsPlatform | null
+      readonly platformArch: ToolPlatformArchKey | null
+      readonly supportedPlatforms: readonly CommonLibOsPlatform[]
+      readonly supportedPlatformArches: readonly ToolPlatformArchKey[]
+      readonly message: string
+    }
+
+/** 将平台架构键映射为规范操作系统标识 */
+export function platformArchToOsPlatform(platformArch: ToolPlatformArchKey): CommonLibOsPlatform {
+  return platformArch.startsWith('win32-') ? 'windows' : 'macos'
+}
+
+/** 将 Node.js platform 映射为公共工具池规范操作系统标识 */
+export function nodePlatformToCommonLibOsPlatform(platform: NodeJS.Platform | string): CommonLibOsPlatform | null {
+  if (platform === 'win32') return 'windows'
+  if (platform === 'darwin') return 'macos'
+  return null
+}
+
+/** 根据工具条目的 packages 键集合推导该工具支持的规范平台架构列表（固定有序） */
+export function resolveToolSupportedPlatformArches(
+  entry: Pick<CommonLibCatalogToolEntry, 'packages'>
+): readonly ToolPlatformArchKey[] {
+  const result: ToolPlatformArchKey[] = []
+  for (const key of SUPPORTED_PLATFORM_ARCH_KEYS) {
+    if (entry.packages[key]) {
+      result.push(key)
+    }
+  }
+  return Object.freeze(result)
+}
+
+/** 根据工具条目的 packages 键集合推导该工具支持的操作系统平台集合（固定有序去重） */
+export function resolveToolSupportedPlatforms(
+  entry: Pick<CommonLibCatalogToolEntry, 'packages'>
+): readonly CommonLibOsPlatform[] {
+  const platforms: CommonLibOsPlatform[] = []
+  const arches = resolveToolSupportedPlatformArches(entry)
+  if (arches.some((key) => key.startsWith('win32-'))) {
+    platforms.push('windows')
+  }
+  if (arches.some((key) => key.startsWith('darwin-'))) {
+    platforms.push('macos')
+  }
+  return Object.freeze(platforms)
+}
+
+/**
+ * 评估公共工具池条目与目标运行平台的兼容性：
+ * 1. 先校验当前操作系统是否属于受支持的平台；
+ * 2. 再校验操作系统级别是否匹配（如仅支持 Windows 的工具禁止 macOS 拉取，反之亦然）；
+ * 3. 最后校验具体平台架构键（如 darwin-arm64 / darwin-x64 / win32-x64）是否存在已签名包。
+ */
+export function evaluateToolPlatformCompatibility(
+  entry: Pick<CommonLibCatalogToolEntry, 'toolId' | 'packages'>,
+  target: {
+    readonly platform: NodeJS.Platform | string
+    readonly platformArch: ToolPlatformArchKey | null
+  }
+): CommonLibPlatformCompatibilityResult {
+  const supportedPlatformArches = resolveToolSupportedPlatformArches(entry)
+  const supportedPlatforms = resolveToolSupportedPlatforms(entry)
+  const osPlatform = nodePlatformToCommonLibOsPlatform(target.platform)
+
+  if (!osPlatform || !target.platformArch) {
+    return {
+      compatible: false,
+      reason: 'unsupported_host_platform',
+      osPlatform,
+      platformArch: target.platformArch,
+      supportedPlatforms,
+      supportedPlatformArches,
+      message: `Tool "${entry.toolId}" cannot be provisioned on unsupported host platform "${String(target.platform)}"`
+    }
+  }
+
+  if (!supportedPlatforms.includes(osPlatform)) {
+    const supportedLabel = supportedPlatforms.length > 0 ? supportedPlatforms.join(', ') : 'none'
+    return {
+      compatible: false,
+      reason: 'os_platform_mismatch',
+      osPlatform,
+      platformArch: target.platformArch,
+      supportedPlatforms,
+      supportedPlatformArches,
+      message: `Tool "${entry.toolId}" only supports platform(s) [${supportedLabel}], skipping pull on "${osPlatform}" (${target.platformArch})`
+    }
+  }
+
+  const pkg = entry.packages[target.platformArch]
+  if (!pkg) {
+    const archLabel = supportedPlatformArches.length > 0 ? supportedPlatformArches.join(', ') : 'none'
+    return {
+      compatible: false,
+      reason: 'arch_not_available',
+      osPlatform,
+      platformArch: target.platformArch,
+      supportedPlatforms,
+      supportedPlatformArches,
+      message: `Tool "${entry.toolId}" has no signed package for architecture "${target.platformArch}" (available: [${archLabel}])`
+    }
+  }
+
+  return {
+    compatible: true,
+    osPlatform,
+    platformArch: target.platformArch,
+    pkg,
+    supportedPlatforms,
+    supportedPlatformArches
+  }
+}
+
+/** 按目标运行平台与架构过滤目录工具条目，仅保留当前客户端可拉取的工具 */
+export function filterCatalogToolsForPlatform(
+  tools: readonly CommonLibCatalogToolEntry[],
+  target: {
+    readonly platform: NodeJS.Platform | string
+    readonly platformArch: ToolPlatformArchKey | null
+  }
+): readonly CommonLibCatalogToolEntry[] {
+  return tools.filter((entry) => evaluateToolPlatformCompatibility(entry, target).compatible)
+}
+
 export interface CommonLibsPublicKeyEntry {
   readonly keyId: string
   readonly publicKeyHex: string

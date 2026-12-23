@@ -447,6 +447,19 @@ const showComments = () => {
   scrollCommentsToTop()
 }
 
+// 通用深链锚点：支持 route.query.section === 'comments' 自动平滑滚动到留言区
+watch(
+  [() => loading.value, () => route.query.section, () => isPageActive.value, () => route.name],
+  async ([isLoading, section, active, name]) => {
+    if (!active || isLoading || !hasCommentsSection) return
+    if (name && name !== ROUTES.DETAILS.name) return
+    if (section !== 'comments') return
+    await nextTick()
+    showComments()
+  },
+  { immediate: true }
+)
+
 const goBack = () => {
   // 优先使用浏览器历史返回，保留来源页面的状态（如 MyPage 的标签页）
   if (window.history.length > 1) {

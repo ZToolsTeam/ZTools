@@ -8,6 +8,7 @@ import { readHardwareSummaryAsync } from './hardware-summary.js'
 import { readSystemBatteryStatus, type SystemBatteryStatus } from './battery-status.js'
 export { readSystemBatteryStatus, parseMacBatteryStatusOutput, parseWindowsBatteryStatusOutput, type SystemBatteryStatus } from './battery-status.js'
 import { PowerSessionService } from './power-session-service.js'
+import { PowerScheduleService, type PowerScheduleStatus } from './power-schedule-service.js'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
@@ -25,6 +26,7 @@ import type {
   SystemPathParams,
   SystemPreventSleepParams,
   SystemPowerSessionParams,
+  SystemPowerScheduleParams,
   SystemShutdownParams
 } from '../../contracts/method-params.js'
 import { FileSystemService } from './file-system-service.js'
@@ -468,6 +470,7 @@ export function createSystemPowerAdapter(
 
 export class SystemService {
   readonly #powerSessions: PowerSessionService
+  readonly #powerSchedule: PowerScheduleService
   readonly #preventSleepCallers = new Set<number>()
   readonly #removeListener: () => void
   #preventSleepId: number | undefined
@@ -504,6 +507,7 @@ export class SystemService {
     private readonly nativeInputAvailableOverride?: boolean
   ) {
     this.#powerSessions = new PowerSessionService(adapter)
+    this.#powerSchedule = new PowerScheduleService(this.power, this.runtimePlatform)
     this.#removeListener = registry.onRemoved((webContentsId) => {
       this.#powerSessions.releaseWindow(webContentsId)
       this.#preventSleepCallers.delete(webContentsId)
@@ -513,6 +517,7 @@ export class SystemService {
 
   stop(): void {
     this.#powerSessions.stop()
+    this.#powerSchedule.stop()
     this.#removeListener()
     this.#preventSleepCallers.clear()
     this.#syncPreventSleep()
@@ -776,6 +781,14 @@ export class SystemService {
 
   releasePluginPowerSessions(pluginId: string): void {
     this.#powerSessions.releasePlugin(pluginId)
+  }
+
+  managePowerSchedule(params: SystemPowerScheduleParams, caller: CallerIdentity): PowerScheduleStatus {
+    return this.#powerSchedule.execute(params, caller)
+  }
+
+  releasePluginPowerSchedules(pluginId: string): void {
+    this.#powerSchedule.releasePlugin(pluginId)
   }
 
   async getHardwareSummary() {

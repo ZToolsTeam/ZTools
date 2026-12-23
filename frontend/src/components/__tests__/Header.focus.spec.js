@@ -7,7 +7,8 @@ import Header from '../Header.vue'
 vi.mock('@/api/apiserver', () => ({ isNative: true, sys: { getInfo: async () => ({}) } }))
 vi.mock('@edition', () => ({
   useUserStore: () => ({ checkLoginStatus() {}, initEventListeners() {}, cleanupEventListeners() {} }),
-  headerExtraComponents: []
+  headerExtraComponents: [],
+  topBarExtraComponents: []
 }))
 
 // 搜索服务不参与窗口焦点；替身仍暴露真实 DOM input，验证浏览器焦点而非调用次数。

@@ -32,8 +32,11 @@ export const layoutRoutes = Object.freeze([])
 /** 空闲时预加载的附加页面 */
 export const preloadRouteLoaders = Object.freeze([])
 
-/** 顶栏右侧附加组件 */
+/** 侧栏底部附加组件 */
 export const headerExtraComponents = Object.freeze([])
+
+/** 顶栏右侧附加组件 */
+export const topBarExtraComponents = Object.freeze([])
 
 /** 主布局挂载一次的全局附加组件 */
 export const layoutExtraComponents = Object.freeze([])

@@ -24,7 +24,6 @@
     "md-to-office",
     "port-manager",
     "screen-color-picker",
-    "shutdown-timer",
     "uuid-generator",
     "world-clock"
   ],
@@ -92,6 +91,7 @@
     "regex-cron",
     "screenshot",
     "shredder",
+    "shutdown-timer",
     "snippets",
     "software-manager",
     "speedtest",

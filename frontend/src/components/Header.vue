@@ -8,7 +8,7 @@ import BrandMark from './BrandMark.vue'
 import HeaderGeekModeTrigger from './HeaderGeekModeTrigger.vue'
 
 import { isNative, sys } from '@/api/apiserver'
-import { useUserStore } from '@edition'
+import { useUserStore, topBarExtraComponents } from '@edition'
 import { useNavStore } from '@/stores/nav'
 import { useUIStore } from '@/stores/ui'
 import { ROUTES, routeUtils } from '@/router/routes'
@@ -281,11 +281,17 @@ onUnmounted(() => {
         <HeaderGeekModeTrigger />
       </div>
 
-      <!-- 右侧占位区（用户头像和昵称已移至左侧边栏反馈建议上方） -->
+      <!-- 右侧操作区（由 @edition 注入，如官方版应用内消息通知铃铛） -->
       <div
         class="flex items-center"
         style="gap: 8px; -webkit-app-region: no-drag"
-      ></div>
+      >
+        <component
+          v-for="(comp, idx) in topBarExtraComponents"
+          :key="idx"
+          :is="comp"
+        />
+      </div>
     </div>
   </header>
 </template>

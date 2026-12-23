@@ -95,6 +95,7 @@ type PreloadMethod =
   | 'system_hibernate'
   | 'system_prevent_sleep'
   | 'system_power_session'
+  | 'system_power_schedule'
   | 'system_simulate_key_press'
   | 'system_simulate_key_combo'
   | 'system_simulate_text'
@@ -830,6 +831,7 @@ const bridge = Object.freeze({
       system_hibernate: (request: unknown) => invokeMethod('system_hibernate', request),
       system_prevent_sleep: (request: unknown) => invokeMethod('system_prevent_sleep', request),
       system_power_session: (request: unknown) => invokeMethod('system_power_session', request),
+      system_power_schedule: (request: unknown) => invokeMethod('system_power_schedule', request),
       system_simulate_key_press: (request: unknown) => invokeMethod('system_simulate_key_press', request),
       system_simulate_key_combo: (request: unknown) => invokeMethod('system_simulate_key_combo', request),
       system_simulate_text: (request: unknown) => invokeMethod('system_simulate_text', request),

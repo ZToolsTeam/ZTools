@@ -17,6 +17,7 @@ const EXPECTED_EXPORTS = {
   layoutRoutes: 'array',
   preloadRouteLoaders: 'array',
   headerExtraComponents: 'array',
+  topBarExtraComponents: 'array',
   layoutExtraComponents: 'array',
   feedbackEntry: 'object',
   useFeedbackIndicator: 'function',
@@ -79,7 +80,7 @@ function assertContract(mod) {
     expect(section.component).toBeTruthy()
   }
   // 附加路由与组件都是只读列表，公共代码不能改动版本提供的内容
-  for (const name of ['rootRoutes', 'layoutRoutes', 'preloadRouteLoaders', 'headerExtraComponents', 'layoutExtraComponents', 'pluginDetailSections']) {
+  for (const name of ['rootRoutes', 'layoutRoutes', 'preloadRouteLoaders', 'headerExtraComponents', 'topBarExtraComponents', 'layoutExtraComponents', 'pluginDetailSections']) {
     expect(Object.isFrozen(mod[name]), `${name} 只读`).toBe(true)
   }
 
@@ -97,6 +98,7 @@ describe('@edition 接口契约', () => {
     expect(oss.layoutRoutes).toHaveLength(0)
     expect(oss.pluginDetailSections).toHaveLength(0)
     expect(oss.headerExtraComponents).toHaveLength(0)
+    expect(oss.topBarExtraComponents).toHaveLength(0)
     expect(oss.layoutExtraComponents).toHaveLength(0)
     expect(await oss.auth.isAuthenticated()).toBe(false)
     const onUnauthenticated = vi.fn()

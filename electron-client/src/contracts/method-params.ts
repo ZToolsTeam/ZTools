@@ -636,6 +636,15 @@ export interface SystemPowerSessionParams {
   durationMinutes?: number
 }
 
+export type ScheduledPowerAction = 'shutdown' | 'restart' | 'lock' | 'sleep' | 'hibernate'
+
+export interface SystemPowerScheduleParams {
+  op: 'status' | 'schedule' | 'cancel'
+  action?: ScheduledPowerAction
+  delaySeconds?: number
+  force?: boolean
+}
+
 export interface RuntimeCapabilityQueryParams {
   capability: string
 }
@@ -2076,6 +2085,25 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       if (!['status', 'start', 'stop', 'toggle'].includes(String(params.action))) throw new ZToolsError(errorCodes.invalidRequest, 'Invalid power session action')
       if (params.mode !== undefined && params.mode !== 'display' && params.mode !== 'system') throw new ZToolsError(errorCodes.invalidRequest, 'Invalid power session mode')
       if (params.durationMinutes !== undefined) requireInteger(params, 'durationMinutes', { min: 0, max: 10080 })
+      return
+    case 'system_power_schedule':
+      rejectUnknownKeys(params, ['op', 'action', 'delaySeconds', 'force'])
+      requireString(params, 'op', { min: 1, max: 16 })
+      if (!['status', 'schedule', 'cancel'].includes(String(params.op))) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'Invalid power schedule operation')
+      }
+      if (params.op === 'schedule') {
+        requireString(params, 'action', { min: 1, max: 16 })
+        if (!['shutdown', 'restart', 'lock', 'sleep', 'hibernate'].includes(String(params.action))) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'Invalid scheduled power action')
+        }
+        requireInteger(params, 'delaySeconds', { min: 1, max: 86_400 })
+        if (params.force !== undefined) requireBoolean(params, 'force')
+      } else {
+        if (params.action !== undefined || params.delaySeconds !== undefined || params.force !== undefined) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'status and cancel operations do not accept schedule fields')
+        }
+      }
       return
     case 'system_simulate_key_press':
       rejectUnknownKeys(params, ['key'])

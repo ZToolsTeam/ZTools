@@ -216,6 +216,7 @@ import {
   type SystemPathParams,
   type SystemPreventSleepParams,
   type SystemPowerSessionParams,
+  type SystemPowerScheduleParams,
   type SystemShutdownParams,
   type SystemTextParams,
   type TriggerConflictParams,
@@ -2642,6 +2643,7 @@ export class IpcRouter {
           if (!enabled) {
             stopDeclarativePlugin(manifest.id)
             system.releasePluginPowerSessions(manifest.id)
+            system.releasePluginPowerSchedules(manifest.id)
             toolRuntime.clearPluginLeases(manifest.id)
             await pluginWindows.closePlugin(manifest.id)
           }
@@ -2664,6 +2666,7 @@ export class IpcRouter {
         if (input.revoked && !effectiveDevAllowDrafts) {
           stopDeclarativePlugin(input.pluginId)
           system.releasePluginPowerSessions(input.pluginId)
+          system.releasePluginPowerSchedules(input.pluginId)
           toolRuntime.clearPluginLeases(input.pluginId)
           await pluginWindows.closePlugin(input.pluginId)
           await dllPlugins.unloadPlugin(input.pluginId)
@@ -2729,6 +2732,7 @@ export class IpcRouter {
           async stopRuntime(pluginId) {
             stopDeclarativePlugin(pluginId)
             system.releasePluginPowerSessions(pluginId)
+            system.releasePluginPowerSchedules(pluginId)
             toolRuntime.clearPluginLeases(pluginId)
             await pluginWindows.closePlugin(pluginId)
             await dllPlugins.unloadPlugin(pluginId)
@@ -3160,6 +3164,10 @@ export class IpcRouter {
       },
       async system_power_session(params, caller) {
         return system.managePowerSession(params as SystemPowerSessionParams, caller)
+      },
+      async system_power_schedule(params, caller) {
+        await requirePluginPermission(caller, 'system', plugins)
+        return system.managePowerSchedule(params as SystemPowerScheduleParams, caller)
       },
       async system_simulate_key_press(params, _caller, signal) {
         if (!inputInjection) return deferredCapability('Key injection', 'M5')

@@ -11,7 +11,8 @@ vi.mock('@/api/apiserver', () => ({ isNative: true, sys: { getInfo: async () => 
 vi.mock('@edition', async (importOriginal) => ({
   ...(await importOriginal()),
   useUserStore: () => ({ checkLoginStatus() {}, initEventListeners() {}, cleanupEventListeners() {} }),
-  headerExtraComponents: []
+  headerExtraComponents: [],
+  topBarExtraComponents: []
 }))
 vi.mock('@/composables/useCommandSearch', async (importOriginal) => ({
   ...(await importOriginal()),

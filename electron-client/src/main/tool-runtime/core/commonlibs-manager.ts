@@ -23,10 +23,15 @@ import {
   assertCommonLibNoRollback,
   assertCommonLibNotRevoked,
   compareSemVer,
+  evaluateToolPlatformCompatibility,
+  filterCatalogToolsForPlatform,
   isSafeCommonLibRelativePath,
   loadCommonLibsTrustBundle,
+  nodePlatformToCommonLibOsPlatform,
   verifyAndParseCommonLibsCatalog,
   type CommonLibCatalogToolEntry,
+  type CommonLibOsPlatform,
+  type CommonLibPlatformIncompatibilityReason,
   type CommonLibPlatformPackage,
   type CommonLibsTrustBundle
 } from './commonlibs-trust.js'
@@ -261,6 +266,18 @@ export interface ResolvedCommonLibDirectory {
   readonly platformArch: ToolPlatformArchKey
   readonly toolDir: string
   readonly executables: readonly string[]
+}
+
+export interface CommonLibToolPlatformCheckResult {
+  readonly toolId: string
+  readonly found: boolean
+  readonly supported: boolean
+  readonly currentPlatform: CommonLibOsPlatform | null
+  readonly currentPlatformArch: ToolPlatformArchKey | null
+  readonly supportedPlatforms: readonly CommonLibOsPlatform[]
+  readonly supportedPlatformArches: readonly ToolPlatformArchKey[]
+  readonly reason?: CommonLibPlatformIncompatibilityReason | 'not_in_catalog'
+  readonly message?: string
 }
 
 export interface CommonLibsGcOptions {
@@ -550,6 +567,93 @@ export class CommonLibsManager {
       return true
     } catch {
       return false
+    }
+  }
+
+  /**
+   * 拉取并验签远端目录，按当前客户端操作系统与架构过滤可拉取的工具清单
+   * （仅支持 Windows 的工具在 macOS 端不会出现，反之亦然）
+   */
+  async listCatalogToolsForCurrentPlatform(
+    signal?: AbortSignal
+  ): Promise<readonly CommonLibCatalogToolEntry[]> {
+    if (!this.#platformArch) return []
+    const { rawBytes, signatureText } = await this.#fetchCatalogBytes(signal)
+    const { catalog } = verifyAndParseCommonLibsCatalog(rawBytes, signatureText, this.#trustBundle)
+    return filterCatalogToolsForPlatform(catalog.tools, {
+      platform: this.#platform,
+      platformArch: this.#platformArch
+    })
+  }
+
+  /**
+   * 检查指定工具在当前客户端平台/架构下是否允许拉取（仅验签目录、绝不下载归档也不上报下载埋点）
+   */
+  async checkToolPlatformSupport(
+    toolId: string,
+    signal?: AbortSignal
+  ): Promise<CommonLibToolPlatformCheckResult> {
+    if (!TOOL_ID_SEGMENT_REGEX.test(toolId)) {
+      throw createToolRuntimeError(
+        TOOL_RUNTIME_ERROR_CODES.invalidRequest,
+        `Invalid CommonLibs toolId: ${toolId}`
+      )
+    }
+    const currentPlatform = nodePlatformToCommonLibOsPlatform(this.#platform)
+    if (!this.#platformArch || !currentPlatform) {
+      return {
+        toolId,
+        found: false,
+        supported: false,
+        currentPlatform,
+        currentPlatformArch: this.#platformArch,
+        supportedPlatforms: [],
+        supportedPlatformArches: [],
+        reason: 'unsupported_host_platform',
+        message: `CommonLibs is not supported on platform ${this.#platform}`
+      }
+    }
+    const { rawBytes, signatureText } = await this.#fetchCatalogBytes(signal, toolId)
+    const { catalog } = verifyAndParseCommonLibsCatalog(rawBytes, signatureText, this.#trustBundle)
+    const toolEntry = catalog.tools.find((item) => item.toolId === toolId)
+    if (!toolEntry) {
+      return {
+        toolId,
+        found: false,
+        supported: false,
+        currentPlatform,
+        currentPlatformArch: this.#platformArch,
+        supportedPlatforms: [],
+        supportedPlatformArches: [],
+        reason: 'not_in_catalog',
+        message: `Tool "${toolId}" is not found in signed CommonLibs catalog`
+      }
+    }
+    const compat = evaluateToolPlatformCompatibility(toolEntry, {
+      platform: this.#platform,
+      platformArch: this.#platformArch
+    })
+    if (!compat.compatible) {
+      return {
+        toolId,
+        found: true,
+        supported: false,
+        currentPlatform: compat.osPlatform,
+        currentPlatformArch: compat.platformArch,
+        supportedPlatforms: compat.supportedPlatforms,
+        supportedPlatformArches: compat.supportedPlatformArches,
+        reason: compat.reason,
+        message: compat.message
+      }
+    }
+    return {
+      toolId,
+      found: true,
+      supported: true,
+      currentPlatform: compat.osPlatform,
+      currentPlatformArch: compat.platformArch,
+      supportedPlatforms: compat.supportedPlatforms,
+      supportedPlatformArches: compat.supportedPlatformArches
     }
   }
 
@@ -969,23 +1073,19 @@ export class CommonLibsManager {
     const analyticsArch = platformArch.endsWith('arm64') ? 'arm64' : 'x64'
     let versionForAnalytics = extractVersionFromToolId(toolId)
 
-    this.#emitAnalytics('commonlib_download_start', {
-      toolId,
-      version: versionForAnalytics,
-      platform: analyticsPlatform,
-      arch: analyticsArch
-    })
-
-    await this.#ensureRootDirectory()
     const stagingDir = path.join(this.#commonLibsRoot, `.staging-${toolId}-${randomUUID()}`)
-    let stage: 'verify' | 'install' = 'verify'
+    let stage: 'catalog' | 'verify' | 'install' = 'catalog'
+    let downloadStarted = false
 
     try {
       this.#emitInstallProgress({ toolId, stage: 'fetching-catalog', percent: 0 })
       const { rawBytes, signatureText } = await this.#fetchCatalogBytes(signal, toolId)
+
+      stage = 'verify'
       const { catalog } = verifyAndParseCommonLibsCatalog(rawBytes, signatureText, this.#trustBundle)
       const toolEntry = catalog.tools.find((item) => item.toolId === toolId)
       if (!toolEntry) {
+        stage = 'catalog'
         throw createToolRuntimeError(
           TOOL_RUNTIME_ERROR_CODES.capabilityProvisionFailed,
           `Tool "${toolId}" is not found in signed CommonLibs catalog`,
@@ -993,13 +1093,28 @@ export class CommonLibsManager {
         )
       }
       versionForAnalytics = toolEntry.version
-      const pkg = toolEntry.packages[platformArch]
-      if (!pkg) {
-        throw createToolRuntimeError(
-          TOOL_RUNTIME_ERROR_CODES.capabilityUnsupported,
-          `Tool "${toolId}" has no signed package for platform "${platformArch}"`
-        )
+
+      // 关键平台隔离门禁：拉取归档前先核验工具是否支持当前操作系统与架构，
+      // 仅支持 Windows 的工具在 macOS 端直接拒绝（反之亦然），零归档网络请求且绝不污染下载/验签埋点
+      const compat = evaluateToolPlatformCompatibility(toolEntry, {
+        platform: this.#platform,
+        platformArch
+      })
+      if (!compat.compatible) {
+        throw createToolRuntimeError(TOOL_RUNTIME_ERROR_CODES.capabilityUnsupported, compat.message, {
+          stage: 'validation',
+          retryable: false,
+          userAction: 'none',
+          publicExtras: {
+            reason: compat.reason,
+            supportedPlatforms: compat.supportedPlatforms.join(','),
+            supportedPlatformArches: compat.supportedPlatformArches.join(','),
+            currentPlatform: compat.osPlatform ?? this.#platform,
+            currentPlatformArch: platformArch
+          }
+        })
       }
+      const pkg = compat.pkg
 
       const effectiveRevocations = catalog.revocations
         ? {
@@ -1031,6 +1146,15 @@ export class CommonLibsManager {
 
       this.#assertAllowedDownloadUrl(pkg.url)
       const archiveCandidateUrls = this.#buildArchiveCandidateUrls(pkg.url)
+
+      await this.#ensureRootDirectory()
+      downloadStarted = true
+      this.#emitAnalytics('commonlib_download_start', {
+        toolId,
+        version: versionForAnalytics,
+        platform: analyticsPlatform,
+        arch: analyticsArch
+      })
 
       stage = 'install'
       await fs.mkdir(stagingDir, { recursive: true })
@@ -1142,19 +1266,26 @@ export class CommonLibsManager {
       const hostCode =
         (error as { details?: { hostCode?: string } } | null)?.details?.hostCode ??
         TOOL_RUNTIME_ERROR_CODES.capabilityProvisionFailed
-      const isVerifyError =
-        stage === 'verify' ||
-        hostCode === TOOL_RUNTIME_ERROR_CODES.trustVerificationFailed ||
-        hostCode === TOOL_RUNTIME_ERROR_CODES.toolRevoked ||
-        hostCode === TOOL_RUNTIME_ERROR_CODES.toolRollbackBlocked
-      this.#emitAnalytics(isVerifyError ? 'commonlib_verify_failed' : 'commonlib_install_failed', {
-        toolId,
-        version: versionForAnalytics,
-        platform: analyticsPlatform,
-        arch: analyticsArch,
-        errorCode: hostCode,
-        durationMs: Math.max(0, this.#now() - startMs)
-      })
+      // 平台不兼容拦截与用户主动取消不属于下载/验签故障，严禁上报失败告警污染统计
+      if (
+        hostCode !== TOOL_RUNTIME_ERROR_CODES.capabilityUnsupported &&
+        hostCode !== TOOL_RUNTIME_ERROR_CODES.taskCancelled
+      ) {
+        const isVerifyError =
+          hostCode === TOOL_RUNTIME_ERROR_CODES.trustVerificationFailed ||
+          hostCode === TOOL_RUNTIME_ERROR_CODES.toolRevoked ||
+          hostCode === TOOL_RUNTIME_ERROR_CODES.toolRollbackBlocked
+        if (isVerifyError || downloadStarted || stage === 'install' || stage === 'catalog') {
+          this.#emitAnalytics(isVerifyError ? 'commonlib_verify_failed' : 'commonlib_install_failed', {
+            toolId,
+            version: versionForAnalytics,
+            platform: analyticsPlatform,
+            arch: analyticsArch,
+            errorCode: hostCode,
+            durationMs: Math.max(0, this.#now() - startMs)
+          })
+        }
+      }
       throw error
     }
   }
@@ -1198,13 +1329,17 @@ export class CommonLibsManager {
         `Signed offline trust metadata does not contain tool "${toolId}"`
       )
     }
-    const pkg = entry.packages[platformArch]
-    if (!pkg) {
+    const compat = evaluateToolPlatformCompatibility(entry, {
+      platform: this.#platform,
+      platformArch
+    })
+    if (!compat.compatible) {
       throw createToolRuntimeError(
         TOOL_RUNTIME_ERROR_CODES.trustVerificationFailed,
-        `Signed offline trust metadata has no package for "${toolId}" on "${platformArch}"`
+        `Signed offline trust metadata is not compatible with "${platformArch}" for "${toolId}": ${compat.message}`
       )
     }
+    const pkg = compat.pkg
 
     const state = await this.#readState()
     assertCommonLibNotRevoked(

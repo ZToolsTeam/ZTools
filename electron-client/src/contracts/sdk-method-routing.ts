@@ -96,6 +96,7 @@ export const STABLE_LEGACY_ONLY_METHODS = [
   'clipboard_history_restore',
   'system_list_volumes',
   'system_power_session',
+  'system_power_schedule',
   'clipboard_history_clear_unpinned',
   'clipboard_history_paste_sequential',
   'clipboard_history_reset_sequence',
