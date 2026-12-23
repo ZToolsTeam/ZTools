@@ -52,7 +52,7 @@
   "trigger.owner.globalWake": "Global Wake",
   "trigger.owner.systemShortcut": "System Shortcut",
   "trigger.owner.plugin": "Plugin {pluginId}",
-  "trigger.conflict.osRejected": "The operating system rejected registering this shortcut",
+  "trigger.conflict.osRejected": "This shortcut may already be in use by the system or another app and cannot be registered",
   "trigger.conflict.occupiedByOtherApp": "Shortcut is invalid or already in use by another application",
   "trigger.conflict.mouseSingleActive": "Only 1 mouse trigger can be enabled at a time; currently used by \"{owner}\"",
   "trigger.conflict.hotkeyOccupied": "Shortcut {accelerator} is already used by \"{owner}\". Please choose another combination",

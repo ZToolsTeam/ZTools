@@ -480,14 +480,36 @@ const saveWakeHotkey = async (nextHotkey = settings.hotkey) => {
         trigger_register_failed: t('settings.shortcuts.wakeHotkey.reasons.trigger_register_failed'),
         trigger_unregister_failed: t('settings.shortcuts.wakeHotkey.reasons.trigger_unregister_failed')
       }
-      let message = reasonMessages[result.reason] || t('settings.shortcuts.wakeHotkey.reasons.default')
-      if (result.message) {
-        const detail = resolveErrorMessage({ error: result.message }, 'common.unknownError')
-        if (detail && detail !== t('common.unknownError')) {
-          message += `：${detail}`
+      const rawDetail = result.message
+        ? resolveErrorMessage({ error: result.message }, 'common.unknownError')
+        : ''
+      const detail = rawDetail && rawDetail !== t('common.unknownError') ? rawDetail : ''
+      let message
+      if (result.reason === 'trigger_register_failed') {
+        if (result.rollbackFailed) {
+          message = detail || reasonMessages.trigger_register_failed
+          message += t('settings.shortcuts.wakeHotkey.rollbackFailedSuffix')
+        } else {
+          const hint = supportsDoubleModifierHotkeys.value
+            ? t('settings.shortcuts.wakeHotkey.registerFailedHintWithDoubleTap')
+            : t('settings.shortcuts.wakeHotkey.registerFailedHint')
+          if (previousHotkey) {
+            message = detail
+              ? t('settings.shortcuts.wakeHotkey.registerFailedKeptWithDetail', { detail, hint })
+              : t('settings.shortcuts.wakeHotkey.registerFailedKept', { hint })
+          } else {
+            message = detail
+              ? t('settings.shortcuts.wakeHotkey.registerFailedWithDetail', { detail, hint })
+              : t('settings.shortcuts.wakeHotkey.registerFailedNoPrevious', { hint })
+          }
         }
+      } else {
+        const baseReason = reasonMessages[result.reason] || t('settings.shortcuts.wakeHotkey.reasons.default')
+        message = detail
+          ? t('settings.shortcuts.wakeHotkey.reasonDetailFormat', { reason: baseReason, detail })
+          : baseReason
+        if (result.rollbackFailed) message += t('settings.shortcuts.wakeHotkey.rollbackFailedSuffix')
       }
-      if (result.rollbackFailed) message += t('settings.shortcuts.wakeHotkey.rollbackFailedSuffix')
       console.warn('全局唤醒快捷键同步失败:', result)
       error(t('settings.shortcuts.wakeHotkey.syncFailed', { reason: message }))
       return false

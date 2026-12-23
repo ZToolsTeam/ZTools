@@ -7,7 +7,14 @@ import { createApplicationListCache } from '../../src/main/platform/common/appli
 import { createMacosApplicationIconCache } from '../../src/main/platform/macos/application-icon.js'
 import { buildMacosApplicationsCache, rankSearchFiles, searchFilesOnMacos } from '../../src/main/platform/macos/file-indexer.js'
 import * as spotlightSearch from '../../src/main/platform/macos/spotlight-search.js'
-import { scanStartMenuApplications, windowsStartMenuDirectories } from '../../src/main/platform/windows/start-menu-apps.js'
+import {
+  extractExePathFromRegistryValue,
+  isExcludedApplicationExePath,
+  parseLnkLocalTarget,
+  scanStartMenuApplications,
+  windowsDesktopDirectories,
+  windowsStartMenuDirectories
+} from '../../src/main/platform/windows/start-menu-apps.js'
 import { indexerMtimeToMs, SidecarManager, type FileRecord } from '../../src/main/services/sidecar-manager.js'
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=='
@@ -389,4 +396,214 @@ test('Windows 开始菜单扫描：合并 UWP/MSIX 商店应用、按名称去�
       { name: 'Calculator', path: 'shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' }
     ]
   )
+})
+
+function buildMinimalLnkBuffer(options: { ansiPath?: Buffer; unicodePath?: string }): Buffer {
+  const header = Buffer.alloc(76)
+  header.writeUInt32LE(0x4c, 0)
+  // ShellLink CLSID {00021401-0000-0000-C000-000000000046}
+  Buffer.from([0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]).copy(header, 4)
+  header.writeUInt32LE(0x02, 20) // HasLinkInfo only
+
+  const hasUnicode = typeof options.unicodePath === 'string' && options.unicodePath.length > 0
+  const linkInfoHeaderSize = hasUnicode ? 0x24 : 0x1c
+  const ansiBytes = Buffer.concat([options.ansiPath ?? Buffer.alloc(0), Buffer.from([0])])
+  const unicodeBytes = hasUnicode ? Buffer.concat([Buffer.from(options.unicodePath!, 'utf16le'), Buffer.from([0, 0])]) : Buffer.alloc(0)
+  const localBaseOffset = linkInfoHeaderSize
+  const localBaseUnicodeOffset = hasUnicode ? linkInfoHeaderSize + ansiBytes.length : 0
+  const linkInfoSize = linkInfoHeaderSize + ansiBytes.length + unicodeBytes.length
+
+  const linkInfo = Buffer.alloc(linkInfoSize)
+  linkInfo.writeUInt32LE(linkInfoSize, 0)
+  linkInfo.writeUInt32LE(linkInfoHeaderSize, 4)
+  linkInfo.writeUInt32LE(0x01, 8) // VolumeIDAndLocalBasePath
+  linkInfo.writeUInt32LE(localBaseOffset, 16)
+  if (hasUnicode) linkInfo.writeUInt32LE(localBaseUnicodeOffset, 28)
+  ansiBytes.copy(linkInfo, localBaseOffset)
+  if (hasUnicode) unicodeBytes.copy(linkInfo, localBaseUnicodeOffset)
+  return Buffer.concat([header, linkInfo])
+}
+
+test('parseLnkLocalTarget：ASCII 正常解析、ANSI 含非 ASCII 字节返回 null 防误杀、Unicode 正常解码中文路径', () => {
+  const asciiBuf = buildMinimalLnkBuffer({ ansiPath: Buffer.from('C:\\Program Files\\Demo\\Demo.exe', 'ascii') })
+  assert.equal(parseLnkLocalTarget(asciiBuf), 'C:\\Program Files\\Demo\\Demo.exe')
+
+  // 模拟中文 Windows GBK 编码的 D:\微信\Weixin.exe（hdr=0x1c，无 Unicode 字段）
+  const gbkWeixinPath = Buffer.from([
+    0x44, 0x3a, 0x5c, 0xce, 0xa2, 0xd0, 0xc5, 0x5c, // D:\微信\
+    ...Buffer.from('Weixin.exe', 'ascii')
+  ])
+  const gbkOnlyBuf = buildMinimalLnkBuffer({ ansiPath: gbkWeixinPath })
+  assert.equal(parseLnkLocalTarget(gbkOnlyBuf), null, '非 ASCII 的 ANSI 路径不得用 UTF-8 乱码返回以免误杀应用')
+
+  // hdr=0x24 带 LocalBasePathOffsetUnicode 时应优先返回完整中文 Unicode 路径
+  const unicodeBuf = buildMinimalLnkBuffer({
+    ansiPath: gbkWeixinPath,
+    unicodePath: 'D:\\微信\\Weixin.exe'
+  })
+  assert.equal(parseLnkLocalTarget(unicodeBuf), 'D:\\微信\\Weixin.exe')
+})
+
+test('Windows 桌面目录解析与注册表 .exe 路径提取、安装器/卸载器噪声拦截', () => {
+  assert.deepEqual(
+    windowsDesktopDirectories({
+      USERPROFILE: 'C:\\Users\\Alice',
+      OneDrive: 'C:\\Users\\Alice\\OneDrive',
+      OneDriveConsumer: 'C:\\Users\\Alice\\OneDrive',
+      PUBLIC: 'C:\\Users\\Public'
+    }),
+    [
+      'C:\\Users\\Alice\\Desktop',
+      'C:\\Users\\Alice\\OneDrive\\Desktop',
+      'C:\\Users\\Public\\Desktop'
+    ]
+  )
+  assert.deepEqual(windowsDesktopDirectories({}), ['C:\\Users\\Public\\Desktop'])
+
+  assert.equal(
+    extractExePathFromRegistryValue('"D:\\Program Files\\Tencent\\Weixin\\Weixin.exe",0'),
+    'D:\\Program Files\\Tencent\\Weixin\\Weixin.exe'
+  )
+  assert.equal(
+    extractExePathFromRegistryValue('C:\\Program Files\\7-Zip\\7zFM.exe,-101'),
+    'C:\\Program Files\\7-Zip\\7zFM.exe'
+  )
+  assert.equal(
+    extractExePathFromRegistryValue('C:\\Program Files\\Demo\\uninst.exe /S'),
+    'C:\\Program Files\\Demo\\uninst.exe'
+  )
+  assert.equal(extractExePathFromRegistryValue('D:\\Program Files\\Git\\git.ico'), null)
+  assert.equal(extractExePathFromRegistryValue('C:\\Program Files\\..\\Windows\\cmd.exe'), null)
+  assert.equal(extractExePathFromRegistryValue('relative\\app.exe'), null)
+
+  assert.equal(isExcludedApplicationExePath('C:\\Users\\a\\AppData\\Local\\Package Cache\\{1}\\PowerToysUserSetup-0.97.0-x64.exe'), true)
+  assert.equal(isExcludedApplicationExePath('C:\\Program Files\\WindowsApps\\Pkg\\App.exe'), true)
+  assert.equal(isExcludedApplicationExePath('C:\\Users\\a\\OneDrive\\OneDriveSetup.exe'), true)
+  assert.equal(isExcludedApplicationExePath('E:\\Ollama\\unins000.exe'), true)
+  assert.equal(isExcludedApplicationExePath('D:\\Qt\\MaintenanceTool.exe'), true)
+  assert.equal(isExcludedApplicationExePath('C:\\DIFX\\DPInst64.exe'), true)
+  assert.equal(isExcludedApplicationExePath('C:\\Program Files\\Npcap\\NPFInstall.exe'), true)
+  assert.equal(isExcludedApplicationExePath('D:\\Program Files\\Tencent\\Weixin\\Weixin.exe'), false)
+  assert.equal(isExcludedApplicationExePath('C:\\Program Files\\Everything\\Everything.exe'), false)
+  assert.equal(isExcludedApplicationExePath('C:\\Program Files\\VS Revo Group\\Revo Uninstaller\\RevoUnin.exe'), false)
+})
+
+test('Windows 四源应用扫描：桌面仅收有效 .exe 快捷方式、注册表兜底并按名称+目标双去重且过滤噪声与异常', async t => {
+  t.mock.method(console, 'warn', () => {})
+  const root = await tempDir(t, 'ztools-win-four-sources-')
+  const startMenuDir = path.join(root, 'start-menu')
+  const desktopDir = path.join(root, 'desktop')
+  const desktopSubDir = path.join(desktopDir, 'MyFolder')
+  const installWeixinDir = path.join(root, 'apps', 'Weixin')
+  const installMultiDir = path.join(root, 'apps', 'LocalSend')
+  const installAmbiguousDir = path.join(root, 'apps', 'AmbiguousTool')
+  await Promise.all([
+    fs.mkdir(startMenuDir, { recursive: true }),
+    fs.mkdir(desktopSubDir, { recursive: true }),
+    fs.mkdir(installWeixinDir, { recursive: true }),
+    fs.mkdir(installMultiDir, { recursive: true }),
+    fs.mkdir(installAmbiguousDir, { recursive: true })
+  ])
+
+  const codeStartLnk = path.join(startMenuDir, 'Visual Studio Code.lnk')
+  const greenDesktopLnk = path.join(desktopDir, 'BCompare.lnk')
+  const docDesktopLnk = path.join(desktopDir, '季度报表.lnk')
+  const folderDesktopLnk = path.join(desktopDir, '工作目录.lnk')
+  const deadDesktopLnk = path.join(desktopDir, '已卸载工具.lnk')
+  const setupDesktopLnk = path.join(desktopDir, '安装向导.lnk')
+  const nestedDesktopLnk = path.join(desktopSubDir, 'NestedApp.lnk')
+
+  const codeExe = 'C:\\Apps\\VSCode\\Code.exe'
+  const bcompareExe = 'D:\\Green\\BCompare\\BCompare.exe'
+  const weixinExe = path.join(installWeixinDir, 'Weixin.exe')
+  const localsendExe = path.join(installMultiDir, 'localsend.exe')
+  const localsendHelperExe = path.join(installMultiDir, 'helper.exe')
+  const ambiguousAExe = path.join(installAmbiguousDir, 'alpha.exe')
+  const ambiguousBExe = path.join(installAmbiguousDir, 'beta.exe')
+  const customUninstExe = 'D:\\Apps\\Custom\\remove_app.exe'
+
+  for (const file of [
+    codeStartLnk,
+    greenDesktopLnk,
+    docDesktopLnk,
+    folderDesktopLnk,
+    deadDesktopLnk,
+    setupDesktopLnk,
+    nestedDesktopLnk,
+    weixinExe,
+    localsendExe,
+    localsendHelperExe,
+    ambiguousAExe,
+    ambiguousBExe
+  ]) {
+    await fs.writeFile(file, 'dummy')
+  }
+
+  const existingVirtualPaths = new Set([codeExe, bcompareExe, customUninstExe, weixinExe, localsendExe, ambiguousAExe, ambiguousBExe])
+  const targets = new Map<string, string>([
+    [codeStartLnk, codeExe],
+    [greenDesktopLnk, bcompareExe],
+    [docDesktopLnk, 'D:\\Docs\\report.xlsx'],
+    [folderDesktopLnk, 'D:\\Work'],
+    [deadDesktopLnk, 'D:\\Missing\\gone.exe'],
+    [setupDesktopLnk, 'D:\\Installer\\OneDriveSetup.exe'],
+    [nestedDesktopLnk, bcompareExe]
+  ])
+
+  const apps = await scanStartMenuApplications([startMenuDir], {
+    includeDesktopApps: true,
+    desktopDirs: [desktopDir, path.join(root, 'missing-desktop')],
+    includeStoreApps: true,
+    includeRegistryApps: true,
+    readShortcutTarget: async (lnkPath) => targets.get(lnkPath) ?? null,
+    fileExists: (targetPath) => existingVirtualPaths.has(targetPath),
+    listStoreApps: async () => [
+      { name: 'Calculator', appId: 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' }
+    ],
+    listRegistryApps: async () => [
+      // 开始菜单已存在 Visual Studio Code -> Code.exe，注册表虽改名为 Microsoft Visual Studio Code (User)，仍应按目标 .exe 去重
+      { displayName: 'Microsoft Visual Studio Code (User)', displayIcon: `"${codeExe}",0` },
+      // 与开始菜单/桌面仅差版本号后缀（如 BCompare v4.4.6），即便不同 exe 路径也按去版本号紧凑名去重
+      { displayName: 'BCompare 版本 4.4.6+2026', displayIcon: weixinExe },
+      // 桌面已收录 BCompare -> BCompare.exe，注册表不再重复
+      { displayName: 'Beyond Compare 4', displayIcon: bcompareExe },
+      // 开始菜单和桌面都没有微信，注册表 DisplayIcon 兜底补齐
+      { displayName: '微信', displayIcon: `"${weixinExe}"`, uninstallString: `"${path.join(installWeixinDir, 'Uninstall.exe')}"` },
+      // DisplayIcon 是 .ico 时，从 InstallLocation 根目录精确匹配同名 .exe
+      { displayName: 'LocalSend 1.17.0', displayIcon: path.join(installMultiDir, 'app.ico'), installLocation: installMultiDir },
+      // InstallLocation 存在多个无关 .exe 且都不匹配名称/目录名时，不盲猜乱选
+      { displayName: 'Unknown Suite', installLocation: installAmbiguousDir },
+      // DisplayIcon 与 UninstallString 指向同一文件，识别为卸载器并拦截
+      { displayName: 'Custom App', displayIcon: customUninstExe, uninstallString: `"${customUninstExe}" /S` },
+      // 系统组件、补丁、运行库、安装器全部拦截
+      { displayName: 'System Hidden', displayIcon: weixinExe, systemComponent: true },
+      { displayName: 'Patch KB500001', displayIcon: weixinExe, releaseType: 'Security Update' },
+      { displayName: 'Microsoft Visual C++ 2022 Redistributable', displayIcon: weixinExe },
+      { displayName: 'PowerToys Setup', displayIcon: 'C:\\Users\\a\\AppData\\Local\\Package Cache\\{1}\\PowerToysUserSetup-0.97.0-x64.exe,0' }
+    ]
+  })
+
+  assert.deepEqual(
+    apps.map(item => ({ name: item.display_name, fileName: item.name, path: item.path })),
+    [
+      { name: 'Visual Studio Code', fileName: 'Visual Studio Code.lnk', path: codeStartLnk },
+      { name: 'BCompare', fileName: 'BCompare.lnk', path: greenDesktopLnk },
+      { name: 'Calculator', fileName: 'Calculator', path: 'shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App' },
+      { name: '微信', fileName: 'Weixin.exe', path: weixinExe },
+      { name: 'LocalSend 1.17.0', fileName: 'localsend.exe', path: localsendExe }
+    ]
+  )
+
+  // 注册表拉取器抛错时应优雅降级，不影响开始菜单与桌面结果
+  const degraded = await scanStartMenuApplications([startMenuDir], {
+    includeDesktopApps: true,
+    desktopDirs: [desktopDir],
+    includeRegistryApps: true,
+    readShortcutTarget: async (lnkPath) => targets.get(lnkPath) ?? null,
+    fileExists: (targetPath) => existingVirtualPaths.has(targetPath),
+    listRegistryApps: async () => {
+      throw new Error('registry unavailable')
+    }
+  })
+  assert.deepEqual(degraded.map(item => item.display_name), ['Visual Studio Code', 'BCompare'])
 })

@@ -1145,4 +1145,61 @@ describe('useCommandSearch 统一搜索内核与 Frecency 排序测试套件', (
       window.__ztoolsLauncher = previousLauncher
     }
   })
+
+  it('17. [注册表 .exe 应用别名] 剥离 .exe 后缀生成 altNames，使英文进程名与中文显示名均能精确命中首位', async () => {
+    const previousLauncher = window.__ztoolsLauncher
+    window.__ztoolsLauncher = {
+      searchFiles: vi.fn().mockImplementation(async (_query, _limit, opts) => {
+        if (opts?.scope === 'applications') {
+          return {
+            success: true,
+            data: {
+              scope: 'applications',
+              files: [
+                {
+                  kind: 'application',
+                  display_name: '微信输入法',
+                  name: '微信输入法.lnk',
+                  path: 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\微信输入法.lnk',
+                  is_dir: false,
+                  size: 1024,
+                  mtime: 100
+                },
+                {
+                  kind: 'application',
+                  display_name: '微信',
+                  name: 'Weixin.exe',
+                  path: 'D:\\Program Files\\Tencent\\Weixin\\Weixin.exe',
+                  is_dir: false,
+                  size: 2048,
+                  mtime: 200
+                }
+              ]
+            }
+          }
+        }
+        return { success: true, data: { scope: 'files', files: [] } }
+      }),
+      getPanelData: vi.fn().mockResolvedValue({ success: true, data: { items: [], pinnedEntries: [] } })
+    }
+
+    const scope = effectScope()
+    try {
+      const state = scope.run(() => useCommandSearch({ enableFileSearch: true }))
+      await Promise.resolve()
+      await Promise.resolve()
+      await new Promise((r) => setTimeout(r, 20))
+
+      state.search('微信')
+      expect(state.topItems.value[0]?.name).toBe('微信')
+      expect(state.topItems.value[0]?.altNames).toEqual(['Weixin'])
+
+      state.search('weixin')
+      expect(state.topItems.value[0]?.name).toBe('微信')
+      expect(state.topItems.value[0]?.path).toBe('D:\\Program Files\\Tencent\\Weixin\\Weixin.exe')
+    } finally {
+      scope.stop()
+      window.__ztoolsLauncher = previousLauncher
+    }
+  })
 })

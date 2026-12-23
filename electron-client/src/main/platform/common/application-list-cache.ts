@@ -1,12 +1,18 @@
 import fs from 'node:fs'
 import type { FileRecord } from '../../services/sidecar-manager.js'
 
+export interface ApplicationListWatchDir {
+  readonly dir: string
+  /** 是否递归监听子目录；未指定时回退到 options.recursiveWatch */
+  readonly recursive?: boolean
+}
+
 export interface ApplicationListCacheOptions {
   /** 完整扫描一次程序列表 */
   build: () => Promise<FileRecord[]>
   ttlMs: number
   /** 这些目录有变化（安装、卸载程序）时提前刷新；目录不存在或无法监听时只靠过期时间 */
-  watchDirs?: () => readonly string[]
+  watchDirs?: () => readonly (string | ApplicationListWatchDir)[]
   recursiveWatch?: boolean
   /** 目录变化后等这么久再重扫，合并安装过程中的连续变化 */
   refreshDelayMs?: number
@@ -72,9 +78,13 @@ export function createApplicationListCache(options: ApplicationListCacheOptions)
   const ensureWatchers = (): void => {
     if (watchers || !options.watchDirs) return
     watchers = []
-    for (const dir of options.watchDirs()) {
+    for (const entry of options.watchDirs()) {
+      const dir = typeof entry === 'string' ? entry : entry.dir
+      const recursive = typeof entry === 'string'
+        ? options.recursiveWatch === true
+        : (entry.recursive ?? options.recursiveWatch === true)
       try {
-        const watcher = fs.watch(dir, { persistent: false, recursive: options.recursiveWatch === true }, invalidate)
+        const watcher = fs.watch(dir, { persistent: false, recursive }, invalidate)
         watcher.on('error', () => watcher.close())
         watchers.push(watcher)
       } catch {

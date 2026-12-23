@@ -445,7 +445,10 @@ test('treats OS registration refusal as a conflict and restores the old shortcut
 
   await assert.rejects(
     service.register(flatTrigger({ config: { key: 'Ctrl+Alt+B' } }) as never, mainCaller),
-    (error) => error instanceof ZToolsError && error.code === errorCodes.triggerConflict
+    (error) =>
+      error instanceof ZToolsError &&
+      error.code === errorCodes.triggerConflict &&
+      /占用|already in use/i.test(error.message)
   )
   assert.equal(shortcuts.callbacks.has('ctrl+alt+a'), true)
   assert.equal(shortcuts.callbacks.has('ctrl+alt+b'), false)
@@ -1017,6 +1020,10 @@ test('normalizedAccelerator 与黑名单规则正确区分 macOS ⌘/⌃ 与跨�
   assert.ok(getGlobalHotkeyBlacklistReason('Cmd+Space', 'darwin'))
   assert.ok(getGlobalHotkeyBlacklistReason('Alt+F4', 'win32'))
   assert.ok(getGlobalHotkeyBlacklistReason('Ctrl+Shift+Escape', 'win32'))
+  assert.ok(getGlobalHotkeyBlacklistReason('F12', 'win32'))
+  assert.equal(getGlobalHotkeyBlacklistReason('Ctrl+F12', 'win32'), null)
+  assert.equal(getGlobalHotkeyBlacklistReason('Alt+F12', 'win32'), null)
+  assert.equal(getGlobalHotkeyBlacklistReason('F12', 'darwin'), null)
   assert.equal(getGlobalHotkeyBlacklistReason('Ctrl+Shift+Z', 'darwin'), null)
 
   const macService = new TriggerService({
@@ -1034,6 +1041,7 @@ test('normalizedAccelerator 与黑名单规则正确区分 macOS ⌘/⌃ 与跨�
       (error) => error instanceof ZToolsError && error.code === errorCodes.invalidRequest
     )
   }
+  await macService.register(flatTrigger({ id: 'mac_f12_allowed', config: { key: 'F12' } }) as never, mainCaller)
   await macService.stop()
 
   const winService = new TriggerService({
@@ -1045,12 +1053,13 @@ test('normalizedAccelerator 与黑名单规则正确区分 macOS ⌘/⌃ 与跨�
     openPlugin: async () => undefined,
     platform: 'win32'
   })
-  for (const blocked of ['Alt+F4', 'Alt+Tab', 'Ctrl+Shift+Escape', 'Ctrl+C', 'A', 'Space']) {
+  for (const blocked of ['Alt+F4', 'Alt+Tab', 'Ctrl+Shift+Escape', 'Ctrl+C', 'F12', 'A', 'Space']) {
     await assert.rejects(
       winService.register(flatTrigger({ id: `blk_${blocked}`, config: { key: blocked } }) as never, mainCaller),
       (error) => error instanceof ZToolsError && error.code === errorCodes.invalidRequest
     )
   }
+  await winService.register(flatTrigger({ id: 'win_ctrl_f12_allowed', config: { key: 'Ctrl+F12' } }) as never, mainCaller)
   await winService.stop()
 })
 

@@ -715,7 +715,14 @@
         "listSeparator": "、",
         "saveFailed": "全局唤醒快捷键保存失败",
         "registerFailed": "快捷键注册失败: {reason}",
-        "syncFailed": "设置已保存，但全局唤醒快捷键同步失败：{reason}",
+        "syncFailed": "全局唤醒快捷键修改失败：{reason}",
+        "reasonDetailFormat": "{reason}：{detail}",
+        "registerFailedKeptWithDetail": "{detail}，已保留原快捷键。{hint}",
+        "registerFailedKept": "新快捷键注册失败，已保留原快捷键。{hint}",
+        "registerFailedWithDetail": "{detail}。{hint}",
+        "registerFailedNoPrevious": "新快捷键注册失败。{hint}",
+        "registerFailedHint": "请更换其他组合键。",
+        "registerFailedHintWithDoubleTap": "请更换其他组合键，或尝试双击 Alt。",
         "rollbackFailedSuffix": "；恢复原快捷键也失败，请重新设置",
         "saved": "全局唤醒快捷键已保存",
         "disabled": "已关闭全局唤醒快捷键",
@@ -723,7 +730,7 @@
         "reasons": {
           "trigger_unavailable": "快捷键服务暂不可用",
           "trigger_list_failed": "读取已有快捷键失败",
-          "trigger_register_failed": "新快捷键注册失败，已尝试恢复原注册",
+          "trigger_register_failed": "新快捷键注册失败，已保留原快捷键",
           "trigger_unregister_failed": "注销快捷键失败",
           "default": "快捷键服务返回失败"
         }

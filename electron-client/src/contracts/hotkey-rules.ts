@@ -226,7 +226,7 @@ export function normalizedAccelerator(
   return [...ordered, mainKey].join('+')
 }
 
-// Windows 全局热键禁区（规范化格式）
+// Windows 全局热键禁区（规范化格式；裸 f12 被 Windows 调试器内核永久保留，RegisterHotKey 恒拒绝）
 const WINDOWS_BLACKLISTED_HOTKEYS = new Set<string>([
   'ctrl+c',
   'ctrl+v',
@@ -237,7 +237,8 @@ const WINDOWS_BLACKLISTED_HOTKEYS = new Set<string>([
   'ctrl+s',
   'alt+f4',
   'alt+tab',
-  'ctrl+shift+escape'
+  'ctrl+shift+escape',
+  'f12'
 ])
 
 // macOS 全局热键禁区（规范化格式：⌘ 对应 meta）

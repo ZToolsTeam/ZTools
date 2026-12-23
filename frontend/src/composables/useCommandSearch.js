@@ -998,7 +998,7 @@ function toFileItem(f) {
   const isApplication = f.kind === 'application'
   const name = f.display_name || f.name
   const rawStem = isApplication
-    ? String(f.name || '').replace(/\.(app|lnk)$/i, '')
+    ? String(f.name || '').replace(/\.(app|lnk|exe)$/i, '')
     : f.is_dir ? '' : String(f.name || '').replace(/\.[^.\s]{1,16}$/, '')
   const parentPath = f.path.replace(/[\\/][^\\/]+$/, '')
   return {

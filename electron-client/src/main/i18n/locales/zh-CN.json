@@ -52,7 +52,7 @@
   "trigger.owner.globalWake": "全局唤醒",
   "trigger.owner.systemShortcut": "系统快捷键",
   "trigger.owner.plugin": "插件 {pluginId}",
-  "trigger.conflict.osRejected": "操作系统拒绝注册该快捷键",
+  "trigger.conflict.osRejected": "该快捷键可能已被系统或其他程序占用，无法注册",
   "trigger.conflict.occupiedByOtherApp": "快捷键无效或已被其他程序占用",
   "trigger.conflict.mouseSingleActive": "鼠标触发器同时只能启用 1 组，当前已被「{owner}」占用",
   "trigger.conflict.hotkeyOccupied": "快捷键 {accelerator} 已被「{owner}」占用，请换一个组合键",

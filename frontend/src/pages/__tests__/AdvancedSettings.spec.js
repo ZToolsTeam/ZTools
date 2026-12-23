@@ -739,7 +739,7 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
       expect(wrapper.find('.hotkey-item .hotkey-recorder').text()).toContain('Ctrl')
       expect(wrapper.find('[data-testid="wake-hotkey-inactive-hint"]').exists()).toBe(true)
 
-      // 3. 录制新热键注册失败时，必须回滚界面与 hotkey.global 配置为旧键 Ctrl+Space
+      // 3. 录制新热键注册失败时，必须回滚界面与 hotkey.global 配置为旧键 Ctrl+Space，且文案准确无误导
       const recorder = wrapper.find('.hotkey-item .hotkey-recorder')
       const hiddenInput = wrapper.find('.hotkey-item input.hotkey-hidden-input')
       await recorder.trigger('click')
@@ -748,7 +748,12 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
       await flushPromises()
       expect(api.setHotkey).toHaveBeenCalledWith('Ctrl+Alt+L')
       expect(api.setHotkey).toHaveBeenLastCalledWith('Ctrl+Space')
-      expect(mocks.error).toHaveBeenCalled()
+      expect(mocks.error).toHaveBeenCalledTimes(1)
+      const firstErrorText = mocks.error.mock.calls[0][0]
+      expect(firstErrorText).toContain('全局唤醒快捷键修改失败')
+      expect(firstErrorText).not.toContain('设置已保存')
+      expect(firstErrorText).toContain('已保留原快捷键')
+      expect(firstErrorText).toContain('请更换其他组合键')
       expect(wrapper.find('[data-testid="wake-hotkey-inactive-hint"]').exists()).toBe(true)
 
       // 4. 再次录制有效热键注册成功后，清除未生效警告提示
@@ -760,6 +765,96 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
       expect(wrapper.find('[data-testid="wake-hotkey-inactive-hint"]').exists()).toBe(false)
 
       wrapper.unmount()
+    })
+
+    it('全局唤醒快捷键注册被系统占用时：按双按能力、有无原键、回滚失败与 en-US 精准展示无矛盾提示', async () => {
+      const checkConflictMock = vi.fn().mockResolvedValue({ data: { hasConflict: false, conflicts: [] } })
+
+      // 场景 A：Windows 支持双击修饰键、原快捷键恢复成功 → 引导尝试双击 Alt
+      api.getHotkey.mockResolvedValue('Alt+Space')
+      window.ztools = {
+        sys: {
+          getInfo: vi.fn().mockResolvedValue({
+            platform: 'windows',
+            supportsDoubleModifierHotkeys: true,
+            supportsMouseTriggers: false
+          }),
+          reloadHotkeys: vi.fn().mockResolvedValue(true)
+        },
+        trigger: {
+          list: vi.fn().mockResolvedValue([
+            {
+              id: 'global_wake_hotkey',
+              pluginId: 'system',
+              type: 'hotkey',
+              enabled: true,
+              effectiveEnabled: true,
+              config: { key: 'Alt+Space' },
+              action: { mode: 'builtin', target: 'toggle_main_window', params: {} }
+            }
+          ]),
+          register: vi.fn()
+            .mockResolvedValueOnce({ success: false, error: '该快捷键可能已被系统或其他程序占用，无法注册' })
+            .mockResolvedValueOnce({ success: true, data: { triggerId: 'global_wake_hotkey' } }),
+          unregister: vi.fn().mockResolvedValue({ success: true }),
+          checkConflict: checkConflictMock
+        }
+      }
+
+      const wrapperA = mountPage({ attachTo: document.body })
+      await flushPromises()
+      await switchTab(wrapperA, '快捷键')
+      await wrapperA.find('.hotkey-item .hotkey-recorder').trigger('click')
+      await flushPromises()
+      await wrapperA.find('.hotkey-item input.hotkey-hidden-input').trigger('keydown', { key: 'q', code: 'KeyQ', altKey: true })
+      await flushPromises()
+      expect(mocks.error).toHaveBeenLastCalledWith(
+        '全局唤醒快捷键修改失败：该快捷键可能已被系统或其他程序占用，无法注册，已保留原快捷键。请更换其他组合键，或尝试双击 Alt。'
+      )
+      wrapperA.unmount()
+
+      // 场景 B：恢复原快捷键也失败（rollbackFailed=true）→ 不误报「已保留原快捷键」
+      mocks.error.mockClear()
+      window.ztools.trigger.register = vi.fn()
+        .mockResolvedValueOnce({ success: false, error: '该快捷键可能已被系统或其他程序占用，无法注册' })
+        .mockResolvedValueOnce({ success: false, error: '恢复失败' })
+
+      const wrapperB = mountPage({ attachTo: document.body })
+      await flushPromises()
+      await switchTab(wrapperB, '快捷键')
+      await wrapperB.find('.hotkey-item .hotkey-recorder').trigger('click')
+      await flushPromises()
+      await wrapperB.find('.hotkey-item input.hotkey-hidden-input').trigger('keydown', { key: 'q', code: 'KeyQ', altKey: true })
+      await flushPromises()
+      const rollbackFailText = mocks.error.mock.calls[0][0]
+      expect(rollbackFailText).toContain('恢复原快捷键也失败')
+      expect(rollbackFailText).not.toContain('已保留原快捷键')
+      wrapperB.unmount()
+
+      // 场景 C：原本已关闭全局唤醒（无原快捷键）时注册失败，且切换 en-US 无中文标点混入
+      mocks.error.mockClear()
+      setI18nLocale('en-US')
+      api.getHotkey.mockResolvedValue('')
+      window.ztools.trigger.list = vi.fn().mockResolvedValue([])
+      window.ztools.trigger.register = vi.fn().mockResolvedValue({
+        success: false,
+        error: 'This shortcut may already be in use by the system or another app and cannot be registered'
+      })
+
+      const wrapperC = mountPage({ attachTo: document.body })
+      await flushPromises()
+      await switchTab(wrapperC, 'Shortcuts')
+      await wrapperC.find('.hotkey-item .hotkey-recorder').trigger('click')
+      await flushPromises()
+      await wrapperC.find('.hotkey-item input.hotkey-hidden-input').trigger('keydown', { key: 'q', code: 'KeyQ', altKey: true })
+      await flushPromises()
+      const enErrorText = mocks.error.mock.calls[0][0]
+      expect(enErrorText).toBe(
+        'Failed to update global wake hotkey: This shortcut may already be in use by the system or another app and cannot be registered. Please try another key combination or Double Alt.'
+      )
+      expect(enErrorText).not.toContain('previous hotkey was kept')
+      expect(enErrorText).not.toMatch(/[：。；]/)
+      wrapperC.unmount()
     })
 
     it('[性能与生命周期] 挂载时只调用一次 trigger.list() 供三方复用，失活期间忽略 ztools-settings-changed 与查询参数变化', async () => {

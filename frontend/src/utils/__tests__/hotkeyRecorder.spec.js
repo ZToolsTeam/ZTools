@@ -381,13 +381,14 @@ describe('getHotkeyHostCapabilities', () => {
       ).status
     ).toBe('invalid')
 
-    // Windows 关键系统热键黑名单拦截
+    // Windows 关键系统热键黑名单拦截（含 Windows 调试器内核永久保留的裸 F12）
     for (const [key, extra] of [
       ['c', { ctrlKey: true }],
       ['v', { ctrlKey: true }],
       ['F4', { altKey: true }],
       ['Tab', { altKey: true }],
-      ['Escape', { ctrlKey: true, shiftKey: true }]
+      ['Escape', { ctrlKey: true, shiftKey: true }],
+      ['F12', { code: 'F12' }]
     ]) {
       const blocked = parseSupportedHotkeyEvent(
         createEvent({ key, ...extra }),
@@ -396,6 +397,14 @@ describe('getHotkeyHostCapabilities', () => {
       expect(blocked.status).toBe('invalid')
       expect(blocked.text).toContain('系统')
     }
+
+    // 裸 F12 在 macOS 下不被 Windows 禁区误拦，Windows 下 Ctrl+F12 / Alt+F12 仍允许
+    expect(
+      parseSupportedHotkeyEvent(createEvent({ key: 'F12', code: 'F12' }), { platform: 'macos' })
+    ).toEqual({ status: 'valid', hotkey: 'F12', text: 'F12' })
+    expect(
+      parseSupportedHotkeyEvent(createEvent({ key: 'F12', code: 'F12', altKey: true }), { platform: 'windows' })
+    ).toEqual({ status: 'valid', hotkey: 'Alt+F12', text: 'Alt+F12' })
 
     // macOS 关键系统热键黑名单拦截
     for (const [key, extra] of [

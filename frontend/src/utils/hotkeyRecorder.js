@@ -191,7 +191,7 @@ function canonicalizeHotkeyForCompare(hotkey, platform = 'windows') {
   return [...orderedMods, mainKey].join('+')
 }
 
-// 系统核心保留快捷键黑名单（与宿主 contracts/hotkey-rules.ts 保持一致）
+// 系统核心保留快捷键黑名单（与宿主 contracts/hotkey-rules.ts 保持一致；裸 f12 被 Windows 调试器内核永久保留）
 const WINDOWS_BLACKLISTED_HOTKEYS = new Set([
   'ctrl+c',
   'ctrl+v',
@@ -202,7 +202,8 @@ const WINDOWS_BLACKLISTED_HOTKEYS = new Set([
   'ctrl+s',
   'alt+f4',
   'alt+tab',
-  'ctrl+shift+escape'
+  'ctrl+shift+escape',
+  'f12'
 ])
 
 const MACOS_BLACKLISTED_HOTKEYS = new Set([
@@ -602,28 +603,26 @@ export const parseSupportedHotkeyEvent = (event, options = {}) => {
 
   const mainKey = getMainKey(event, platform, allowShellKeys)
   const checkMainKey = allowShellKeys ? isSupportedShellMainKey : isSupportedMainKey
-  if (modifiers.length > 0) {
-    const candidateSpecialKey =
-      event.key === 'Tab' || event.code === 'Tab'
-        ? 'Tab'
-        : event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape'
-          ? 'Escape'
-          : /^[0-9]$/.test(String(event.key || ''))
-            ? String(event.key)
-            : checkMainKey(mainKey)
-              ? normalizeMainKey(mainKey)
-              : ''
-    if (candidateSpecialKey) {
-      const blacklistReason = getSystemHotkeyBlacklistReason(
-        [...modifiers, candidateSpecialKey].join('+'),
-        platform
-      )
-      if (blacklistReason) {
-        resetHotkeyRecorderState()
-        return {
-          status: 'invalid',
-          text: blacklistReason
-        }
+  const candidateSpecialKey =
+    event.key === 'Tab' || event.code === 'Tab'
+      ? 'Tab'
+      : event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape'
+        ? 'Escape'
+        : /^[0-9]$/.test(String(event.key || ''))
+          ? String(event.key)
+          : checkMainKey(mainKey)
+            ? normalizeMainKey(mainKey)
+            : ''
+  // 组合键及允许单按的功能键（如 Windows 内核保留的裸 F12）均须经系统黑名单前置拦截
+  if (candidateSpecialKey && (modifiers.length > 0 || isSupportedFunctionKey(candidateSpecialKey))) {
+    const candidateCombo =
+      modifiers.length > 0 ? [...modifiers, candidateSpecialKey].join('+') : candidateSpecialKey
+    const blacklistReason = getSystemHotkeyBlacklistReason(candidateCombo, platform)
+    if (blacklistReason) {
+      resetHotkeyRecorderState()
+      return {
+        status: 'invalid',
+        text: blacklistReason
       }
     }
   }

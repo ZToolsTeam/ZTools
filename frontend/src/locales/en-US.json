@@ -715,7 +715,14 @@
         "listSeparator": ", ",
         "saveFailed": "Failed to save global wake hotkey",
         "registerFailed": "Failed to register hotkey: {reason}",
-        "syncFailed": "Setting saved, but hotkey sync failed: {reason}",
+        "syncFailed": "Failed to update global wake hotkey: {reason}",
+        "reasonDetailFormat": "{reason}: {detail}",
+        "registerFailedKeptWithDetail": "{detail}. Your previous hotkey was kept. {hint}",
+        "registerFailedKept": "Could not register the new hotkey; your previous hotkey was kept. {hint}",
+        "registerFailedWithDetail": "{detail}. {hint}",
+        "registerFailedNoPrevious": "Could not register the new hotkey. {hint}",
+        "registerFailedHint": "Please try another key combination.",
+        "registerFailedHintWithDoubleTap": "Please try another key combination or Double Alt.",
         "rollbackFailedSuffix": "; rollback also failed, please reconfigure",
         "saved": "Global wake hotkey saved",
         "disabled": "Global wake hotkey disabled",
@@ -723,7 +730,7 @@
         "reasons": {
           "trigger_unavailable": "Hotkey service is temporarily unavailable",
           "trigger_list_failed": "Failed to read existing hotkeys",
-          "trigger_register_failed": "Failed to register new hotkey; attempted to restore previous one",
+          "trigger_register_failed": "Could not register the new hotkey; your previous hotkey was kept",
           "trigger_unregister_failed": "Failed to unregister hotkey",
           "default": "Hotkey service returned an error"
         }
