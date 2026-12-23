@@ -682,8 +682,10 @@ function writeRuntimeTargetManifest(fsApi, appBundlePath, versions) {
     throw new Error('macOS runtime target manifest path is outside the verified application bundle')
   }
 
+  // 必须保留属主写权限：Squirrel/ShipIt 安装更新时要清除隔离属性，0444 会让 removexattr 失败。
+  const manifestFileMode = 0o644
   fsApi.writeFileSync(path.join(canonicalResourcesPath, 'ztools-bundle-versions.json'), `${JSON.stringify({ schemaVersion: 1, ...versions }, null, 2)}\n`, {
-    encoding: 'utf8', flag: 'wx', mode: 0o444
+    encoding: 'utf8', flag: 'wx', mode: manifestFileMode
   })
   const manifest = {
     manifestVersion: RUNTIME_TARGET_MANIFEST_VERSION,
@@ -696,7 +698,7 @@ function writeRuntimeTargetManifest(fsApi, appBundlePath, versions) {
   fsApi.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, {
     encoding: 'utf8',
     flag: 'wx',
-    mode: 0o444
+    mode: manifestFileMode
   })
   return manifestPath
 }

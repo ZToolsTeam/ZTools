@@ -2,6 +2,7 @@ import { NETWORK_HELPER_EXECUTABLE } from '../../scripts/macos-network-bundle.mj
 import assert from 'node:assert/strict'
 import { createPackage, createPackageWithOptions, statFile, uncache } from '@electron/asar'
 import { createWindowsPackagerOptions } from '../../scripts/windows-package-contract.mjs'
+import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -566,7 +567,7 @@ test('rejects a pre-existing staging directory before building or invoking Packa
   assert.equal(packageCalled, false)
 })
 
-test('writes the versioned read-only runtime target marker only after the final architecture audit', async () => {
+test('writes the versioned runtime target marker only after the final architecture audit', async () => {
   const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-macos-stage-test-'))
   seedIcon(temporaryRoot)
   const expectedPackagePath = path.join(
@@ -637,13 +638,39 @@ test('writes the versioned read-only runtime target marker only after the final 
     assert.equal(fs.existsSync(path.join(resourcesPath, 'en.lproj', 'InfoPlist.strings')), true)
     assert.equal(fs.existsSync(path.join(resourcesPath, 'zh-Hans.lproj', 'InfoPlist.strings')), true)
     assert.equal(result.nativeHostMode, 'disabled')
+    const versionsPath = path.join(resourcesPath, 'ztools-bundle-versions.json')
     if (process.platform !== 'win32') {
-      assert.equal(fs.statSync(result.runtimeTargetManifestPath).mode & 0o222, 0)
+      for (const markerPath of [result.runtimeTargetManifestPath, versionsPath]) {
+        const mode = fs.statSync(markerPath).mode
+        assert.equal(mode & 0o200, 0o200, `${path.basename(markerPath)} 必须保留属主写权限，否则 ShipIt 无法清除隔离属性`)
+        assert.equal(mode & 0o111, 0, `${path.basename(markerPath)} 不应带可执行位`)
+        execFileSync('/usr/bin/xattr', ['-w', 'com.apple.quarantine', '0081;0;ZTools;', markerPath])
+        execFileSync('/usr/bin/xattr', ['-d', 'com.apple.quarantine', markerPath])
+      }
     }
   } finally {
     if (process.platform === 'win32' && fs.existsSync(manifestPath)) fs.chmodSync(manifestPath, 0o666)
     const versionsPath = path.join(resourcesPath, 'ztools-bundle-versions.json')
     if (process.platform === 'win32' && fs.existsSync(versionsPath)) fs.chmodSync(versionsPath, 0o666)
+    fs.rmSync(temporaryRoot, { recursive: true, force: true })
+  }
+})
+
+test('rejects quarantine removal on a 0444 marker the way ShipIt failed during macOS updates', { skip: process.platform === 'win32' }, () => {
+  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-macos-marker-mode-'))
+  const markerPath = path.join(temporaryRoot, 'ztools-bundle-versions.json')
+  try {
+    fs.writeFileSync(markerPath, '{}\n', { encoding: 'utf8', mode: 0o444 })
+    fs.chmodSync(markerPath, 0o444)
+    assert.throws(
+      () => execFileSync('/usr/bin/xattr', ['-w', 'com.apple.quarantine', '0081;0;ZTools;', markerPath], { stdio: 'pipe' }),
+      (error) => {
+        const detail = `${error.stderr ?? ''}${error.message ?? ''}`
+        return /Permission denied|Operation not permitted|Read-only/i.test(detail)
+      }
+    )
+  } finally {
+    if (fs.existsSync(markerPath)) fs.chmodSync(markerPath, 0o666)
     fs.rmSync(temporaryRoot, { recursive: true, force: true })
   }
 })
