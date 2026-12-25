@@ -91,10 +91,10 @@ describe('ThemeSchemeRegistry 可扩展 UI 方案注册中心', () => {
     const hcLight = resolveAntdThemeTokens('high-contrast', false, 'ember')
     const hcDark = resolveAntdThemeTokens('high-contrast', true, 'ember')
 
-    expect(solidLight.colorPrimary).toBe('#f0582a')
-    expect(hcLight.colorPrimary).toBe('#e34c1c')
+    expect(solidLight.colorPrimary).toBe('#d84006')
+    expect(hcLight.colorPrimary).toBe('#d84006')
     expect(hcLight.colorBgBase).toBe('#f1ece6')
-    expect(hcDark.colorPrimary).toBe('#ff5d2a')
+    expect(hcDark.colorPrimary).toBe('#d84006')
     expect(hcDark.colorBgBase).toBe('#141210')
 
     const solidSurface = resolveSurfacePalette('solid', false, 'ember')

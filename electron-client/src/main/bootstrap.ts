@@ -1464,6 +1464,11 @@ if (!app.requestSingleInstanceLock()) {
       },
       onChanged: () => {
         router?.publishSuperPanelChanged()
+      },
+      onPinRemoved: (pinKey) => {
+        void router?.unregisterTriggersByPinKey(pinKey).catch((error: unknown) => {
+          console.warn('取消固定时清理关联快捷键失败:', error instanceof Error ? error.message : String(error))
+        })
       }
     })
     const initialWakeRaw = await createdServices.config
@@ -1490,6 +1495,17 @@ if (!app.requestSingleInstanceLock()) {
         await mainWindow.loadURL('ztools://web/index.html')
       },
       toggleMainWindow,
+      openPinnedCustom: async (pinKey) => {
+        if (!superPanel) {
+          throw new Error(t('superPanel.error.serviceUnavailable'))
+        }
+        const itemType = pinKey.startsWith('system-tool:') ? 'system_tool' : 'pinned'
+        const res = await superPanel.openPanelItem(pinKey, itemType, undefined, 'open')
+        if (!res || res.success !== true) {
+          throw new Error(t('trigger.error.actionFailed'))
+        }
+      },
+      resolvePinnedCustomLabel: (pinKey) => superPanel?.getPinnedEntryLabel(pinKey) ?? null,
       launcherWindow: {
         isLauncherWebContents: (webContentsId) => launcher?.webContentsId === webContentsId,
         isVisible: () => Boolean(launcher?.isVisible()),
@@ -1614,6 +1630,9 @@ if (!app.requestSingleInstanceLock()) {
             : Promise.resolve({ success: false, error: t('superPanel.error.serviceUnavailable') }),
           reorderPins: (order) => superPanel
             ? superPanel.reorderPins(order)
+            : Promise.resolve({ success: false, error: t('superPanel.error.serviceUnavailable') }),
+          pinLocalPaths: (paths) => superPanel
+            ? superPanel.pinLocalPaths(paths)
             : Promise.resolve({ success: false, error: t('superPanel.error.serviceUnavailable') }),
           openItem: (id, itemType, query, action) => superPanel
             ? superPanel.openPanelItem(id, itemType, query, action)

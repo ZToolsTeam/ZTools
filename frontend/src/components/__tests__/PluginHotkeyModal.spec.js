@@ -73,6 +73,29 @@ describe('PluginHotkeyModal', () => {
     expect(wrapper.find('.hotkey-keys').text()).toBe('CtrlB')
   })
 
+  it('[竞态] 数据还没读完就被关掉（用户已离开设置页）时不再弹出来；之后重新打开正常', async () => {
+    let resolveList
+    window.ztools.trigger.list.mockReturnValueOnce(new Promise((resolve) => { resolveList = resolve }))
+      .mockResolvedValue([createLaunchTrigger('t', 'Ctrl+A')])
+    const wrapper = mount(PluginHotkeyModal, {
+      global: {
+        plugins: [pinia],
+        stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="modal-stub"><slot /></div>' }, AInputSearch: true }
+      }
+    })
+    const opening = wrapper.vm.show({ pluginId: 'demo' })
+    await flushPromises()
+    wrapper.vm.hide()
+    resolveList([])
+    await opening
+    await flushPromises()
+    expect(wrapper.find('.modal-stub').exists()).toBe(false)
+
+    await wrapper.vm.show({ pluginId: 'demo' })
+    await flushPromises()
+    expect(wrapper.find('.modal-stub').exists()).toBe(true)
+  })
+
   it('单条已有快捷键修改时复用 triggerId 执行原子原地更新，不产生多余 unregister 调用', async () => {
     window.ztools.trigger.list.mockResolvedValue([
       createLaunchTrigger('existing-trigger', 'Ctrl+A')

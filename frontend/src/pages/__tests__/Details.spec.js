@@ -693,5 +693,356 @@ describe('Details Page', () => {
       }
     })
   })
-})
 
+  describe('从设置页改完快捷键回来', () => {
+    const bindingOf = (key) => [{ type: 'hotkey', action: { mode: 'window' }, config: { key } }]
+    const listTriggers = () => window.ztools.trigger.list
+    const hotkeyText = () => wrapper.get('[data-test="hotkey"]').text()
+
+    const mountInKeepAlive = async () => {
+      wrapper = mount({
+        template: '<router-view v-slot="{ Component }"><keep-alive><component :is="Component" /></keep-alive></router-view>'
+      }, {
+        global: {
+          plugins: [router],
+          stubs: {
+            PluginDetailHeader: { props: ['hotkeyText'], template: '<div data-test="hotkey">{{ hotkeyText }}</div>' },
+            PluginScreenshots: true,
+            PluginDescription: true
+          }
+        }
+      })
+      await flushPromises()
+    }
+    const visitSettingsAndReturn = async () => {
+      await router.push('/advanced-settings')
+      await flushPromises()
+      await router.push('/details/plugin-1')
+      await flushPromises()
+    }
+
+    it('首次进入只查一次；回来时显示新的组合键，清除后不再显示，页面不重新加载', async () => {
+      listTriggers().mockResolvedValue(bindingOf('Alt+1'))
+      await mountInKeepAlive()
+      expect(listTriggers()).toHaveBeenCalledTimes(1)
+      expect(hotkeyText()).toBe('Alt+1')
+
+      listTriggers().mockResolvedValue(bindingOf('Alt+2'))
+      await visitSettingsAndReturn()
+      expect(hotkeyText()).toBe('Alt+2')
+
+      listTriggers().mockResolvedValue([])
+      await visitSettingsAndReturn()
+      expect(hotkeyText()).toBe('')
+      expect(apiMocks.getPluginDetails).toHaveBeenCalledTimes(1)
+    })
+
+    it('内置插件还没出现在安装列表里时，首次进入同样显示已绑定的快捷键', async () => {
+      listTriggers().mockResolvedValue(bindingOf('Alt+3'))
+      await router.push('/details/calculator')
+      expect(usePluginsStore().installedSet.has('calculator')).toBe(false)
+      await mountInKeepAlive()
+      expect(listTriggers()).toHaveBeenCalledExactlyOnceWith('calculator')
+      expect(hotkeyText()).toBe('Alt+3')
+    })
+
+    it('[故障] 重查失败时保留原来的显示，不报错', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      listTriggers().mockResolvedValue(bindingOf('Alt+1'))
+      await mountInKeepAlive()
+      listTriggers().mockRejectedValue(new Error('IPC 断开'))
+      await visitSettingsAndReturn()
+      expect(hotkeyText()).toBe('Alt+1')
+      expect(toastSpies.toastError).not.toHaveBeenCalled()
+      warnSpy.mockRestore()
+    })
+
+    it('[竞态] 回来后马上打开另一个插件，前一个插件晚到的结果作废；没装过的插件不查', async () => {
+      await mountInKeepAlive()
+      let resolveLate
+      listTriggers().mockImplementation(() => new Promise((resolve) => { resolveLate = resolve }))
+      await visitSettingsAndReturn()
+      await router.push('/details/plugin-2')
+      await flushPromises()
+      resolveLate(bindingOf('Alt+1'))
+      await flushPromises()
+      expect(hotkeyText()).toBe('')
+
+      listTriggers().mockClear()
+      await router.push('/advanced-settings')
+      await flushPromises()
+      await router.push('/details/plugin-2')
+      await flushPromises()
+      expect(listTriggers()).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('目录里已有内容时先显示，请求返回后再更新', () => {
+    const createDeferred = () => {
+      let resolve
+      let reject
+      const promise = new Promise((res, rej) => {
+        resolve = res
+        reject = rej
+      })
+      return { promise, resolve, reject }
+    }
+    const headerStub = {
+      props: ['plugin', 'hasUpdate', 'hotkeyText', 'isRevoked', 'isFavorite', 'isInstalled'],
+      template: '<div data-test="header">{{ plugin.name }}|{{ plugin.version }}</div>'
+    }
+    const catalogEntry = (overrides = {}) => ({
+      pluginId: 'plugin-1', name: '目录内容', version: '1.0.0', downloadUrl: 'https://cdn.example.com/plugin-1.zip', screenshots: [], ...overrides
+    })
+    const mountDetails = (options = {}) => {
+      wrapper = mount(Details, {
+        global: { plugins: [router], stubs: { PluginDetailHeader: headerStub, PluginScreenshots: true, PluginDescription: true } },
+        ...options
+      })
+      return wrapper
+    }
+    const headerText = () => {
+      const header = wrapper.find('[data-test="header"]')
+      return header.exists() ? header.text() : ''
+    }
+    const headerProps = () => wrapper.getComponent('[data-test="header"]').props()
+    const hasSkeleton = () => wrapper.find('.skeleton-container').exists()
+    const errorText = () => (wrapper.find('.error-container').exists() ? wrapper.get('.error-message').text() : '')
+
+    let catalog
+    let detail
+    let warnSpy
+
+    beforeEach(() => {
+      catalog = { 'plugin-1': catalogEntry() }
+      detail = createDeferred()
+      pluginsStore.getCatalogEntry = vi.fn((pid) => catalog[pid] || null)
+      pluginsStore.ensureLocalCatalog = vi.fn().mockResolvedValue()
+      apiMocks.getPluginDetails.mockReset().mockReturnValue(detail.promise)
+      warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    })
+
+    afterEach(() => {
+      delete globalThis.__ZTOOLS_PLATFORM_OVERRIDE__
+      warnSpy.mockRestore()
+    })
+
+    it('首帧就显示目录内容，不闪骨架；请求照常发出，返回后换成新内容', async () => {
+      mountDetails()
+      expect(hasSkeleton()).toBe(false)
+      expect(headerText()).toBe('目录内容|1.0.0')
+      expect(apiMocks.getPluginDetails).toHaveBeenCalledExactlyOnceWith('plugin-1')
+      expect(headerProps().hasUpdate).toBe(true)
+
+      detail.resolve(catalogEntry({ name: '最新内容', version: '1.2.0' }))
+      await flushPromises()
+      expect(headerText()).toBe('最新内容|1.2.0')
+    })
+
+    it.each([
+      ['网络中断', new Error('Failed to fetch')],
+      ['目录超时', Object.assign(new Error('插件目录请求超时'), { code: 'PLUGIN_CATALOG_UNAVAILABLE' })]
+    ])('[故障] %s时保留已显示的内容，不出错误页也不弹提示', async (_name, failure) => {
+      mountDetails()
+      detail.reject(failure)
+      await flushPromises()
+      expect(headerText()).toBe('目录内容|1.0.0')
+      expect(errorText()).toBe('')
+      expect(toastSpies.toastError).not.toHaveBeenCalled()
+    })
+
+    it('[故障] 目录不可用、接口改用已安装插件的清单作答时，不拿它覆盖目录内容；没有目录内容时照常显示', async () => {
+      const localManifest = { id: 'plugin-1', pluginId: 'plugin-1', name: '本地清单', version: '0.9.0' }
+      mountDetails()
+      detail.resolve(localManifest)
+      await flushPromises()
+      expect(headerText()).toBe('目录内容|1.0.0')
+
+      wrapper.unmount()
+      catalog = {}
+      mountDetails()
+      await flushPromises()
+      expect(headerText()).toBe('本地清单|0.9.0')
+    })
+
+    it('最新目录里已经没有这个插件、但本机还装着时，换成本机清单的内容，不再显示旧目录里的版本和介绍', async () => {
+      mountDetails()
+      expect(headerText()).toBe('目录内容|1.0.0')
+      detail.resolve({ id: 'plugin-1', pluginId: 'plugin-1', name: '本地清单', version: '0.9.0', notInCatalog: true })
+      await flushPromises()
+      expect(headerText()).toBe('本地清单|0.9.0')
+      expect(errorText()).toBe('')
+      expect(warnSpy).not.toHaveBeenCalled()
+    })
+
+    it('目录明确没有这个插件时不保留旧内容，显示错误页', async () => {
+      mountDetails()
+      detail.reject(Object.assign(new Error('插件市场未收录该插件'), { code: 'PLUGIN_NOT_IN_CATALOG' }))
+      await flushPromises()
+      expect(headerText()).toBe('')
+      expect(errorText()).toContain('未收录')
+      expect(toastSpies.toastError).toHaveBeenCalledOnce()
+    })
+
+    it('最新目录把插件标为已下架（没有下载地址）时更新为下架状态', async () => {
+      mountDetails()
+      expect(headerProps().isRevoked).toBe(false)
+      detail.resolve(catalogEntry({ downloadUrl: '', revoked: true, revokedReason: '有安全问题' }))
+      await flushPromises()
+      expect(headerProps().isRevoked).toBe(true)
+    })
+
+    it('当前系统不支持的插件不预览；预览后最新目录改为不支持时换成错误页', async () => {
+      globalThis.__ZTOOLS_PLATFORM_OVERRIDE__ = 'darwin'
+      const windowsOnly = catalogEntry({ platforms: ['windows'] })
+      catalog = { 'plugin-1': windowsOnly, 'plugin-2': catalogEntry({ pluginId: 'plugin-2', name: '插件二' }) }
+      mountDetails()
+      await flushPromises()
+      expect(hasSkeleton()).toBe(true)
+      detail.resolve(windowsOnly)
+      await flushPromises()
+      expect(errorText()).toBe(t('details.platformUnsupported'))
+
+      const second = createDeferred()
+      apiMocks.getPluginDetails.mockReturnValue(second.promise)
+      await router.push('/details/plugin-2')
+      await flushPromises()
+      expect(headerText()).toBe('插件二|1.0.0')
+      second.resolve(catalogEntry({ pluginId: 'plugin-2', name: '插件二', platforms: ['windows'] }))
+      await flushPromises()
+      expect(errorText()).toBe(t('details.platformUnsupported'))
+    })
+
+    it.each(['返回', '失败'])('[竞态] 中途切换插件：前一个插件的详情晚%s，以及晚到的更新检查和快捷键都作废', async (outcome) => {
+      const second = createDeferred()
+      const firstUpdate = createDeferred()
+      const firstHotkeys = createDeferred()
+      catalog['plugin-2'] = catalogEntry({ pluginId: 'plugin-2', name: '插件二', version: '2.0.0' })
+      apiMocks.getPluginDetails.mockImplementation((pid) => (pid === 'plugin-1' ? detail.promise : second.promise))
+      apiMocks.checkPluginUpdate.mockImplementation((pid) => (pid === 'plugin-1' ? firstUpdate.promise : Promise.resolve({ hasUpdate: false })))
+      window.ztools.trigger.list.mockImplementation((pid) => (pid === 'plugin-1' ? firstHotkeys.promise : Promise.resolve([])))
+      pluginsStore.updateMap = {}
+      pluginsStore.installedSet = new Set(['plugin-1', 'plugin-2'])
+      pluginsStore.installedPlugins = [{ pluginId: 'plugin-1', version: '1.0.0' }, { pluginId: 'plugin-2', version: '2.0.0' }]
+      mountDetails()
+      await flushPromises()
+      expect(headerText()).toBe('目录内容|1.0.0')
+
+      await router.push('/details/plugin-2')
+      await flushPromises()
+      if (outcome === '返回') detail.resolve(catalogEntry({ name: '晚到的内容' }))
+      else detail.reject(Object.assign(new Error('插件市场未收录该插件'), { code: 'PLUGIN_NOT_IN_CATALOG' }))
+      firstUpdate.resolve({ hasUpdate: true, version: '9.9.9' })
+      firstHotkeys.resolve([{ type: 'hotkey', action: { mode: 'window' }, config: { key: 'Ctrl+1' } }])
+      await flushPromises()
+      expect(headerText()).toBe('插件二|2.0.0')
+      expect(headerProps()).toMatchObject({ hasUpdate: false, hotkeyText: '' })
+      expect(toastSpies.toastError).not.toHaveBeenCalled()
+
+      second.resolve(catalogEntry({ pluginId: 'plugin-2', name: '插件二', version: '2.1.0' }))
+      await flushPromises()
+      expect(headerText()).toBe('插件二|2.1.0')
+    })
+
+    it('[竞态] 检查更新期间插件被卸载，晚到的结果不再显示更新', async () => {
+      const update = createDeferred()
+      apiMocks.checkPluginUpdate.mockReturnValue(update.promise)
+      pluginsStore.updateMap = {}
+      mountDetails()
+      await flushPromises()
+      pluginsStore.onUninstallComplete({ pluginId: 'plugin-1' })
+      update.resolve({ hasUpdate: true, version: '2.0.0' })
+      await flushPromises()
+      expect(headerProps()).toMatchObject({ isInstalled: false, hasUpdate: false })
+    })
+
+    it('冷启动直接进入详情页时先读本地快照显示，不等远程', async () => {
+      catalog = {}
+      pluginsStore.ensureLocalCatalog.mockImplementation(async () => {
+        catalog = { 'plugin-1': catalogEntry({ name: '快照内容' }) }
+      })
+      mountDetails()
+      expect(hasSkeleton()).toBe(true)
+      await flushPromises()
+      expect(headerText()).toBe('快照内容|1.0.0')
+    })
+
+    it('[故障] 断网时请求先失败、本地快照后读完，仍显示快照内容；快照也读不到才显示错误，重试可恢复', async () => {
+      const snapshot = createDeferred()
+      catalog = {}
+      pluginsStore.ensureLocalCatalog.mockReturnValueOnce(snapshot.promise)
+      apiMocks.getPluginDetails.mockReset().mockRejectedValue(new Error('离线'))
+      mountDetails()
+      await flushPromises()
+      expect(hasSkeleton()).toBe(true)
+      catalog = { 'plugin-1': catalogEntry({ name: '快照内容' }) }
+      snapshot.resolve()
+      await flushPromises()
+      expect(headerText()).toBe('快照内容|1.0.0')
+      expect(toastSpies.toastError).not.toHaveBeenCalled()
+
+      wrapper.unmount()
+      catalog = {}
+      pluginsStore.ensureLocalCatalog.mockRejectedValueOnce(new Error('磁盘读取失败'))
+      mountDetails()
+      await flushPromises()
+      expect(errorText()).toBe('离线')
+      expect(toastSpies.toastError).toHaveBeenCalledOnce()
+
+      apiMocks.getPluginDetails.mockReset().mockResolvedValue(catalogEntry({ name: '恢复后的内容' }))
+      await wrapper.get('.retry-btn').trigger('click')
+      await flushPromises()
+      expect(headerText()).toBe('恢复后的内容|1.0.0')
+      expect(errorText()).toBe('')
+    })
+
+    it('还不知道是否已安装时先等本地安装列表，免得主按钮从「安装」跳成「打开」', async () => {
+      const installed = createDeferred()
+      pluginsStore.installedSet = new Set()
+      pluginsStore.fetchInstalledPlugins = vi.fn(() => installed.promise)
+      mountDetails()
+      await flushPromises()
+      expect(hasSkeleton()).toBe(true)
+      expect(apiMocks.getPluginDetails).toHaveBeenCalledOnce()
+
+      pluginsStore.installedSet = new Set(['plugin-1'])
+      installed.resolve()
+      await flushPromises()
+      expect(headerText()).toBe('目录内容|1.0.0')
+      expect(headerProps().isInstalled).toBe(true)
+    })
+
+    it('[竞态] 收藏请求返回前换到另一个插件，新插件的收藏状态不受影响', async () => {
+      const saved = createDeferred()
+      catalog['plugin-2'] = catalogEntry({ pluginId: 'plugin-2', name: '插件二' })
+      pluginsStore.favorites = new Set()
+      pluginsStore.toggleFavorite = vi.fn(async (pid) => {
+        await saved.promise
+        pluginsStore.favorites = new Set([pid])
+      })
+      mountDetails()
+      const toggling = wrapper.vm.toggleFavorite()
+      await router.push('/details/plugin-2')
+      saved.resolve()
+      await toggling
+      await flushPromises()
+      expect(headerText()).toBe('插件二|1.0.0')
+      expect(headerProps().isFavorite).toBe(false)
+
+      await router.push('/details/plugin-1')
+      await flushPromises()
+      expect(headerProps().isFavorite).toBe(true)
+    })
+
+    it('骨架沿用「插件详情」卡片的外框，只占头部、介绍和截图的位置，不再有不存在的统计行', async () => {
+      catalog = {}
+      mountDetails()
+      await flushPromises()
+      const skeleton = wrapper.get('.skeleton-container')
+      expect(skeleton.classes()).toEqual(expect.arrayContaining(['detail-card', 'detail-overview']))
+      expect(skeleton.attributes('aria-hidden')).toBe('true')
+      expect(skeleton.find('.skeleton-stats').exists()).toBe(false)
+      expect(skeleton.element.children).toHaveLength(3)
+    })
+  })
+})

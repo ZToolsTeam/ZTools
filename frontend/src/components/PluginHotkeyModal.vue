@@ -133,8 +133,11 @@ const getPluginIcon = (target) => {
 const getTargetTypeName = () => t('hotkey.launchModal.targetPlugin')
 // ========== 弹窗生命周期 ==========
 
+let showRequestId = 0
+
 /** 显示弹窗；每次都从触发器注册表读取最新数据，支持按传入 pluginId 自动填充搜索并高亮定位目标行。 */
 const show = async (options = {}) => {
+  const requestId = ++showRequestId
   const targetPluginId =
     typeof options === 'string'
       ? options.trim()
@@ -147,6 +150,8 @@ const show = async (options = {}) => {
   highlightedTargetId.value = ''
   recordingPluginId.value = null
   await loadTriggers()
+  // 数据还没读完就关闭或离开了设置页，不能再弹出来盖住别的页面
+  if (requestId !== showRequestId) return
   if (targetPluginId) {
     const lowerTarget = targetPluginId.toLowerCase()
     const matchedTarget = launchTargets.value.find(
@@ -168,6 +173,7 @@ const show = async (options = {}) => {
 
 /** 隐藏弹窗 */
 const hide = () => {
+  showRequestId += 1
   cancelRecording(false)
   highlightedTargetId.value = ''
   visible.value = false
@@ -586,8 +592,9 @@ defineExpose({ show, hide, updateMap, configuredCount })
   display: flex;
   flex-direction: column;
   gap: 4px;
-  /* 底部留白，滚到底时最后一行不贴着弹窗圆角被裁断 */
-  padding-bottom: 12px;
+  box-sizing: border-box;
+  /* 四周留白，避免首行/贴边高亮描边与焦点环被滚动容器裁切，底部防贴圆角裁断 */
+  padding: 4px 6px 12px;
 }
 
 .empty-tip {

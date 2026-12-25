@@ -1105,7 +1105,24 @@ if (isMainFrame && window.location?.protocol === 'ztools:' && window.location?.h
     reorderPins: (order: readonly string[]) =>
       ipcRenderer.invoke('ztools:launcher_call', 'reorder_pins', { order }),
     openPanelItem: (id: string, itemType: string, query?: string, action?: 'open' | 'reveal') =>
-      ipcRenderer.invoke('ztools:launcher_call', 'open_panel_item', { id, itemType, query, action })
+      ipcRenderer.invoke('ztools:launcher_call', 'open_panel_item', { id, itemType, query, action }),
+    resizeHeight: (height: number) =>
+      ipcRenderer.invoke('ztools:launcher_call', 'resize_height', { height }),
+    pickAndPinFiles: (options?: { mode?: 'file' | 'directory' | 'any' }) =>
+      ipcRenderer.invoke(
+        'ztools:launcher_call',
+        'pick_and_pin_files',
+        options && typeof options === 'object' ? { mode: options.mode } : {}
+      ),
+    pinDroppedFiles: (paths: readonly string[]) =>
+      ipcRenderer.invoke('ztools:launcher_call', 'pin_dropped_files', { paths }),
+    getPathForFile: (file: File) => {
+      try {
+        return file && typeof file === 'object' ? String(webUtils.getPathForFile(file) || '') : ''
+      } catch {
+        return ''
+      }
+    }
   }))
 }
 

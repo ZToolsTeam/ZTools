@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import { RcSquircle } from '@/components/base'
+import { isValidImageDataUrl } from '@/composables/useCommandSearch'
 import { resolveItemGlyph, resolveKeywordGlyph } from '@/utils/brandIcons'
 import { getLocalizedPluginName, getLocalizedPluginDescription } from '@/utils/pluginI18n'
 import { useAppI18n } from '@/i18n'
@@ -14,6 +15,9 @@ const props = defineProps({
   /** 名称的高亮片段（搜索内核排序时已算好命中区间） */
   parts: { type: Array, default: () => [] }
 })
+
+// 显式声明并在根节点转发：父组件每次渲染都会产生新的监听函数，不声明的话按一次方向键整列行都要跟着更新
+const emit = defineEmits(['click', 'mousedown', 'mousemove'])
 
 const displayTitle = computed(() =>
   getLocalizedPluginName(props.item) || props.item.name || props.item.title || ''
@@ -33,7 +37,7 @@ function isImageIcon(icon) {
   if (typeof icon !== 'string' || !icon) return false
   if (/^(https?:|ztools:)/i.test(icon)) return true
   if (/^data:image\/svg\+xml;utf8,.+/i.test(icon)) return true
-  return /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon|svg\+xml);base64,[A-Za-z0-9+/]{4,}={0,2}$/i.test(icon)
+  return isValidImageDataUrl(icon)
 }
 
 /** 判断条目是否应直出原生系统图标（已安装应用、系统工具、普通 .exe / .lnk 文件） */
@@ -44,13 +48,22 @@ function usesNativeIcon(item) {
     (item?.type === 'file' && !item?.isDir && /\.(exe|lnk)$/i.test(String(item?.fileName || item?.name || item?.path || '')))
   )
 }
+
+const showsNativeIcon = computed(() => usesNativeIcon(props.item) && isImageIcon(props.item.icon) && !iconFailed.value)
+const squircleSrc = computed(() => (!usesNativeIcon(props.item) && isImageIcon(props.item.icon) ? props.item.icon : ''))
 </script>
 
 <template>
-  <div class="launcher-row" :class="{ 'is-active': active }">
+  <div
+    class="launcher-row"
+    :class="{ 'is-active': active }"
+    @click="emit('click', $event)"
+    @mousedown="emit('mousedown', $event)"
+    @mousemove="emit('mousemove', $event)"
+  >
     <span class="launcher-marker" aria-hidden="true"></span>
     <img
-      v-if="usesNativeIcon(item) && isImageIcon(item.icon) && !iconFailed"
+      v-if="showsNativeIcon"
       :src="item.icon"
       class="launcher-app-icon"
       alt=""
@@ -61,7 +74,7 @@ function usesNativeIcon(item) {
       :plugin-id="item.pluginId || item.id || ''"
       :glyph="resolveItemGlyph(item)"
       :fallback-glyph="resolveKeywordGlyph(item.name || item.title)"
-      :src="!usesNativeIcon(item) && isImageIcon(item.icon) ? item.icon : ''"
+      :src="squircleSrc"
       :size="28"
     />
     <div class="launcher-row-text">
@@ -103,6 +116,12 @@ function usesNativeIcon(item) {
   background: var(--rc-state-selected-bg);
   border-color: var(--rc-state-selected-border);
   box-shadow: var(--rc-state-selected-shadow);
+}
+
+/* 最弱一档文字只保证在静止底色上看得清；悬停、选中时底色变深，整行提一档（其他列表行同样处理） */
+.launcher-row:hover,
+.launcher-row.is-active {
+  --rc-text-faint: var(--rc-text-muted);
 }
 
 .launcher-marker {

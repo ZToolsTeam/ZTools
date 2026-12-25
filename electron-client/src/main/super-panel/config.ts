@@ -37,7 +37,7 @@ function isNonEmptyBoundedText(value: unknown, maxLength: number): value is stri
   return typeof value === 'string' && value.length > 0 && value.length <= maxLength && !value.includes('\0')
 }
 
-function isAbsoluteForPlatform(targetPath: string, platform: NodeJS.Platform): boolean {
+export function isAbsoluteForPlatform(targetPath: string, platform: NodeJS.Platform): boolean {
   return platform === 'win32'
     ? path.win32.isAbsolute(targetPath)
     : path.posix.isAbsolute(targetPath)

@@ -146,24 +146,24 @@ function buildAntdTokens(surface, overrides) {
 export const HIGH_CONTRAST_ANTD_TOKENS = Object.freeze({
   ember: {
     light: buildAntdTokens(HIGH_CONTRAST_SURFACE_PALETTES.ember.light, {
-      colorPrimary: '#e34c1c',
+      colorPrimary: '#d84006',
       colorLink: '#be3a10',
       colorTextLightSolid: '#ffffff',
       colorBgElevated: '#fffdfb',
       colorTextBase: '#1c1714',
-      colorSuccess: '#047857',
-      colorWarning: '#c2410c',
-      colorError: '#dc2626',
+      colorSuccess: '#065f46',
+      colorWarning: '#9a3412',
+      colorError: '#b42318',
       colorInfo: '#1d4ed8'
     }),
     dark: buildAntdTokens(HIGH_CONTRAST_SURFACE_PALETTES.ember.dark, {
-      colorPrimary: '#ff5d2a',
+      colorPrimary: '#d84006',
       colorLink: '#ff9a73',
       colorTextLightSolid: '#ffffff',
       colorTextBase: '#f8f5f1',
       colorSuccess: '#22c55e',
       colorWarning: '#f59e0b',
-      colorError: '#ff5763',
+      colorError: '#ff858e',
       colorInfo: '#38bdf8'
     })
   },
@@ -174,9 +174,9 @@ export const HIGH_CONTRAST_ANTD_TOKENS = Object.freeze({
       colorTextLightSolid: '#ffffff',
       colorBgElevated: '#fcfdff',
       colorTextBase: '#0d1829',
-      colorSuccess: '#047857',
-      colorWarning: '#c2410c',
-      colorError: '#dc2626',
+      colorSuccess: '#065f46',
+      colorWarning: '#9a3412',
+      colorError: '#b42318',
       colorInfo: '#1d4ed8'
     }),
     dark: buildAntdTokens(HIGH_CONTRAST_SURFACE_PALETTES.glacier.dark, {
@@ -186,7 +186,7 @@ export const HIGH_CONTRAST_ANTD_TOKENS = Object.freeze({
       colorTextBase: '#f3f7fc',
       colorSuccess: '#22c55e',
       colorWarning: '#f59e0b',
-      colorError: '#ff5763',
+      colorError: '#ff858e',
       colorInfo: '#38bdf8'
     })
   },
@@ -197,19 +197,19 @@ export const HIGH_CONTRAST_ANTD_TOKENS = Object.freeze({
       colorTextLightSolid: '#ffffff',
       colorBgElevated: '#fcfffd',
       colorTextBase: '#0c1f18',
-      colorSuccess: '#047857',
-      colorWarning: '#c2410c',
-      colorError: '#dc2626',
+      colorSuccess: '#065f46',
+      colorWarning: '#9a3412',
+      colorError: '#b42318',
       colorInfo: '#0284c7'
     }),
     dark: buildAntdTokens(HIGH_CONTRAST_SURFACE_PALETTES.jade.dark, {
-      colorPrimary: '#059669',
+      colorPrimary: '#09875f',
       colorLink: '#34d399',
       colorTextLightSolid: '#ffffff',
       colorTextBase: '#f1faf6',
       colorSuccess: '#22c55e',
       colorWarning: '#f59e0b',
-      colorError: '#ff5763',
+      colorError: '#ff858e',
       colorInfo: '#38bdf8'
     })
   },
@@ -220,9 +220,9 @@ export const HIGH_CONTRAST_ANTD_TOKENS = Object.freeze({
       colorTextLightSolid: '#ffffff',
       colorBgElevated: '#fdfcff',
       colorTextBase: '#161029',
-      colorSuccess: '#047857',
-      colorWarning: '#c2410c',
-      colorError: '#dc2626',
+      colorSuccess: '#065f46',
+      colorWarning: '#9a3412',
+      colorError: '#b42318',
       colorInfo: '#2563eb'
     }),
     dark: buildAntdTokens(HIGH_CONTRAST_SURFACE_PALETTES.iris.dark, {
@@ -232,7 +232,7 @@ export const HIGH_CONTRAST_ANTD_TOKENS = Object.freeze({
       colorTextBase: '#f5f2fc',
       colorSuccess: '#22c55e',
       colorWarning: '#f59e0b',
-      colorError: '#ff5763',
+      colorError: '#ff858e',
       colorInfo: '#38bdf8'
     })
   },
@@ -243,9 +243,9 @@ export const HIGH_CONTRAST_ANTD_TOKENS = Object.freeze({
       colorTextLightSolid: '#ffffff',
       colorBgElevated: '#fffcfd',
       colorTextBase: '#211017',
-      colorSuccess: '#047857',
-      colorWarning: '#c2410c',
-      colorError: '#dc2626',
+      colorSuccess: '#065f46',
+      colorWarning: '#9a3412',
+      colorError: '#b42318',
       colorInfo: '#2563eb'
     }),
     dark: buildAntdTokens(HIGH_CONTRAST_SURFACE_PALETTES.crimson.dark, {
@@ -255,30 +255,30 @@ export const HIGH_CONTRAST_ANTD_TOKENS = Object.freeze({
       colorTextBase: '#faf2f5',
       colorSuccess: '#22c55e',
       colorWarning: '#f59e0b',
-      colorError: '#ff5763',
+      colorError: '#ff858e',
       colorInfo: '#38bdf8'
     })
   },
   mono: {
     light: buildAntdTokens(HIGH_CONTRAST_SURFACE_PALETTES.mono.light, {
-      colorPrimary: '#09090b',
+      colorPrimary: '#18181b',
       colorLink: '#09090b',
       colorTextLightSolid: '#ffffff',
       colorBgElevated: '#ffffff',
       colorTextBase: '#09090b',
-      colorSuccess: '#047857',
-      colorWarning: '#c2410c',
-      colorError: '#dc2626',
+      colorSuccess: '#065f46',
+      colorWarning: '#9a3412',
+      colorError: '#b42318',
       colorInfo: '#1d4ed8'
     }),
     dark: buildAntdTokens(HIGH_CONTRAST_SURFACE_PALETTES.mono.dark, {
-      colorPrimary: '#f8fafc',
+      colorPrimary: '#e4e4e7',
       colorLink: '#ffffff',
       colorTextLightSolid: '#09090b',
       colorTextBase: '#f8fafc',
       colorSuccess: '#22c55e',
       colorWarning: '#f59e0b',
-      colorError: '#ff5763',
+      colorError: '#ff858e',
       colorInfo: '#38bdf8'
     })
   }

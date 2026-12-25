@@ -119,6 +119,19 @@ describe('showInAppConfirm 插件确认框', () => {
     window.removeEventListener('keydown', pageHandler)
   })
 
+  it('[破坏性] 按住 Esc 不放时，自动重复的按键不会把刚弹出的确认框关掉', async () => {
+    const pageHandler = vi.fn()
+    window.addEventListener('keydown', pageHandler)
+    const pending = showInAppConfirm({ title: '清空' })
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', repeat: true }))
+    await Promise.resolve()
+    expect(destroy).not.toHaveBeenCalled()
+    expect(pageHandler).not.toHaveBeenCalled()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await expect(pending).resolves.toBe(false)
+    window.removeEventListener('keydown', pageHandler)
+  })
+
   it('[破坏性] 插件页面卸载时关闭所有未处理的确认框，按取消处理', async () => {
     const primary = vi.fn()
     const a = showInAppConfirm({ title: 'a', primaryAction: { onAction: primary } })

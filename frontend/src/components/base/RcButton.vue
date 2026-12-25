@@ -27,7 +27,7 @@ const sizeClasses = computed(() => {
     case 'xs':
       return 'h-6 px-2 text-[length:var(--rc-fs-caption)] leading-4 gap-1 rounded-[var(--rc-radius-sm)]'
     case 'md':
-      return 'h-9 px-3.5 text-[length:var(--rc-fs-emph)] leading-5 gap-2 rounded-[var(--rc-radius-md)] font-medium'
+      return 'h-8 px-3.5 text-[length:var(--rc-fs-emph)] leading-5 gap-2 rounded-[var(--rc-radius-md)] font-medium'
     case 'sm':
     default:
       return 'h-7 px-2.5 text-[length:var(--rc-fs-small)] leading-4 gap-1.5 rounded-[var(--rc-radius-sm)] font-medium'
@@ -68,7 +68,7 @@ const handleClick = (e) => {
 <template>
   <button
     type="button"
-    class="rc-btn inline-flex items-center justify-center select-none border transition-all duration-150 cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+    class="rc-btn inline-flex items-center justify-center select-none border transition-all duration-150 cursor-pointer disabled:cursor-not-allowed disabled:opacity-[var(--rc-disabled-opacity)]"
     :class="[sizeClasses, variantClasses]"
     :disabled="disabled || loading"
     @click="handleClick"
@@ -87,6 +87,8 @@ const handleClick = (e) => {
   color: var(--rc-btn-primary-text);
   border-color: var(--rc-btn-primary-border);
   box-shadow: var(--rc-btn-primary-shadow);
+  /* 亮色下焦点环与实心填充同色，留出间隙才看得出来 */
+  outline-offset: 2px;
 }
 
 .rc-btn-primary:hover:not(:disabled) {
@@ -147,11 +149,5 @@ const handleClick = (e) => {
 /* 轻微按压反馈 */
 .rc-btn:active:not(:disabled) {
   transform: translateY(0.5px);
-}
-
-/* 键盘聚焦可见 */
-.rc-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--rc-focus-ring);
 }
 </style>

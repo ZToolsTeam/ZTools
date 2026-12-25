@@ -83,4 +83,58 @@ describe('分类列表补上内置插件用到的分类', () => {
     expect(normalizePluginCategory([])).toBe('')
     expect(normalizePluginCategory(['', '   '], '办公效率')).toBe('办公效率')
   })
+
+  it('请求还没返回时已经有内置分类可用，目录返回后按目录内容更新', async () => {
+    let resolveRemote
+    apiMock.getCategories.mockImplementationOnce(() => new Promise((resolve) => { resolveRemote = resolve }))
+    const store = useCategoriesStore()
+    const pending = store.fetchCategories()
+
+    expect(store.loading).toBe(true)
+    expect(store.loaded).toBe(false)
+    expect(store.items.map((c) => c.id)).toEqual(mergeLocalCategories([]).map((c) => c.id))
+    expect(store.items.length).toBeGreaterThan(0)
+
+    resolveRemote([{ id: 'system', name: '系统工具', pluginsCount: 7 }])
+    await pending
+    expect(store.loading).toBe(false)
+    expect(store.loaded).toBe(true)
+    expect(store.items.find((c) => c.id === 'system').pluginsCount).toBe(7)
+  })
+
+  it('[故障] 已经拿到过的分类和数量，刷新失败后原样保留', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    apiMock.getCategories.mockResolvedValueOnce([{ id: 'system', name: '系统工具', pluginsCount: 7 }])
+    const store = useCategoriesStore()
+    await store.fetchCategories()
+    const before = store.items
+
+    apiMock.getCategories.mockRejectedValueOnce(new Error('目录超时'))
+    await store.fetchCategories(true)
+    expect(store.error).toBe('目录超时')
+    expect(store.items).toEqual(before)
+    expect(store.items.find((c) => c.id === 'system').pluginsCount).toBe(7)
+    warnSpy.mockRestore()
+  })
+
+  it('[故障] 目录失败时仍记为未加载并给出错误，重试成功后恢复；重试期间不清空已有分类', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    apiMock.getCategories.mockRejectedValueOnce(new Error('目录超时'))
+    const store = useCategoriesStore()
+    await store.fetchCategories()
+    expect(store.loaded).toBe(false)
+    expect(store.error).toBe('目录超时')
+
+    let resolveRetry
+    apiMock.getCategories.mockImplementationOnce(() => new Promise((resolve) => { resolveRetry = resolve }))
+    const retry = store.fetchCategories(true)
+    expect(store.error).toBe(null)
+    expect(store.items.length).toBeGreaterThan(0)
+    resolveRetry(REMOTE)
+    await retry
+    expect(store.loaded).toBe(true)
+    expect(store.error).toBe(null)
+    expect(apiMock.getCategories).toHaveBeenCalledTimes(2)
+    warnSpy.mockRestore()
+  })
 })

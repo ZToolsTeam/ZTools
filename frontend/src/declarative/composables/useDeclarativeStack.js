@@ -54,7 +54,8 @@ export function showInAppConfirm(options = {}) {
       // 叠了多个确认框时只由最上面的处理（先注册的监听先执行，不是最上面就放行）
       if (openConfirms[openConfirms.length - 1] !== cancel) return;
       event.stopImmediatePropagation();
-      if (event.key === "Escape") {
+      // 按住 Esc 时系统会连续发送重复按键，不能把刚弹出的确认框又关掉
+      if (event.key === "Escape" && !event.repeat) {
         event.preventDefault();
         cancel();
       }

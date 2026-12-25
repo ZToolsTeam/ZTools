@@ -158,6 +158,8 @@
     "pluginUnsupportedPlatform": "该插件在当前系统上暂不可用",
     "loadDeclarativeFailed": "加载声明式扩展失败",
     "launchPluginFailed": "启动插件失败，请重试",
+    "commandRunning": "正在执行「{name}」…",
+    "commandStuck": "「{name}」过了 {minutes} 分钟还没有结束，不再等待，可以重新执行",
     "launchPluginFailedShort": "启动插件失败",
     "badges": {
       "math": "即时计算",
@@ -225,6 +227,52 @@
       "orderStale": "固定列表已变更，已同步最新顺序",
       "reorderFailed": "调整固定排序失败",
       "fileSearchUnavailable": "文件搜索暂不可用，请重试"
+    },
+    "actionSetHotkey": "设置快捷键",
+    "quickLaunch": {
+      "panelAria": "快捷启动三栏面板",
+      "sections": {
+        "custom": "自定义程序 / 文件 / 文件夹",
+        "plugins": "插件",
+        "actions": "极速动作"
+      },
+      "empty": {
+        "custom": "拖拽程序、文件或文件夹到这里，或点击右侧按钮添加",
+        "plugins": "暂未固定插件，点击右侧按钮挑选常用插件",
+        "actions": "暂未固定极速动作，点击右侧按钮挑选一键执行命令"
+      },
+      "emptyAction": {
+        "custom": "添加条目",
+        "plugins": "选择插件",
+        "actions": "选择动作"
+      },
+      "addTile": "添加",
+      "addHeader": "新增",
+      "scrollAllHint": "滚动查看全部",
+      "dragLockedHint": "不可跨栏拖入",
+      "dropHint": "松手添加到自定义快捷启动",
+      "footStatusCount": "已固定 {count} 项",
+      "footStatusEmpty": "输入搜索插件、命令与文件",
+      "customMenu": {
+        "addFile": "添加程序或文件",
+        "addFolder": "添加文件夹"
+      },
+      "picker": {
+        "pluginsTitle": "添加插件到快捷启动",
+        "actionsTitle": "添加极速动作到快捷启动",
+        "searchPlaceholder": "搜索未固定条目...",
+        "empty": "没有可添加的条目",
+        "emptySearch": "未找到匹配的条目",
+        "closeAria": "关闭选择浮层"
+      },
+      "feedback": {
+        "addedCount": "已添加 {count} 个快捷项",
+        "addedWithSkipped": "已添加 {added} 个，跳过 {skipped} 个",
+        "allSkipped": "所选条目已存在或不支持固定",
+        "addFailed": "添加快捷项失败",
+        "dropEmpty": "未识别到可固定的本地路径",
+        "bridgeUnavailable": "当前环境不支持添加本地文件"
+      }
     }
   },
   "search": {
@@ -289,6 +337,9 @@
     "actionViewDetails": "查看插件详情",
     "actionUninstallPlugin": "卸载插件",
     "uninstallSuccess": "插件已卸载",
+    "uninstallConfirmTitle": "卸载「{name}」？",
+    "catalogUnavailableTitle": "插件目录没有加载成功，当前只显示内置插件",
+    "catalogUnavailableDesc": "检查网络后重试，联网后会显示全部插件。",
     "uninstallFailed": "卸载失败: {reason}",
     "updateComplete": "插件更新完成",
     "installFailed": "安装失败: {reason}",
@@ -678,6 +729,7 @@
         "unavailable": "无法读取登录项状态",
         "devUnsupported": "开发版不支持开机启动，安装正式版后可用",
         "requiresApproval": "请在系统设置的登录项中允许 ZTools；系统批准前不会自动启动",
+        "disabledBySystem": "已在 Windows 启动项设置中被系统禁用，重新开启将恢复自动启动",
         "notFound": "系统未找到登录项，请重新设置并检查应用安装位置",
         "notRegistered": "未开启自启动",
         "requiresApprovalToast": "登录项等待系统批准",
@@ -783,6 +835,11 @@
       "pluginFeature": {
         "label": "功能快捷键",
         "desc": "为插件内置功能（如截图、文字识别）设置全局热键",
+        "configuredCount": "已配置 {count} 个快捷键"
+      },
+      "customQuickLaunch": {
+        "label": "自定义程序 / 文件 / 文件夹快捷键",
+        "desc": "为悬浮条已固定的自定义程序、文件、文件夹或系统工具设置全局直达热键",
         "configuredCount": "已配置 {count} 个快捷键"
       },
       "commonTitle": "常用快捷键",
@@ -972,6 +1029,12 @@
       "ok": "确定",
       "cancel": "取消"
     },
+    "discard": {
+      "title": "放弃未保存的内容？",
+      "message": "离开后，刚才输入的内容不会保留。",
+      "confirm": "放弃",
+      "cancel": "继续编辑"
+    },
     "colorPicker": {
       "inProgress": "屏幕取色正在进行，请先完成或按 Esc 取消",
       "unsupported": "当前客户端不支持交互式屏幕取色",
@@ -1100,6 +1163,34 @@
       "statusInactiveTitle": "快捷键被其他程序占用或暂不可用，当前未生效",
       "statusDisabled": "已禁用",
       "statusDisabledTitle": "该快捷键触发器已禁用"
+    },
+    "customQuickLaunchModal": {
+      "title": "自定义程序 / 文件 / 文件夹快捷键",
+      "searchPlaceholder": "搜索已固定程序、文件、文件夹或系统工具...",
+      "emptySearch": "未找到匹配的自定义快捷项",
+      "emptyList": "暂无已固定的自定义程序、文件或文件夹，请先在悬浮条第一栏添加",
+      "typeApp": "程序",
+      "typeFolder": "文件夹",
+      "typeFile": "文件",
+      "typeSystemTool": "系统工具",
+      "typeOrphan": "已移除",
+      "statusActive": "生效中",
+      "statusActiveTitle": "全局快捷键已注册并生效",
+      "statusInactive": "热键被占用",
+      "statusInactiveTitle": "快捷键被其他程序占用或暂不可用，当前未生效",
+      "statusDisabled": "已禁用",
+      "statusDisabledTitle": "该快捷键已暂停启用",
+      "statusUnavailable": "目标路径已失效",
+      "statusUnavailableTitle": "原目标文件、文件夹或系统工具已不存在，建议清空或重新添加",
+      "toggleEnableAria": "切换快捷键启用状态",
+      "toggleSuccess": "快捷键状态已更新",
+      "toggleFailed": "更新快捷键状态失败: {reason}",
+      "conflictTargets": "该快捷键与「{names}」冲突",
+      "cleanupPartialWarning": "新快捷键已启用，但部分历史快捷键未清理；可重试清除",
+      "setFailed": "快捷键设置失败: {reason}",
+      "setSuccess": "快捷键设置成功",
+      "clearSuccess": "快捷键已清除",
+      "clearFailed": "清除快捷键失败"
     }
   },
   "pluginCatalog": {

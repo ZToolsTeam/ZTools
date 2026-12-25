@@ -69,6 +69,28 @@ describe('PluginTile Component', () => {
     expect(favTop + favHeight).toBeLessThan(innerHeight - moreBottom - moreHeight)
   })
 
+  it('右侧没有常驻内容时不占位，简介能用到星标下方；有内容时照常留出右槽', () => {
+    // 名称仍给星标留出位置，简介所在的第二行不留
+    expect(readPxValue(extractCssBlock(tileSource, '.plugin-tile.has-favorite-action .tile-head'), 'padding-right')).toBe(22)
+    expect(extractCssBlock(tileSource, '.plugin-tile.has-favorite-action .tile-side.is-empty')).toContain('display: contents;')
+    // 「···」出现时（悬停或键盘聚焦）简介让位，不能被按钮切断
+    const moreBlock = extractCssBlock(tileSource, '.plugin-tile.has-favorite-action .tile-side .tile-more-btn')
+    const yieldBlock = extractCssBlock(tileSource, '.plugin-tile.has-favorite-action:has(.tile-side.is-empty .tile-more-btn:focus-visible) .tile-subline')
+    expect(readPxValue(yieldBlock, 'padding-right')).toBeGreaterThanOrEqual(readPxValue(moreBlock, 'width'))
+
+    const sideOf = (props) => mountTile({ plugin: basePlugin, showFavorite: true, ...props }).find('.tile-side')
+    for (const props of [{}, { revoked: true }, { revoked: true, hotkey: 'Alt+V' }]) {
+      const side = sideOf(props)
+      expect(side.classes()).toContain('is-empty')
+      expect(side.find('.tile-meta').exists()).toBe(false)
+      // 「···」始终可以用键盘聚焦到
+      expect(side.find('.tile-more-btn').exists()).toBe(true)
+    }
+    for (const props of [{ hotkey: 'Alt+V' }, { hotkey: 'DoubleCtrl' }, { installed: false }, { hasUpdate: true }]) {
+      expect(sideOf(props).classes()).not.toContain('is-empty')
+    }
+  })
+
   it('有可用更新且开启收藏时，同时展示更新、菜单与收藏按钮，且各自点击不误触发打开卡片', async () => {
     const wrapper = mountTile({
       plugin: basePlugin,

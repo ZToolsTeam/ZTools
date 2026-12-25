@@ -53,6 +53,11 @@ const doubleTapLabel = computed(() => {
   return match ? t('myPage.tile.doubleTap', { key: `${match[1][0].toUpperCase()}${match[1].slice(1).toLowerCase()}` }) : ''
 })
 
+// 右侧槽位有没有常驻内容：更新按钮、未安装标记、双击修饰键文字或键帽；悬停才出现的「···」不算
+const hasSideContent = computed(
+  () => canUpdate.value || (!badgeStatus.value && (!props.installed || Boolean(doubleTapLabel.value || props.hotkey)))
+)
+
 // 第二行副标题：未安装收藏项明确提示，已安装优先显示插件简介，缺失时回退分类名保持双行高度稳定
 const subtitle = computed(() => {
   if (!props.installed && !props.revoked) {
@@ -138,7 +143,7 @@ function onFavoriteClick(event) {
       </span>
     </span>
 
-    <span class="tile-side" :class="{ 'has-update-action': canUpdate }">
+    <span class="tile-side" :class="{ 'has-update-action': canUpdate, 'is-empty': !hasSideContent }">
       <RcButton
         v-if="canUpdate"
         class="tile-update-btn"
@@ -156,7 +161,7 @@ function onFavoriteClick(event) {
         {{ updating ? t('myPage.tile.updating') : t('common.update') }}
       </RcButton>
 
-      <span v-else-if="!badgeStatus" class="tile-meta">
+      <span v-else-if="hasSideContent" class="tile-meta">
         <span
           v-if="!installed"
           class="tile-uninstalled-badge"
@@ -253,16 +258,13 @@ function onFavoriteClick(event) {
   opacity: 1;
 }
 
-.plugin-tile:focus-visible {
-  outline: none;
-}
-
+/* 当前项（回车会打开它）用细环；真正的键盘焦点由全局焦点环加粗一档 */
 .plugin-tile.is-focused,
 .plugin-tile.is-focused:hover {
-  outline: none;
   border-color: var(--rc-state-selected-border);
   background: var(--rc-state-selected-bg);
-  box-shadow: var(--rc-focus-ring);
+  box-shadow: var(--rc-current-ring);
+  --rc-text-faint: var(--rc-text-muted);
 }
 
 .plugin-tile.is-revoked {
@@ -441,8 +443,6 @@ function onFavoriteClick(event) {
 }
 
 .tile-more-btn:focus-visible {
-  outline: none;
-  border-color: var(--rc-accent);
   color: var(--rc-text-primary);
 }
 
@@ -454,6 +454,17 @@ function onFavoriteClick(event) {
 .plugin-tile.has-favorite-action .tile-side {
   position: static;
   margin-right: 22px;
+}
+
+/* 右槽没有常驻内容时不参与排版，简介可以用到星标下方 */
+.plugin-tile.has-favorite-action .tile-side.is-empty {
+  display: contents;
+}
+
+/* 「···」出现时简介让出它的宽度，省略号停在按钮左侧而不是被按钮切断 */
+.plugin-tile.has-favorite-action:hover:has(.tile-side.is-empty) .tile-subline,
+.plugin-tile.has-favorite-action:has(.tile-side.is-empty .tile-more-btn:focus-visible) .tile-subline {
+  padding-right: 22px;
 }
 
 .plugin-tile.has-favorite-action .tile-side .tile-more-btn {
@@ -508,10 +519,5 @@ function onFavoriteClick(event) {
 
 .tile-fav-btn.is-active:hover {
   color: var(--rc-warning);
-}
-
-.tile-fav-btn:focus-visible {
-  outline: none;
-  border-color: var(--rc-accent);
 }
 </style>

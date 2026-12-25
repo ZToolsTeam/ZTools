@@ -138,6 +138,11 @@ const onGroupKeydown = (event) => {
   color: var(--rc-text-primary);
 }
 
+.seg-btn:hover .seg-hint,
+.seg-btn.active .seg-hint {
+  color: var(--rc-text-muted);
+}
+
 .seg-btn.active,
 .seg-btn.active:hover {
   background: var(--rc-state-selected-bg);
@@ -145,11 +150,6 @@ const onGroupKeydown = (event) => {
   color: var(--rc-state-selected-text);
   box-shadow: var(--rc-state-selected-shadow);
   font-weight: 600;
-}
-
-.seg-btn:focus-visible {
-  outline: 2px solid var(--rc-accent);
-  outline-offset: 1px;
 }
 
 /* 粗体占位：按粗体宽度撑开标签，选中加粗时不改变按钮宽度 */

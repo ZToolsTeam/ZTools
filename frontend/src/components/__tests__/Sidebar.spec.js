@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
 
@@ -186,6 +186,121 @@ describe('Sidebar.vue 侧边栏高亮与导航测试', () => {
     await sysCat.trigger('click')
     expect(mockPush).toHaveBeenCalledWith({ ...ROUTES.LIST, params: { category: 'system' } })
     expect(sysCat.classes()).toContain('active')
+  })
+
+  describe('分类加载状态', () => {
+    const categoryArea = (wrapper) => wrapper.find('.sidebar-category-list')
+    const skeletonRows = (wrapper) => categoryArea(wrapper).findAll('.sidebar-item[aria-hidden="true"]')
+    // 前面用例的侧栏没有卸载，共用的路由一变它们就会把当前 pinia 换成旧的，所以取 store 时要指明 pinia
+
+    it('目录请求期间已有分类就直接显示，不用骨架占位', () => {
+      const store = useCategoriesStore(pinia)
+      store.loading = true
+      store.loaded = false
+      const wrapper = mount(Sidebar, { global: { plugins: [pinia] } })
+      expect(skeletonRows(wrapper)).toHaveLength(0)
+      expect(categoryArea(wrapper).text()).toContain('系统工具')
+      expect(categoryArea(wrapper).text()).toContain('办公效率')
+    })
+
+    it('一个分类都没有时才显示骨架', async () => {
+      const store = useCategoriesStore(pinia)
+      store.items = []
+      store.loading = true
+      store.loaded = false
+      const wrapper = mount(Sidebar, { global: { plugins: [pinia] } })
+      expect(skeletonRows(wrapper)).toHaveLength(4)
+
+      store.items = [{ name: '系统工具' }]
+      await wrapper.vm.$nextTick()
+      expect(skeletonRows(wrapper)).toHaveLength(0)
+      expect(categoryArea(wrapper).text()).toContain('系统工具')
+    })
+
+    describe('[故障] 目录请求失败', () => {
+      const rowTexts = (wrapper) => categoryArea(wrapper).findAll('.sidebar-item').map((row) => row.text())
+      const retryRow = (wrapper) => categoryArea(wrapper).findAll('.sidebar-item').at(-1)
+      /** 每次调用都等测试给出结果；和真实 store 一样，请求一开始就清空错误 */
+      const deferFetch = (store) => {
+        const settle = []
+        store.fetchCategories = vi.fn(() => {
+          store.error = null
+          store.loading = true
+          return new Promise((resolve) => {
+            settle.push((error) => {
+              store.error = error
+              store.loading = false
+              resolve(store.items)
+            })
+          })
+        })
+        return settle
+      }
+      const mountFailed = () => {
+        const store = useCategoriesStore(pinia)
+        store.loaded = false
+        store.error = '目录超时'
+        return { store, wrapper: mount(Sidebar, { global: { plugins: [pinia] } }) }
+      }
+
+      it('已经显示的分类保留并照常可点，重试接在最后；收起时重试有文字提示', async () => {
+        const { wrapper } = mountFailed()
+        expect(rowTexts(wrapper)).toEqual(['系统工具', '办公效率', '重试分类'])
+        await categoryArea(wrapper).findAll('.sidebar-item')[1].trigger('click')
+        expect(mockPush).toHaveBeenCalledWith({ ...ROUTES.LIST, params: { category: 'productivity' } })
+
+        useUIStore(pinia).toggleSidebar()
+        await wrapper.vm.$nextTick()
+        expect(retryRow(wrapper).attributes('title')).toBe('重试分类')
+        wrapper.unmount()
+      })
+
+      it('重试期间留在原位显示加载，重复点击只请求一次；仍失败可以再试，成功后消失', async () => {
+        const { store, wrapper } = mountFailed()
+        const settle = deferFetch(store)
+        await retryRow(wrapper).trigger('click')
+        await retryRow(wrapper).trigger('click')
+        expect(store.fetchCategories).toHaveBeenCalledExactlyOnceWith(true)
+        expect(rowTexts(wrapper)).toEqual(['系统工具', '办公效率', '重试分类'])
+        expect(retryRow(wrapper).attributes('aria-busy')).toBe('true')
+
+        settle[0]('还是超时')
+        await flushPromises()
+        expect(rowTexts(wrapper)).toEqual(['系统工具', '办公效率', '重试分类'])
+        expect(retryRow(wrapper).attributes('aria-busy')).toBeUndefined()
+
+        await retryRow(wrapper).trigger('keydown', { key: 'Enter' })
+        expect(store.fetchCategories).toHaveBeenCalledTimes(2)
+        settle[1](null)
+        await flushPromises()
+        expect(rowTexts(wrapper)).toEqual(['系统工具', '办公效率'])
+        wrapper.unmount()
+      })
+
+      it('重试成功时顺带补上同样没加载成功的市场目录；重试失败或目录正常时不多请求', async () => {
+        const { store, wrapper } = mountFailed()
+        const settle = deferFetch(store)
+        pluginsStore.retryCatalog = vi.fn().mockResolvedValue(true)
+        const retryAndSettle = async (error) => {
+          await retryRow(wrapper).trigger('click')
+          settle.at(-1)(error)
+          await flushPromises()
+        }
+
+        pluginsStore.catalogUnavailable = true
+        await retryAndSettle('还是超时')
+        expect(pluginsStore.retryCatalog).not.toHaveBeenCalled()
+        await retryAndSettle(null)
+        expect(pluginsStore.retryCatalog).toHaveBeenCalledTimes(1)
+
+        store.error = '目录超时'
+        pluginsStore.catalogUnavailable = false
+        await wrapper.vm.$nextTick()
+        await retryAndSettle(null)
+        expect(pluginsStore.retryCatalog).toHaveBeenCalledTimes(1)
+        wrapper.unmount()
+      })
+    })
   })
 
   it('「设置」项显示快捷键键帽', () => {

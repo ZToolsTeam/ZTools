@@ -274,7 +274,7 @@
 /* 禁用状态 */
 .zt-disabled {
   cursor: not-allowed !important;
-  opacity: 0.5;
+  opacity: var(--rc-disabled-opacity);
   pointer-events: none;
 }
 
@@ -324,7 +324,7 @@
 /* 当前页：选中底色 + 橙色文字，不做大面积橙色填充 */
 .ant-pagination .ant-pagination-item-active,
 .ant-pagination .ant-pagination-item-active:hover {
-  background: var(--rc-surface-active);
+  background: var(--rc-state-selected-bg);
   border-color: var(--rc-border-highlight);
 }
 
@@ -347,7 +347,7 @@
 
 .ant-pagination .ant-pagination-disabled button {
   color: var(--rc-text-faint) !important;
-  opacity: 0.5;
+  opacity: var(--rc-disabled-opacity);
 }
 
 .ant-pagination .ant-pagination-jump-prev .ant-pagination-item-ellipsis,

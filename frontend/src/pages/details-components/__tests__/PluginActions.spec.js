@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import { describe, it, expect } from 'vitest'
 import { mount } from '@vue/test-utils'
 
@@ -89,5 +91,54 @@ describe('插件详情操作菜单', () => {
     expect(item.attributes('disabled')).toBeDefined()
     await item.trigger('click')
     expect(wrapper.emitted('create-shortcut')).toBeUndefined()
+  })
+
+  describe('已安装插件的主操作', () => {
+    const mountActions = (props) => mount(PluginActions, { props: { isInstalled: true, ...props }, global: { stubs } })
+    const buttons = (wrapper) => wrapper.findAll('button.rc-btn').filter((el) => /打开|更新/.test(el.text()))
+
+    it('有更新时「更新」为主按钮、「打开」为次按钮，各自发出对应事件', async () => {
+      const wrapper = mountActions({ hasUpdate: true })
+      const [update, open] = buttons(wrapper)
+      expect(buttons(wrapper).map((el) => el.text())).toEqual(['更新', '打开'])
+      expect(update.classes()).toContain('rc-btn-primary')
+      expect(open.classes()).toContain('rc-btn-secondary')
+
+      await open.trigger('click')
+      expect(wrapper.emitted('open')).toHaveLength(1)
+      expect(wrapper.emitted('update')).toBeUndefined()
+      await update.trigger('click')
+      expect(wrapper.emitted('update')).toHaveLength(1)
+      expect(wrapper.emitted('open')).toHaveLength(1)
+    })
+
+    it('更新进行中两个按钮都不能点，免得打开正在被替换的插件', async () => {
+      const wrapper = mountActions({ hasUpdate: true, downloading: true, downloadProgress: 40 })
+      const [update, open] = buttons(wrapper)
+      expect(update.text()).toContain('40')
+      for (const button of [update, open]) {
+        expect(button.attributes('disabled')).toBeDefined()
+        await button.trigger('click')
+      }
+      expect(wrapper.emitted('open')).toBeUndefined()
+      expect(wrapper.emitted('update')).toBeUndefined()
+    })
+
+    it('没有更新时只有一个「打开」主按钮；已下架且不允许打开时两个都没有', () => {
+      const [open, ...rest] = buttons(mountActions({}))
+      expect(open.text()).toBe('打开')
+      expect(open.classes()).toContain('rc-btn-primary')
+      expect(rest).toHaveLength(0)
+      expect(buttons(mountActions({ hasUpdate: true, isRevoked: true }))).toHaveLength(0)
+    })
+  })
+
+  it('只有图标的按钮是正方形：宽度等于按钮实际高度', () => {
+    const wrapper = mount(PluginActions, { props: { isInstalled: true }, global: { stubs } })
+    const heightClass = wrapper.get('.icon-only').classes().find((name) => /^h-\d+$/.test(name))
+    const source = readFileSync(path.resolve(process.cwd(), 'src/pages/details-components/PluginActions.vue'), 'utf8')
+    const width = Number(source.match(/\.icon-only \{[^}]*?width: (\d+)px/)[1])
+    // Tailwind 的 h-N 每格 4px
+    expect(width).toBe(Number(heightClass.slice(2)) * 4)
   })
 })

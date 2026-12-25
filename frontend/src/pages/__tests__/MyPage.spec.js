@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
+import { defineComponent, KeepAlive, ref } from 'vue'
 import { Modal } from 'ant-design-vue'
 import MyPage, { resetHomeLayoutCache } from '../MyPage.vue'
 import { usePluginsStore } from '@/stores/plugins'
@@ -101,7 +102,8 @@ describe('MyPage Component', () => {
     favorites = [],
     // 默认与运行时加载完收藏详情后的状态一致；测试加载中的情况时传 false
     favoritePluginsLoaded = true,
-    config = {}
+    config = {},
+    component = MyPage
   } = {}) {
     configValues = {
       'plugins.favorites': JSON.stringify(favorites),
@@ -127,7 +129,7 @@ describe('MyPage Component', () => {
       updateMap: {}
     })
 
-    wrapper = mount(MyPage, {
+    wrapper = mount(component, {
       ...mountOptions,
       global: {
         ...mountOptions.global,
@@ -293,12 +295,12 @@ describe('MyPage Component', () => {
       expect(page.vm.showMenu).toBe(true)
     })
 
-    it('does not leave listeners behind when unmounted during host-platform detection', async () => {
-      let resolveHostInfo
-      window.ztools.sys.getInfo.mockImplementation(
+    it('does not leave listeners behind when unmounted during initialization', async () => {
+      let resolveInit
+      pluginsStore.init.mockImplementation(
         () =>
           new Promise((resolve) => {
-            resolveHostInfo = resolve
+            resolveInit = resolve
           })
       )
 
@@ -312,16 +314,84 @@ describe('MyPage Component', () => {
       expect(offMock).toHaveBeenCalledTimes(2)
       expect(activeEventHandlers.size).toBe(0)
 
-      resolveHostInfo({ platform: 'windows' })
+      resolveInit()
       await flushPromises()
 
       expect(onMock).toHaveBeenCalledTimes(2)
       expect(activeEventHandlers.size).toBe(0)
+      expect(pluginsStore.fetchInstalledPlugins).not.toHaveBeenCalled()
+      expect(pluginsStore.loadRecommendedPlugins).not.toHaveBeenCalled()
 
       window.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })
       )
       expect(pluginsStore.openPlugin).not.toHaveBeenCalled()
+    })
+
+    it('页面自己的设置和 init 同时读取，不等 init 完成', async () => {
+      pluginsStore.init.mockReturnValue(new Promise(() => {}))
+      await mountPage()
+      expect(window.ztools.config.get.mock.calls.map(([key]) => key)).toEqual(
+        expect.arrayContaining(['my-page.pinned', 'my-page.recent-order', 'my-page.drag-tip-shown'])
+      )
+    })
+
+    it('init 已读到已安装列表时先显示首页，挂载后的刷新一直不返回也不挡首屏', async () => {
+      pluginsStore.init.mockImplementation(async () => {
+        pluginsStore.installedListLoaded = true
+      })
+      pluginsStore.fetchInstalledPlugins.mockReturnValue(new Promise(() => {}))
+      await mountPage({ installedPlugins: basePlugins })
+      expect(pluginsStore.fetchInstalledPlugins).toHaveBeenCalledTimes(1)
+      expect(wrapper.find('.loading-container').exists()).toBe(false)
+      expect(wrapper.findAll('.plugin-tile')).toHaveLength(3)
+      expect(pluginsStore.loadRecommendedPlugins).toHaveBeenCalledTimes(1)
+    })
+
+    it('[故障] 后台刷新已安装列表失败只记日志，页面照常使用现有列表', async () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      pluginsStore.installedListLoaded = true
+      pluginsStore.fetchInstalledPlugins.mockRejectedValue(new Error('IPC 断开'))
+      await mountPage({ installedPlugins: basePlugins })
+      expect(wrapper.findAll('.plugin-tile')).toHaveLength(3)
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('后台刷新已安装插件失败'), expect.any(Error))
+      warnSpy.mockRestore()
+    })
+
+    it('init 没读到已安装列表时仍等刷新完成再显示，不先闪出空首页', async () => {
+      let finishRefresh
+      pluginsStore.fetchInstalledPlugins.mockImplementation(() => new Promise((resolve) => { finishRefresh = resolve }))
+      await mountPage()
+      expect(pluginsStore.installedListLoaded).toBe(false)
+      expect(wrapper.find('.loading-container').exists()).toBe(true)
+
+      pluginsStore.$patch({ installedPlugins: basePlugins, installedSet: new Set(basePlugins.map((p) => p.pluginId)) })
+      finishRefresh()
+      await flushPromises()
+      expect(wrapper.find('.loading-container').exists()).toBe(false)
+      expect(wrapper.findAll('.plugin-tile')).toHaveLength(3)
+    })
+
+    it('目录在后台更新后重取收藏与推荐；首次加载还没开始时不抢先请求', async () => {
+      let resolveInit
+      pluginsStore.init.mockImplementation(() => new Promise((resolve) => { resolveInit = resolve }))
+      pluginsStore.fetchFavoritePlugins = vi.fn().mockResolvedValue(undefined)
+      await mountPage({ favorites: ['plugin-1'], favoritePluginsLoaded: false })
+      pluginsStore.catalogRevision += 1
+      await flushPromises()
+      expect(pluginsStore.fetchFavoritePlugins).not.toHaveBeenCalled()
+      expect(pluginsStore.loadRecommendedPlugins).not.toHaveBeenCalled()
+
+      resolveInit()
+      await flushPromises()
+      pluginsStore.favoritePluginsLoaded = true
+      expect(pluginsStore.loadRecommendedPlugins).toHaveBeenCalledTimes(1)
+
+      pluginsStore.catalogRevision += 1
+      await flushPromises()
+      expect(pluginsStore.fetchFavoritePlugins).toHaveBeenCalledTimes(1)
+      expect(pluginsStore.loadRecommendedPlugins).toHaveBeenCalledTimes(2)
+      expect(pluginsStore.loadRecommendedPlugins).toHaveBeenLastCalledWith(8)
     })
 
     it('reads persisted drag-tip state from ztools config', async () => {
@@ -483,7 +553,135 @@ describe('MyPage Component', () => {
         plugin_order: ['plugin-2'],
         pinned_list: []
       })
-      expect(toastSpies.info).toHaveBeenCalledWith('插件已卸载')
+    })
+
+    it('在主页卸载只提示一次：宿主的卸载事件只用来更新数据', async () => {
+      await mountPage({ installedPlugins: basePlugins })
+      // 真实宿主先发卸载事件，再返回卸载结果
+      pluginsStore.uninstallPlugin = vi.fn(async (pluginId) => {
+        await emitZtoolsEvent('plugin_uninstalled', { pluginId })
+        return { success: true }
+      })
+      wrapper.vm.handleUninstallPlugin('plugin-1')
+      await flushPromises()
+      expect(toastSpies.toastSuccess).toHaveBeenCalledExactlyOnceWith('插件已卸载')
+      expect(toastSpies.info).not.toHaveBeenCalled()
+    })
+
+    it('在市场或详情页卸载时由那个页面提示，主页在后台只更新数据，不重复弹提示', async () => {
+      const active = ref(true)
+      const Host = defineComponent({
+        components: { KeepAlive, MyPage },
+        setup: () => ({ active }),
+        template: '<KeepAlive><MyPage v-if="active" /></KeepAlive>'
+      })
+      await mountPage({ installedPlugins: basePlugins, config: { 'my-page.pinned': '["plugin-1"]' }, component: Host })
+      const page = wrapper.findComponent(MyPage)
+      expect(page.vm.isPinned('plugin-1')).toBe(true)
+
+      active.value = false
+      await flushPromises()
+      const fetches = pluginsStore.fetchInstalledPlugins.mock.calls.length
+      await emitZtoolsEvent('plugin_uninstalled', { pluginId: 'plugin-1' })
+      await flushPromises()
+      expect(toastSpies.info).not.toHaveBeenCalled()
+      expect(page.vm.isPinned('plugin-1')).toBe(false)
+      expect(pluginsStore.fetchInstalledPlugins).toHaveBeenCalledTimes(fetches + 1)
+
+    })
+  })
+
+  describe('操作菜单靠近窗口边缘时完整显示', () => {
+    let size
+    let sizeSpies
+
+    beforeEach(() => {
+      size = { width: 212, height: 300 }
+      sizeSpies = [['offsetWidth', 'width'], ['offsetHeight', 'height']].map(([prop, key]) =>
+        vi.spyOn(HTMLElement.prototype, prop, 'get').mockImplementation(function () {
+          return this.classList.contains('context-menu') ? size[key] : 0
+        })
+      )
+    })
+    afterEach(() => {
+      sizeSpies.forEach((spy) => spy.mockRestore())
+    })
+
+    const menuBox = () => {
+      const { left, top } = wrapper.get('.context-menu').element.style
+      return { left: parseFloat(left), top: parseFloat(top) }
+    }
+    const corner = () => ({ left: window.innerWidth - size.width - 8, top: window.innerHeight - size.height - 8 })
+    const edgeRect = () => ({
+      left: window.innerWidth - 30,
+      right: window.innerWidth - 6,
+      top: window.innerHeight - 30,
+      bottom: window.innerHeight - 6,
+      width: 24,
+      height: 24
+    })
+
+    it('右键、行尾按钮、键盘动作菜单在窗口右下角都按菜单实际大小往回收', async () => {
+      await mountPage({ installedPlugins: basePlugins })
+      const tile = wrapper.findAll('.plugin-tile')[0]
+      await tile.trigger('contextmenu', { clientX: window.innerWidth - 2, clientY: window.innerHeight - 2 })
+      await flushPromises()
+      expect(menuBox()).toEqual(corner())
+      wrapper.vm.hideMenu()
+
+      const more = tile.find('.tile-more-btn')
+      vi.spyOn(more.element, 'getBoundingClientRect').mockReturnValue(edgeRect())
+      await more.trigger('click')
+      await flushPromises()
+      expect(menuBox().top).toBe(corner().top)
+      expect(menuBox().left).toBeLessThanOrEqual(corner().left)
+      wrapper.vm.hideMenu()
+
+      const current = wrapper.find('[data-nav-index="0"]').element
+      vi.spyOn(current, 'getBoundingClientRect').mockReturnValue(edgeRect())
+      wrapper.vm.focusedCardIndex = 0
+      wrapper.vm.openCardActionMenu(basePlugins[0])
+      await flushPromises()
+      expect(menuBox()).toEqual(corner())
+    })
+
+    it('不靠边时就在点击位置弹出；窗口比菜单还小时从左上角开始显示', async () => {
+      await mountPage({ installedPlugins: basePlugins })
+      const tile = wrapper.findAll('.plugin-tile')[0]
+      await tile.trigger('contextmenu', { clientX: 100, clientY: 200 })
+      await flushPromises()
+      expect(menuBox()).toEqual({ left: 100, top: 200 })
+      wrapper.vm.hideMenu()
+
+      size = { width: window.innerWidth + 50, height: window.innerHeight + 50 }
+      await tile.trigger('contextmenu', { clientX: 300, clientY: 300 })
+      await flushPromises()
+      expect(menuBox()).toEqual({ left: 8, top: 8 })
+    })
+
+    it('菜单开着时直接右键另一项：按新菜单的大小重新摆放，不沿用上一个的尺寸', async () => {
+      await mountPage({ installedPlugins: basePlugins })
+      const [first, second] = wrapper.findAll('.plugin-tile')
+      const point = { clientX: window.innerWidth - 2, clientY: window.innerHeight - 2 }
+      size = { width: 168, height: 80 }
+      await first.trigger('contextmenu', point)
+      await flushPromises()
+      expect(menuBox()).toEqual(corner())
+
+      const shortMenu = corner()
+      second.trigger('contextmenu', point)
+      size = { width: 260, height: 280 }
+      await flushPromises()
+      expect(menuBox()).toEqual(corner())
+      expect(menuBox()).not.toEqual(shortMenu)
+    })
+
+    it('[竞态] 菜单刚打开就关闭：渲染后的二次摆放不报错', async () => {
+      await mountPage({ installedPlugins: basePlugins })
+      wrapper.vm.showPluginMenu(basePlugins[0], { preventDefault() {}, clientX: 50, clientY: 60 })
+      wrapper.vm.hideMenu()
+      await flushPromises()
+      expect(wrapper.find('.context-menu').exists()).toBe(false)
     })
   })
 
@@ -732,6 +930,67 @@ describe('MyPage Component', () => {
       ).toBe(false)
     })
 
+    describe('热门推荐按列数凑满整行', () => {
+      const candidates = Array.from({ length: 12 }, (_, i) => ({ pluginId: `rec-${i}`, name: `推荐 ${i}` }))
+      const cards = () => wrapper.findAll('[data-nav-group="recommended"]')
+      let columns
+      let computedStyleSpy
+      let notifyResize
+
+      beforeEach(() => {
+        const originalGetComputedStyle = window.getComputedStyle.bind(window)
+        computedStyleSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) =>
+          el?.classList?.contains('plugin-grid-3d')
+            ? { gridTemplateColumns: Array(columns).fill('300px').join(' ') }
+            : originalGetComputedStyle(el, pseudo)
+        )
+        vi.stubGlobal('ResizeObserver', class {
+          constructor(callback) {
+            notifyResize = (width) => callback([{ contentRect: { width } }])
+          }
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        })
+        vi.stubGlobal('requestAnimationFrame', (callback) => {
+          callback(0)
+          return 0
+        })
+      })
+
+      afterEach(() => {
+        computedStyleSpy.mockRestore()
+        vi.unstubAllGlobals()
+      })
+
+      it.each([[1, 8], [2, 8], [3, 6], [4, 8], [5, 5]])('一行 %i 张时显示 %i 张，上下键按实际列数移动', async (cols, shown) => {
+        columns = cols
+        await mountPage({ installedPlugins: basePlugins, recommendedItems: candidates })
+        expect(cards()).toHaveLength(shown)
+        expect(cards()[0].attributes('data-nav-cols')).toBe(String(cols))
+      })
+
+      it('候选不够一整行时有几张显示几张', async () => {
+        columns = 3
+        await mountPage({ installedPlugins: basePlugins, recommendedItems: candidates.slice(0, 5) })
+        expect(cards()).toHaveLength(5)
+      })
+
+      it('窗口变宽后推荐变少，原本停在末尾的焦点收回到最后一张', async () => {
+        columns = 2
+        await mountPage({ installedPlugins: basePlugins, recommendedItems: candidates })
+        expect(cards()).toHaveLength(8)
+        wrapper.vm.focusedCardIndex = basePlugins.length + 7
+        await flushPromises()
+
+        columns = 3
+        notifyResize(1200)
+        await flushPromises()
+        expect(cards()).toHaveLength(6)
+        expect(wrapper.vm.focusedCardIndex).toBe(basePlugins.length + 5)
+      })
+    })
+
     it('counts only installed pinned plugins', async () => {
       await mountPage({
         installedPlugins: basePlugins,
@@ -780,6 +1039,15 @@ describe('MyPage Component', () => {
       expect(rows.map((r) => r.find('.recent-name').text())).toEqual(['插件 3', '插件 1', '插件 4', '插件 5', '插件 6'])
       await rows[0].trigger('click')
       expect(pluginsStore.openPlugin).toHaveBeenCalledWith('p-3')
+    })
+
+    it('还没有任何插件时，欢迎页的按钮用统一按钮样式，点击进入插件市场', async () => {
+      await mountPage()
+      const pushSpy = vi.spyOn(router, 'push').mockResolvedValue(undefined)
+      const button = wrapper.get('.welcome-actions button')
+      expect(button.classes()).toContain('h-8')
+      await button.trigger('click')
+      expect(pushSpy).toHaveBeenCalledWith({ name: 'list' })
     })
 
     it('没有最近记录时不渲染「最近使用」，推荐为空时不渲染空状态占位', async () => {
@@ -942,6 +1210,62 @@ describe('MyPage Component', () => {
       await flushPromises()
       expect(wrapper.find('.context-menu').exists()).toBe(true)
       expect(wrapper.find('.context-menu').text()).toContain('查看详情')
+    })
+
+    it('磁贴菜单开着时按 Tab：收起菜单，焦点照常移走；再按回车不会执行菜单里高亮的那一项', async () => {
+      await mountPage({ installedPlugins: basePlugins })
+      document.body.appendChild(wrapper.element)
+      const press = async (el, key, init) => {
+        const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init })
+        el.dispatchEvent(event)
+        await flushPromises()
+        return event
+      }
+      for (const init of [{}, { shiftKey: true }]) {
+        await wrapper.findAll('.plugin-tile')[0].trigger('contextmenu', { clientX: 40, clientY: 60 })
+        await flushPromises()
+        expect(wrapper.find('.context-menu').exists()).toBe(true)
+        expect((await press(document.body, 'Tab', init)).defaultPrevented).toBe(false)
+        expect(wrapper.find('.context-menu').exists()).toBe(false)
+      }
+      await press(wrapper.get('.tile-more-btn').element, 'Enter')
+      expect(pluginsStore.openPlugin).not.toHaveBeenCalled()
+    })
+
+    it('用键盘收藏后卡片换到最前面：焦点跟着留在原来的按钮上；用鼠标点的不动焦点', async () => {
+      await mountPage({ installedPlugins: basePlugins })
+      document.body.appendChild(wrapper.element)
+      const names = () => wrapper.findAll('.plugin-tile').map((tile) => tile.text().match(/Plugin \d/)[0])
+      const star = wrapper.findAll('.plugin-tile')[2].get('.tile-fav-btn').element
+      // 测试环境分不清焦点来自键盘还是鼠标，由这里指定
+      let byKeyboard = true
+      star.matches = (selector) => selector === ':focus-visible' && byKeyboard
+
+      star.focus()
+      pluginsStore.$patch({ favorites: new Set(['plugin-3']) })
+      await flushPromises()
+      expect(names()).toEqual(['Plugin 3', 'Plugin 1', 'Plugin 2'])
+      expect(document.activeElement).toBe(star)
+
+      byKeyboard = false
+      pluginsStore.$patch({ favorites: new Set() })
+      await flushPromises()
+      expect(names()).toEqual(['Plugin 1', 'Plugin 2', 'Plugin 3'])
+      expect(document.activeElement).not.toBe(star)
+    })
+
+    it('已下架插件的菜单项用统一的禁用样式：不写内联样式，悬停能看到原因，点击无效', async () => {
+      await mountPage({ installedPlugins: basePlugins })
+      pluginsStore.$patch({ revokedMap: { 'plugin-1': { revoked: true, reason: '有安全问题' } } })
+      await flushPromises()
+      await wrapper.findAll('.plugin-tile')[0].trigger('contextmenu')
+      await flushPromises()
+      const item = wrapper.get('.menu-item[aria-disabled="true"]')
+      expect(item.classes()).toEqual(expect.arrayContaining(['disabled', 'danger']))
+      expect(item.attributes('style')).toBeUndefined()
+      expect(item.attributes('title')).toBe('有安全问题')
+      await item.trigger('click')
+      expect(pluginsStore.openPlugin).not.toHaveBeenCalled()
     })
 
     it('[回归] 只有真正可更新且兼容的已安装插件才直接显示「更新」按钮，点击更新不误打开插件且支持失败回滚', async () => {

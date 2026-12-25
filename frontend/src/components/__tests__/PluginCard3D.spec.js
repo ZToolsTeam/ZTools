@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 
+import { usePluginsStore } from '@/stores/plugins'
 import PluginCard3D from '../PluginCard3D.vue'
 import cardSource from '../PluginCard3D.vue?raw'
 import tileSource from '../PluginTile.vue?raw'
@@ -75,9 +76,25 @@ describe('PluginCard3D', () => {
       }
     })
 
-    await wrapper.find('.card-icon-btn').trigger('click')
+    await wrapper.find('.card-fav-btn').trigger('click')
 
     expect(wrapper.emitted('toggle-favorite')).toEqual([['plugin-2']])
+  })
+
+  it('已下架的已装插件点卸载只通知页面，由页面先确认；卡片不直接卸载，也不会顺带打开详情', async () => {
+    const uninstall = vi.spyOn(usePluginsStore(), 'uninstallPlugin').mockResolvedValue({ success: true })
+    const wrapper = mount(PluginCard3D, {
+      props: { plugin: { pluginId: 'gone-plugin', name: '旧工具', revoked: true }, isInstalled: true }
+    })
+
+    const button = wrapper.findAll('.card-action').find((el) => el.text() === '卸载')
+    await button.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.emitted('uninstall')).toEqual([['gone-plugin']])
+    expect(uninstall).not.toHaveBeenCalled()
+    expect(wrapper.emitted('open')).toBeUndefined()
+    expect(wrapper.emitted('open-app')).toBeUndefined()
   })
 
   it('卡片去除官方与社区 UI 显示区分：官方与社区插件均不显示官方盾形标记', () => {

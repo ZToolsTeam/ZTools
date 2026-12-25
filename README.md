@@ -7,11 +7,19 @@
 <p align="center">A free, open-source desktop launcher and plugin toolbox for macOS and Windows — an open-source Raycast &amp; uTools alternative</p>
 
 <p align="center">
+  <a href="https://github.com/ZToolsTeam/ZTools/actions/workflows/ci-oss-verify.yml"><img src="https://github.com/ZToolsTeam/ZTools/actions/workflows/ci-oss-verify.yml/badge.svg" alt="CI Status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
+  <img src="https://img.shields.io/badge/Platforms-Windows%2010%2F11%20%7C%20macOS%2013%2B-555555.svg" alt="Platforms: Windows 10/11 | macOS 13+">
+</p>
+
+<p align="center">
   <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p align="center">
   <a href="https://www.ztools.cn/en/">Website</a> ·
+  <a href="https://www.ztools.cn/en/download.html">Download</a> ·
+  <a href="https://www.ztools.cn/en/plugins.html">Plugin Marketplace</a> ·
   <a href="https://github.com/ZToolsTeam/ZTools/releases">Releases</a> ·
   <a href="https://github.com/ZToolsTeam/ZTools-extensions">Extensions</a> ·
   <a href="https://github.com/ZToolsTeam/ZTools/issues">Issues</a>
@@ -54,12 +62,12 @@ This repository is the **open-source edition** of ZTools.
 
 ## Download
 
-Pick a release from [GitHub Releases](https://github.com/ZToolsTeam/ZTools/releases) and download the installer under **Assets**:
+Download the official installer from the [Official Download Page](https://www.ztools.cn/en/download.html) or [GitHub Releases](https://github.com/ZToolsTeam/ZTools/releases). Windows and macOS are released independently with platform-specific tags; pick the asset under **Assets** for your platform:
 
-| Platform | File |
-| --- | --- |
-| Windows x64 | `windows-x64.exe` installer, or `windows-x64-portable.zip` portable archive |
-| macOS (Intel / Apple Silicon) | `darwin-universal.dmg` |
+| Platform | Release Tag | Assets |
+| --- | --- | --- |
+| Windows x64 | `win-v<X.Y.Z.W>` | `ZTools-<ver>-windows-x64.exe` installer, or `ZTools-<ver>-windows-x64-portable.zip` portable archive |
+| macOS (Intel / Apple Silicon) | `mac-v<X.Y.Z.W>` | `ZTools-<ver>-darwin-universal.dmg` |
 
 - Every asset ships with a matching `.sha256` checksum file.
 - The **Source code** archives contain source files only and are not installers.

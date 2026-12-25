@@ -11,6 +11,11 @@ import {
   type TriggerDocumentStore
 } from '../../src/main/services/trigger-service.js'
 import { getGlobalHotkeyBlacklistReason } from '../../src/contracts/hotkey-rules.js'
+import { validateMethodParams } from '../../src/contracts/method-params.js'
+import { SuperPanelDataService } from '../../src/main/super-panel/data-service.js'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import type {
   NativeHostLifecycleEvent,
   NativeInputEvent,
@@ -1655,5 +1660,287 @@ test('全局唤醒热键启动冲突时，实测探测并返回最多 3 个未�
   const payload = published[0] as { conflicts: Array<{ suggestions?: string[] }> }
   assert.deepEqual(payload.conflicts[0]?.suggestions, ['DoubleAlt', 'Ctrl+Shift+Space', 'Ctrl+Alt+Space'])
 
+  await service.stop()
+})
+
+test('open_pinned_custom 触发器契约校验、宿主权限拦截、执行失败上报、冲突名称回显与取消固定联动清理', async (context) => {
+  // 1. 契约参数校验：合法 file: / system-tool: 放行，非法 pinKey / 未知字段 / 超长 label 拦截
+  validateMethodParams('trigger_register', {
+    pluginId: 'system',
+    type: 'hotkey',
+    enabled: true,
+    config: { key: 'Ctrl+Alt+V' },
+    action: {
+      mode: 'builtin',
+      target: 'open_pinned_custom',
+      params: { pinKey: 'file:c:\\tools\\code.exe', label: 'VS Code' }
+    }
+  })
+  validateMethodParams('trigger_register', {
+    pluginId: 'system',
+    type: 'hotkey',
+    enabled: true,
+    config: { key: 'Ctrl+Alt+T' },
+    action: {
+      mode: 'builtin',
+      target: 'open_pinned_custom',
+      params: { pinKey: 'system-tool:powershell' }
+    }
+  })
+  for (const badParams of [
+    {},
+    { pinKey: '' },
+    { pinKey: 'file:' },
+    { pinKey: 'file:   ' },
+    { pinKey: 'system-tool:' },
+    { pinKey: 'plugin:json-format' },
+    { pinKey: 'http://evil.example' },
+    { pinKey: 'file:c:\\bad\0.exe' },
+    { pinKey: `file:${'a'.repeat(32_801)}` },
+    { pinKey: 'file:c:\\a.exe', extraField: 'nope' },
+    { pinKey: 'file:c:\\a.exe', label: 'a'.repeat(257) },
+    { pinKey: 'file:c:\\a.exe', label: 'bad\0label' }
+  ]) {
+    assert.throws(
+      () => validateMethodParams('trigger_register', {
+        pluginId: 'system',
+        type: 'hotkey',
+        enabled: true,
+        config: { key: 'Ctrl+Alt+V' },
+        action: { mode: 'builtin', target: 'open_pinned_custom', params: badParams }
+      }),
+      (error) => error instanceof ZToolsError && error.code === errorCodes.invalidRequest,
+      JSON.stringify(badParams)
+    )
+  }
+
+  // 2. 真实装配：SuperPanelDataService + TriggerService 联动（白名单执行、symlink/删除拦截、取消固定回收孤儿热键）
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-custom-hotkey-'))
+  const targetExe = path.join(root, 'VSCode.exe')
+  const secondFile = path.join(root, 'README.md')
+  await fs.writeFile(targetExe, 'MZ', 'utf8')
+  await fs.writeFile(secondFile, '# readme', 'utf8')
+  context.after(() => fs.rm(root, { recursive: true, force: true }))
+
+  const configMap = new Map<string, string>()
+  const openedPaths: string[] = []
+  let onOpenedPath: (() => void) | undefined
+  let triggerService!: TriggerService
+
+  const dataService = new SuperPanelDataService(
+    root,
+    {
+      get: async (_file, key, fallback) => configMap.get(key) ?? JSON.stringify(fallback),
+      set: async (_file, key, value) => { configMap.set(key, value) }
+    },
+    async () => ({ success: true, data: [] }),
+    async (fullPath) => {
+      openedPaths.push(fullPath)
+      onOpenedPath?.()
+      return ''
+    },
+    {
+      onPinRemoved: (pinKey) => triggerService.unregisterByPinKey(pinKey).then(() => undefined)
+    }
+  )
+
+  const pinBatch = await dataService.pinLocalPaths([targetExe, secondFile])
+  assert.equal(pinBatch.added.length, 2)
+  const exePinKey = pinBatch.added[0]!
+  const readmePinKey = pinBatch.added[1]!
+
+  const store = new MemoryStore()
+  const shortcuts = new FakeShortcuts()
+  const events: Array<{ type: string; payload: unknown }> = []
+  let onActionFailed: (() => void) | undefined
+  triggerService = new TriggerService({
+    dataRoot: root,
+    store,
+    shortcuts,
+    events: {
+      publishHost(type, payload) {
+        events.push({ type, payload })
+        if (type === 'hotkey_action_failed') onActionFailed?.()
+        return { success: true, delivered: 1 }
+      }
+    },
+    toggleMainWindow: () => undefined,
+    openPlugin: async () => undefined,
+    openPinnedCustom: async (pinKey) => {
+      if (pinKey.startsWith('file:')) {
+        await dataService.openPinnedFile(pinKey, 'open')
+        return
+      }
+      throw new Error('未知系统工具')
+    },
+    resolvePinnedCustomLabel: (pinKey) => dataService.getPinnedEntryLabel(pinKey)
+  })
+  context.after(async () => {
+    dataService.stop()
+    await triggerService.stop()
+  })
+
+  // 3. 权限隔离：插件窗口、带 attributedPlugin 的宿主窗口、stalePluginSession 窗口、非 system pluginId 均被拒绝
+  const unauthorizedCallers: Array<{ caller: CallerIdentity; pluginId: string }> = [
+    { caller: { type: 'plugin', webContentsId: 2, pluginId: 'demo' }, pluginId: 'demo' },
+    { caller: { type: 'plugin', webContentsId: 2, pluginId: 'demo' }, pluginId: 'system' },
+    {
+      caller: {
+        type: 'main',
+        webContentsId: 3,
+        attributedPlugin: { pluginId: 'decl', sessionId: 's1', permissions: new Set(), source: 'installed' }
+      },
+      pluginId: 'system'
+    },
+    {
+      caller: { type: 'main', webContentsId: 4, stalePluginSession: true },
+      pluginId: 'system'
+    },
+    { caller: mainCaller, pluginId: 'other-plugin' }
+  ]
+  for (const { caller, pluginId } of unauthorizedCallers) {
+    await assert.rejects(
+      triggerService.register({
+        pluginId,
+        type: 'hotkey',
+        enabled: true,
+        config: { key: 'Ctrl+Alt+V' },
+        action: { mode: 'builtin', target: 'open_pinned_custom', params: { pinKey: exePinKey } }
+      }, caller),
+      (error) => error instanceof ZToolsError && error.code === errorCodes.permissionDenied
+    )
+  }
+
+  // 非法 pinKey 直接调用 register 也被 Fail-Fast 拒绝
+  await assert.rejects(
+    triggerService.register({
+      pluginId: 'system',
+      type: 'hotkey',
+      enabled: true,
+      config: { key: 'Ctrl+Alt+V' },
+      action: { mode: 'builtin', target: 'open_pinned_custom', params: { pinKey: 'plugin:bad' } }
+    }, mainCaller),
+    (error) => error instanceof ZToolsError && error.code === errorCodes.invalidRequest
+  )
+
+  // 4. 宿主正常注册两项栏 1 自定义快捷项热键并触发执行
+  const regExe = await triggerService.register({
+    id: 'custom_pin_vscode',
+    pluginId: 'system',
+    type: 'hotkey',
+    enabled: true,
+    config: { key: 'Ctrl+Alt+V' },
+    action: { mode: 'builtin', target: 'open_pinned_custom', params: { pinKey: exePinKey } }
+  }, mainCaller)
+  assert.equal(regExe.data.triggerId, 'custom_pin_vscode')
+
+  await triggerService.register({
+    id: 'custom_pin_readme',
+    pluginId: 'system',
+    type: 'hotkey',
+    enabled: true,
+    config: { key: 'Ctrl+Alt+R' },
+    action: { mode: 'builtin', target: 'open_pinned_custom', params: { pinKey: readmePinKey } }
+  }, mainCaller)
+
+  const openedPromise = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('等待 openPinnedCustom 执行超时')), 2000)
+    onOpenedPath = () => {
+      clearTimeout(timer)
+      onOpenedPath = undefined
+      resolve()
+    }
+  })
+  shortcuts.fire('Ctrl+Alt+V')
+  await openedPromise
+  const realTargetExe = await fs.realpath(targetExe)
+  assert.deepEqual(openedPaths, [realTargetExe])
+
+  // 5. 冲突检测与归属名称回显（优先 resolvePinnedCustomLabel -> 自定义快捷项 · VSCode）
+  const conflictRes = await triggerService.checkConflict({ key: 'Ctrl+Alt+V', pluginId: 'demo' }, mainCaller)
+  assert.equal(conflictRes.data.hasConflict, true)
+  assert.equal(conflictRes.data.conflicts[0]?.pluginName, '自定义快捷项 · VSCode')
+
+  await assert.rejects(
+    triggerService.register({
+      pluginId: 'demo',
+      type: 'hotkey',
+      enabled: true,
+      config: { key: 'Ctrl+Alt+V' },
+      action: { mode: 'window', target: 'demo', params: {} }
+    }, mainCaller),
+    (error) => error instanceof ZToolsError &&
+      error.code === errorCodes.triggerConflict &&
+      error.message.includes('自定义快捷项 · VSCode')
+  )
+
+  // 6. 目标文件失效（删除）时触发热键：必须经白名单与 lstat 校验失败并发布 hotkey_action_failed
+  await fs.rm(realTargetExe)
+  events.length = 0
+  const failedPromise = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('等待 hotkey_action_failed 超时')), 2000)
+    onActionFailed = () => {
+      clearTimeout(timer)
+      onActionFailed = undefined
+      resolve()
+    }
+  })
+  shortcuts.fire('Ctrl+Alt+V')
+  await failedPromise
+  const failureEvent = events.find((item) => item.type === 'hotkey_action_failed')
+  assert.ok(failureEvent, '目标文件失效时应发布 hotkey_action_failed')
+  assert.equal((failureEvent.payload as { id: string; target: string }).id, 'custom_pin_vscode')
+  assert.equal((failureEvent.payload as { id: string; target: string }).target, 'open_pinned_custom')
+
+  // 7. 取消固定 VSCode.exe 后自动触发 onPinRemoved -> unregisterByPinKey，清理孤儿热键且不影响 README.md 热键
+  const exeEntry = pinBatch.pinnedEntries.find((item) => item.pinKey === exePinKey)!.entry
+  await dataService.setPin(exeEntry, false)
+  // 等待异步 onPinRemoved -> unregisterByPinKey 串行队列落盘
+  const remaining = await triggerService.list({ pluginId: '' }, mainCaller)
+  assert.deepEqual(remaining.data.map((item) => item.id), ['custom_pin_readme'])
+  assert.equal(shortcuts.callbacks.has('ctrl+alt+v'), false)
+  assert.equal(shortcuts.callbacks.has('ctrl+alt+r'), true)
+
+  const persisted = store.document.triggers as Array<{ id: string }>
+  assert.deepEqual(persisted.map((item) => item.id), ['custom_pin_readme'])
+})
+
+test('open_pinned_custom 未配置处理回调时触发上报 hotkey_action_failed，且冲突名称回退 label / pinKey 尾部', async () => {
+  const { service, shortcuts, events } = createService()
+  await service.register({
+    id: 'custom_with_label',
+    pluginId: 'system',
+    type: 'hotkey',
+    enabled: true,
+    config: { key: 'Ctrl+Alt+J' },
+    action: {
+      mode: 'builtin',
+      target: 'open_pinned_custom',
+      params: { pinKey: 'file:C:\\Apps\\Tool.exe', label: 'My Tool' }
+    }
+  }, mainCaller)
+  await service.register({
+    id: 'custom_fallback_tail',
+    pluginId: 'system',
+    type: 'hotkey',
+    enabled: true,
+    config: { key: 'Ctrl+Alt+K' },
+    action: {
+      mode: 'builtin',
+      target: 'open_pinned_custom',
+      params: { pinKey: 'file:C:\\Apps\\TailApp.exe' }
+    }
+  }, mainCaller)
+
+  const labelConflict = await service.checkConflict({ key: 'Ctrl+Alt+J', pluginId: 'demo' }, mainCaller)
+  assert.equal(labelConflict.data.conflicts[0]?.pluginName, '自定义快捷项 · My Tool')
+
+  const tailConflict = await service.checkConflict({ key: 'Ctrl+Alt+K', pluginId: 'demo' }, mainCaller)
+  assert.equal(tailConflict.data.conflicts[0]?.pluginName, '自定义快捷项 · TailApp')
+
+  shortcuts.fire('Ctrl+Alt+J')
+  const fail = events.find((item) => item.type === 'hotkey_action_failed')
+  assert.ok(fail)
+  assert.match(String((fail.payload as { message: string }).message), /自定义快捷项启动能力暂不可用/)
   await service.stop()
 })

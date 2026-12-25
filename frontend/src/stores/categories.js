@@ -81,6 +81,8 @@ export const useCategoriesStore = defineStore('categories', () => {
       return _fetchPromise.value
     }
 
+    // 可选分类固定为内置的 8 类，请求只补充数量等字段：先给出来，侧栏和市场就不必等目录返回
+    if (items.value.length === 0) items.value = mergeLocalCategories([])
     loading.value = true
     errorRaw.value = null
     errorKey.value = null
@@ -91,8 +93,7 @@ export const useCategoriesStore = defineStore('categories', () => {
         loaded.value = true
         lastFetchTime.value = Date.now()
       } catch (e) {
-        console.warn('[categories] 获取远程分类失败，回退内置官方分类列表:', e)
-        items.value = mergeLocalCategories([])
+        console.warn('[categories] 获取远程分类失败，继续使用已有分类:', e)
         loaded.value = false
         const resolved = resolveErrorMessage(e, 'categoriesStore.loadFailed')
         if (resolved === t('categoriesStore.loadFailed')) {

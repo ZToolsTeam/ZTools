@@ -250,7 +250,7 @@ onUnmounted(() => {
           class="inline-flex items-center rounded-full"
           style="
             padding: 1px 7px;
-            font-size: 10px;
+            font-size: var(--rc-fs-caption);
             font-weight: 600;
             font-family: var(--rc-font-mono);
           "
@@ -322,10 +322,9 @@ onUnmounted(() => {
 }
 
 .header-brand-domain {
-  font-size: 10px;
+  font-size: var(--rc-fs-caption);
   font-weight: 500;
   color: var(--rc-text-muted);
   letter-spacing: 0.01em;
-  opacity: 0.85;
 }
 </style>

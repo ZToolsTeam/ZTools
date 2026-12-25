@@ -48,11 +48,6 @@ defineEmits(['click'])
   transform: translateX(2px);
 }
 
-.rc-banner-link:focus-visible {
-  outline: none;
-  box-shadow: var(--rc-focus-ring);
-}
-
 .rc-banner-text {
   flex: 1;
   min-width: 0;

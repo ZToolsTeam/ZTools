@@ -554,9 +554,9 @@ defineExpose({ show, hide, configuredCount })
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
-  padding-right: 4px;
-  /* 底部留白，滚到底时最后一行不贴着弹窗边缘被裁断 */
-  padding-bottom: 8px;
+  box-sizing: border-box;
+  /* 四周留白，避免首行/贴边项焦点环被滚动容器裁切，底部防贴圆角裁断 */
+  padding: 4px 6px 8px;
 }
 
 .feature-hotkey-item {

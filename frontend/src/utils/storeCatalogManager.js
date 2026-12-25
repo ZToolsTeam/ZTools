@@ -345,6 +345,94 @@ export class StoreCatalogManager {
   }
 
   /**
+   * 内存目录能否直接拿来展示（只看内容，不看是否过期）。
+   * 随包内置清单不算：里面没有市场插件，先展示它会让人以为市场是空的。
+   * @returns {boolean}
+   */
+  hasDisplayableCatalog() {
+    return (
+      this._catalog.length > 0 &&
+      this.lastSource !== 'official_builtin' &&
+      this._builtFilterMode === Boolean(this.getFilterMode())
+    )
+  }
+
+  /**
+   * 内存里只有启动预热放入的随包内置清单，远程同步还没有结论。
+   * 这时的目录只够离线搜索用，不能据此判断市场里有哪些内容。
+   * @returns {boolean}
+   */
+  isBuiltinPreload() {
+    return this.lastSource === 'official_builtin' && this._lastSyncTime === 0
+  }
+
+  /**
+   * 同步已经结束，手里仍然只有随包内置清单（断网且本机没有快照）。
+   * 同步还没有结论时不算，否则加载途中就会误报。
+   * @returns {boolean}
+   */
+  isCatalogUnavailable() {
+    return this.lastSource === 'official_builtin' && this._lastSyncTime > 0
+  }
+
+  /**
+   * 供列表、分类概览与来源统计使用的目录：有可展示的数据就立即返回，过期由调用方用 refreshInBackground 补上；
+   * 确实没有数据时才等待同步。安装、更新、安装记录同步等必须以最新目录为准的场景仍用 ensureCatalog。
+   * @returns {Promise<Array>}
+   */
+  async catalogForDisplay() {
+    // 刚启动、远程同步还没有结果时先读本地快照，否则首屏要一直等到远程返回或超时
+    if (this._catalog.length === 0 && this._lastSyncTime === 0) {
+      await this.ensureLocalSnapshotLoaded()
+    }
+    if (this.hasDisplayableCatalog()) return this._catalog
+    const { catalog } = await this.ensureCatalog()
+    return catalog
+  }
+
+  /**
+   * 目录过期后的后台刷新：成功则换成新目录，失败则保持页面正在使用的目录不变。
+   * 同步失败时 _doSync 会把内存换成磁盘快照甚至内置清单，可能比原来的更旧、更少，因此在这里放回原目录；
+   * 同步时间保留为本次，降级冷却照常生效，冷却期内不会反复请求。
+   * @returns {Promise<boolean>} 是否拿到了新目录
+   */
+  async refreshInBackground() {
+    const previous = this.hasDisplayableCatalog()
+      ? {
+          _catalog: this._catalog,
+          _catalogById: this._catalogById,
+          _catalogIndexSource: this._catalogIndexSource,
+          _revokedMap: this._revokedMap,
+          _builtFilterMode: this._builtFilterMode,
+          lastSource: this.lastSource
+        }
+      : null
+
+    let result
+    try {
+      result = await this.ensureCatalog()
+    } catch (error) {
+      // 目录内容异常导致同步中断时同步时间不会更新，这里补上，避免每次翻页都重新请求
+      if (previous && this._catalog === previous._catalog) {
+        this._lastSyncTime = Date.now()
+        this._lastFallback = true
+      }
+      throw error
+    }
+    if (!result.isFallback) return true
+
+    // 等待期间可能已切换过滤模式或又换了一份目录，只在内存仍是本次降级结果时放回
+    if (
+      previous &&
+      this._catalog === result.catalog &&
+      this._builtFilterMode === previous._builtFilterMode
+    ) {
+      Object.assign(this, previous)
+    }
+    return false
+  }
+
+  /**
    * 获取当前全量插件缓存（若过期、未加载或过滤模式切换则触发同步，严禁跨模式复用飞行中请求）
    * @param {boolean} [forceRefresh=false]
    * @returns {Promise<{ catalog: Array, isFallback: boolean, source: 'memory'|'remote'|'decentralized_static'|'local_snapshot'|'official_builtin' }>}
@@ -806,7 +894,7 @@ export class StoreCatalogManager {
    * @returns {Promise<{ list: Array, total: number, page: number, pageSize: number, lastPage: number }>}
    */
   async query(params = {}) {
-    const { catalog } = await this.ensureCatalog()
+    const catalog = await this.catalogForDisplay()
 
     const targetCategory = String(params.category || '').trim()
     const keyword = String(params.keyword || params.search || '').trim()
@@ -920,7 +1008,7 @@ export class StoreCatalogManager {
    * @returns {Promise<{ all: number, official: number, community: number }>}
    */
   async countBySource(params = {}) {
-    const { catalog } = await this.ensureCatalog()
+    const catalog = await this.catalogForDisplay()
 
     const targetCategory = String(params.category || '').trim()
     const keyword = String(params.keyword || params.search || '').trim()
@@ -989,7 +1077,7 @@ export class StoreCatalogManager {
    * @returns {Promise<{ groups: Array<object>, total: number }>}
    */
   async queryCategoryOverview(categories = [], perCategoryLimit = 8, priorityContext = null, options = {}) {
-    const { catalog } = await this.ensureCatalog()
+    const catalog = await this.catalogForDisplay()
     const rawLimit = Number(perCategoryLimit)
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 8
 

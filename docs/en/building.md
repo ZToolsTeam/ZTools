@@ -44,7 +44,7 @@ There is no hot reload: after editing code, exit the client and run the command 
 npm --prefix electron-client run build
 ```
 
-This compiles the main process, UI layer, and preload scripts. On macOS with Xcode Command Line Tools installed, it also builds the audio, Vision OCR / font glyph, and path-access helpers (reusing cached binaries when unchanged). Output goes to `electron-client/out/`, with UI assets under `electron-client/out/assets/web/`.
+This compiles the main process, UI layer, and preload scripts. On macOS with Xcode Command Line Tools installed, it also builds the macOS native helpers (clipboard, audio, display brightness, input lock, DNS, Hosts, startup items, LAN neighbors, hotkey probing, Vision OCR / font glyph, and scoped path access; see [Architecture Overview](architecture.md#native-helpers)), reusing cached binaries when unchanged. Output goes to `electron-client/out/`, with UI assets under `electron-client/out/assets/web/`.
 
 ## Versioning & Build-Time Injection
 
@@ -52,19 +52,19 @@ The root [`release-versions.json`](../../release-versions.json) tracks independe
 
 ```json
 {
-  "windows": "1.3.0.3",
-  "macos": "1.3.0.3"
+  "windows": "1.3.3.4",
+  "macos": "1.3.3.4"
 }
 ```
 
 - Build and packaging scripts read `release-versions.json[currentPlatform]` by default—no need to edit individual `package.json` files;
-- To override the version for a local build, pass `ZTOOLS_RELEASE_VERSION=<X.Y.Z.W>` in the environment or pass `--version` / `--app-version` to the packaging script (for example, `ZTOOLS_RELEASE_VERSION=1.3.1.0 npm --prefix electron-client run build`).
+- To override the version for a local build, pass `ZTOOLS_RELEASE_VERSION=<X.Y.Z.W>` in the environment or pass `--version` / `--app-version` to the packaging script (for example, `ZTOOLS_RELEASE_VERSION=1.3.3.4 npm --prefix electron-client run build`).
 
 Windows native helpers are built separately:
 
 ```bash
 npm --prefix electron-client run build:native-host32     # 32-bit DLL plugin host
-npm --prefix electron-client run build:native:sidecars   # File indexer and other sidecar helpers
+npm --prefix electron-client run build:native:sidecars   # File indexer, Windows helper, input lock, UIAccess, and other sidecars
 ```
 
 Windows OCR prefers a local PP-OCRv5 model (~21 MB, running offline via ONNX Runtime in a `utilityProcess`). The model is not checked into git; fetch it once (verified against pinned checksums):
@@ -83,9 +83,9 @@ Must be run on macOS. First build a universal `.app` bundle (Apple Silicon + Int
 npm --prefix electron-client run package:app:darwin:universal -- \
   --app-bundle-id com.example.ztools \
   --minimum-os 13.0 \
-  --short-version 1.3.0 \
-  --build-version 1.3.3 \
-  --app-version 1.3.0.3
+  --short-version 1.3.3 \
+  --build-version 1.3.3004 \
+  --app-version 1.3.3.4
 ```
 
 - `--app-bundle-id`, `--minimum-os`, `--short-version` (three numeric segments), and `--build-version` (one to three numeric segments) are required. Use your own reverse-DNS bundle ID for local builds.

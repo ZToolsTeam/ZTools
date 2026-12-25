@@ -1160,6 +1160,93 @@ export class SystemRegistryHostPluginHandler {
     }
   }
 
+  async #toggleExplorerAdvancedFlag(
+    rawAction: string,
+    valueName: 'Hidden' | 'HideFileExt',
+    shownValue: 1 | 0,
+    hiddenValue: 2 | 1,
+    resultKey: 'showHiddenFiles' | 'showExtensions',
+    failLabelKey: string,
+    signal?: AbortSignal
+  ): Promise<unknown> {
+    const ps = `
+      $ErrorActionPreference = 'Stop'
+      ${SystemRegistryHostPluginHandler.#PS_IS_ACCESS_DENIED}
+      $sub = 'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced'
+      $key = $null
+      $status = 'TOGGLE_FAILED'
+      try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($sub)
+        $cur = $key.GetValue('${valueName}', $null)
+        $currentlyShown = if ($null -eq $cur) { $false } else { ([int]$cur) -eq ${shownValue} }
+        $nextVal = if ($currentlyShown) { ${hiddenValue} } else { ${shownValue} }
+        $nextShown = -not $currentlyShown
+        $key.SetValue('${valueName}', $nextVal, [Microsoft.Win32.RegistryValueKind]::DWord)
+        $check = $key.GetValue('${valueName}', $null)
+        if ($null -ne $check -and ([int]$check) -eq $nextVal) {
+          $refreshed = $false
+          try {
+            if (-not ('Win32.ZToolsShellNotify' -as [type])) {
+              Add-Type -MemberDefinition '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);' -Name ZToolsShellNotify -Namespace Win32
+            }
+            [Win32.ZToolsShellNotify]::SHChangeNotify(0x08000000, 0x0000, [IntPtr]::Zero, [IntPtr]::Zero)
+            $shell = New-Object -ComObject Shell.Application
+            foreach ($win in @($shell.Windows())) {
+              try { $win.Refresh() } catch { $null = $_ }
+            }
+            $refreshed = $true
+          } catch {
+            $refreshed = $false
+          }
+          $status = 'OK:' + $(if ($nextShown) { '1' } else { '0' }) + ':' + $(if ($refreshed) { '1' } else { '0' })
+        } else {
+          $status = 'VERIFY_FAILED'
+        }
+      } catch {
+        if (Test-ZToolsAccessDenied $_) { $status = 'ACCESS_DENIED' } else { throw }
+      } finally {
+        if ($key) { $key.Close() }
+      }
+      Write-Output $status
+    `
+    let out: string
+    try {
+      out = await this.#sys.runPowerShell(ps, 10_000, signal)
+    } catch (err) {
+      return { action: rawAction, ...SystemRegistryHostPluginHandler.#psFailure(err, 'TOGGLE_FAILED', t(failLabelKey)) }
+    }
+    const status = SystemRegistryHostPluginHandler.#lastStatusLine(out)
+    const matched = /^OK:([01]):([01])$/.exec(status)
+    if (matched) {
+      return {
+        ok: true,
+        success: true,
+        action: rawAction,
+        [resultKey]: matched[1] === '1',
+        refreshed: matched[2] === '1'
+      }
+    }
+    if (status === 'ACCESS_DENIED') {
+      return { ok: false, success: false, action: rawAction, errorCode: 'PERMISSION_DENIED', error: t(failLabelKey) }
+    }
+    if (status === 'VERIFY_FAILED') {
+      return {
+        ok: false,
+        success: false,
+        action: rawAction,
+        errorCode: 'VERIFY_FAILED',
+        error: t('hostPlugin.sys.tools.toggleUnconfirmed', { output: status })
+      }
+    }
+    return {
+      ok: false,
+      success: false,
+      action: rawAction,
+      errorCode: 'TOGGLE_FAILED',
+      error: t('hostPlugin.sys.tools.toggleUnconfirmed', { output: out.trim().slice(0, 200) || t('hostPlugin.sys.emptyOutput') })
+    }
+  }
+
   async handleSystemActions(
     fn: string,
     params: Record<string, unknown>,
@@ -1173,7 +1260,7 @@ export class SystemRegistryHostPluginHandler {
         hostname: os.hostname(),
         platform: os.platform(),
         uptimeSeconds: Math.floor(os.uptime()),
-        actions: ['lockScreen', 'emptyTrash', 'toggleMute', 'sleep', 'toggleHiddenFiles', 'toggleFileExtensions', 'toggleDarkMode']
+        actions: ['lockScreen', 'emptyTrash', 'toggleMute', 'sleep', 'toggleHiddenFiles', 'toggleFileExtensions', 'toggleDarkMode', 'getToggleStates']
       }
     }
 
@@ -1182,6 +1269,90 @@ export class SystemRegistryHostPluginHandler {
         ? String(params.action ?? params.actionId ?? params.id ?? params.command ?? '')
         : fn
     const normalizedAction = rawAction.toLowerCase().replace(/[-_\s]/g, '')
+
+    if (normalizedAction === 'gettogglestates') {
+      if (process.platform !== 'win32') {
+        return {
+          ok: false,
+          success: false,
+          errorCode: 'PLATFORM_NOT_SUPPORTED',
+          error: t('hostPlugin.sys.tools.toggleStatesWinOnly')
+        }
+      }
+      // 读取三个开关注册表值：键/值缺失按 Windows 默认值判定，仅读取本身抛错时返回 null
+      const ps = `
+        $ErrorActionPreference = 'Stop'
+        function Read-ZToolsDword($subKey, $name) {
+          $k = $null
+          try {
+            $k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($subKey)
+            if ($null -eq $k) { return @{ status = 'missing'; value = $null } }
+            $v = $k.GetValue($name, $null)
+            if ($null -eq $v) { return @{ status = 'missing'; value = $null } }
+            return @{ status = 'ok'; value = [int]$v }
+          } catch {
+            return @{ status = 'error'; value = $null }
+          } finally {
+            if ($k) { $k.Close() }
+          }
+        }
+        $rTheme = Read-ZToolsDword 'Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize' 'AppsUseLightTheme'
+        $rHidden = Read-ZToolsDword 'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced' 'Hidden'
+        $rExt = Read-ZToolsDword 'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced' 'HideFileExt'
+        $darkMode = if ($rTheme.status -eq 'error') { $null } elseif ($rTheme.status -eq 'missing') { $false } else { $rTheme.value -eq 0 }
+        $showHiddenFiles = if ($rHidden.status -eq 'error') { $null } elseif ($rHidden.status -eq 'missing') { $false } else { $rHidden.value -eq 1 }
+        $showExtensions = if ($rExt.status -eq 'error') { $null } elseif ($rExt.status -eq 'missing') { $false } else { $rExt.value -eq 0 }
+        [PSCustomObject]@{
+          darkMode = $darkMode
+          showHiddenFiles = $showHiddenFiles
+          showExtensions = $showExtensions
+        } | ConvertTo-Json -Compress
+      `
+      let raw: string
+      try {
+        raw = await this.#sys.runPowerShell(ps, 6_000, signal)
+      } catch (err) {
+        return {
+          ...SystemRegistryHostPluginHandler.#psFailure(err, 'READ_FAILED', t('hostPlugin.sys.tools.toggleStatesReadFailed')),
+          darkMode: null,
+          showHiddenFiles: null,
+          showExtensions: null
+        }
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(raw.trim())
+      } catch {
+        return {
+          ok: false,
+          success: false,
+          errorCode: 'READ_FAILED',
+          error: t('hostPlugin.sys.tools.toggleStatesReadFailed'),
+          darkMode: null,
+          showHiddenFiles: null,
+          showExtensions: null
+        }
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return {
+          ok: false,
+          success: false,
+          errorCode: 'READ_FAILED',
+          error: t('hostPlugin.sys.tools.toggleStatesReadFailed'),
+          darkMode: null,
+          showHiddenFiles: null,
+          showExtensions: null
+        }
+      }
+      const rec = parsed as Record<string, unknown>
+      return {
+        ok: true,
+        success: true,
+        darkMode: typeof rec.darkMode === 'boolean' ? rec.darkMode : null,
+        showHiddenFiles: typeof rec.showHiddenFiles === 'boolean' ? rec.showHiddenFiles : null,
+        showExtensions: typeof rec.showExtensions === 'boolean' ? rec.showExtensions : null
+      }
+    }
 
     if (normalizedAction === 'lockscreen' || normalizedAction === 'lock' || normalizedAction === 'lockworkstation') {
       if (process.platform === 'win32') {
@@ -1286,50 +1457,106 @@ export class SystemRegistryHostPluginHandler {
 
     if (normalizedAction === 'togglehiddenfiles') {
       if (process.platform === 'win32') {
-        const advKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced'
-        const q = await this.#sys.runCommand('reg', ['query', advKey, '/v', 'Hidden'], 5_000, signal)
-        const currentlyShown = /0x1\b/i.test(q.stdout)
-        const nextVal = currentlyShown ? '2' : '1'
-        const res = await this.#sys.runCommand('reg', ['add', advKey, '/v', 'Hidden', '/t', 'REG_DWORD', '/d', nextVal, '/f'], 5_000, signal)
-        return {
-          ok: res.exitCode === 0,
-          success: res.exitCode === 0,
-          action: rawAction,
-          showHiddenFiles: nextVal === '1'
-        }
+        return this.#toggleExplorerAdvancedFlag(
+          rawAction,
+          'Hidden',
+          1,
+          2,
+          'showHiddenFiles',
+          'hostPlugin.sys.tools.hiddenFilesToggleFailed',
+          signal
+        )
       }
       return { ok: false, success: false, errorCode: 'PLATFORM_NOT_SUPPORTED', error: t('hostPlugin.sys.tools.hiddenFilesWinOnly') }
     }
 
     if (normalizedAction === 'togglefileextensions') {
       if (process.platform === 'win32') {
-        const advKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced'
-        const q = await this.#sys.runCommand('reg', ['query', advKey, '/v', 'HideFileExt'], 5_000, signal)
-        const currentlyHidden = /0x1\b/i.test(q.stdout)
-        const nextVal = currentlyHidden ? '0' : '1'
-        const res = await this.#sys.runCommand('reg', ['add', advKey, '/v', 'HideFileExt', '/t', 'REG_DWORD', '/d', nextVal, '/f'], 5_000, signal)
-        return {
-          ok: res.exitCode === 0,
-          success: res.exitCode === 0,
-          action: rawAction,
-          showExtensions: nextVal === '0'
-        }
+        return this.#toggleExplorerAdvancedFlag(
+          rawAction,
+          'HideFileExt',
+          0,
+          1,
+          'showExtensions',
+          'hostPlugin.sys.tools.fileExtToggleFailed',
+          signal
+        )
       }
       return { ok: false, success: false, errorCode: 'PLATFORM_NOT_SUPPORTED', error: t('hostPlugin.sys.tools.fileExtWinOnly') }
     }
 
     if (normalizedAction === 'toggledarkmode' || normalizedAction === 'toggletheme') {
       if (process.platform === 'win32') {
-        const themeKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize'
-        const q = await this.#sys.runCommand('reg', ['query', themeKey, '/v', 'AppsUseLightTheme'], 5_000, signal)
-        const isLight = /0x1\b/i.test(q.stdout)
-        const nextVal = isLight ? '0' : '1'
-        const res = await this.#sys.runCommand('reg', ['add', themeKey, '/v', 'AppsUseLightTheme', '/t', 'REG_DWORD', '/d', nextVal, '/f'], 5_000, signal)
+        // 同时写入 AppsUseLightTheme 与 SystemUsesLightTheme（基于 AppsUseLightTheme 取反），再广播 WM_SETTINGCHANGE("ImmersiveColorSet")
+        const ps = `
+          $ErrorActionPreference = 'Stop'
+          ${SystemRegistryHostPluginHandler.#PS_IS_ACCESS_DENIED}
+          $sub = 'Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize'
+          $key = $null
+          $status = 'TOGGLE_FAILED'
+          try {
+            $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($sub)
+            $cur = $key.GetValue('AppsUseLightTheme', $null)
+            $isLight = if ($null -eq $cur) { $true } else { ([int]$cur) -ne 0 }
+            $nextVal = if ($isLight) { 0 } else { 1 }
+            $key.SetValue('AppsUseLightTheme', $nextVal, [Microsoft.Win32.RegistryValueKind]::DWord)
+            $key.SetValue('SystemUsesLightTheme', $nextVal, [Microsoft.Win32.RegistryValueKind]::DWord)
+            $vApps = $key.GetValue('AppsUseLightTheme', $null)
+            $vSys = $key.GetValue('SystemUsesLightTheme', $null)
+            if ($null -ne $vApps -and $null -ne $vSys -and ([int]$vApps) -eq $nextVal -and ([int]$vSys) -eq $nextVal) {
+              try {
+                if (-not ('Win32.ZToolsSettingBroadcast' -as [type])) {
+                  Add-Type -MemberDefinition '[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -Name ZToolsSettingBroadcast -Namespace Win32
+                }
+                $resPtr = [UIntPtr]::Zero
+                [void][Win32.ZToolsSettingBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'ImmersiveColorSet', 0x0002, 3000, [ref]$resPtr)
+              } catch {
+                $null = $_
+              }
+              $status = if ($nextVal -eq 0) { 'OK:DARK' } else { 'OK:LIGHT' }
+            } else {
+              $status = 'VERIFY_FAILED'
+            }
+          } catch {
+            if (Test-ZToolsAccessDenied $_) { $status = 'ACCESS_DENIED' } else { throw }
+          } finally {
+            if ($key) { $key.Close() }
+          }
+          Write-Output $status
+        `
+        let out: string
+        try {
+          out = await this.#sys.runPowerShell(ps, 10_000, signal)
+        } catch (err) {
+          return { action: rawAction, ...SystemRegistryHostPluginHandler.#psFailure(err, 'TOGGLE_FAILED', t('hostPlugin.sys.tools.darkModeToggleFailed')) }
+        }
+        const status = SystemRegistryHostPluginHandler.#lastStatusLine(out)
+        if (status === 'OK:DARK' || status === 'OK:LIGHT') {
+          return {
+            ok: true,
+            success: true,
+            action: rawAction,
+            darkMode: status === 'OK:DARK'
+          }
+        }
+        if (status === 'ACCESS_DENIED') {
+          return { ok: false, success: false, action: rawAction, errorCode: 'PERMISSION_DENIED', error: t('hostPlugin.sys.tools.darkModeToggleFailed') }
+        }
+        if (status === 'VERIFY_FAILED') {
+          return {
+            ok: false,
+            success: false,
+            action: rawAction,
+            errorCode: 'VERIFY_FAILED',
+            error: t('hostPlugin.sys.tools.toggleUnconfirmed', { output: status })
+          }
+        }
         return {
-          ok: res.exitCode === 0,
-          success: res.exitCode === 0,
+          ok: false,
+          success: false,
           action: rawAction,
-          darkMode: nextVal === '0'
+          errorCode: 'TOGGLE_FAILED',
+          error: t('hostPlugin.sys.tools.toggleUnconfirmed', { output: out.trim().slice(0, 200) || t('hostPlugin.sys.emptyOutput') })
         }
       }
       return { ok: false, success: false, errorCode: 'PLATFORM_NOT_SUPPORTED', error: t('hostPlugin.sys.tools.darkModeWinOnly') }

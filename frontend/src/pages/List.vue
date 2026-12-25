@@ -1,12 +1,12 @@
 <script setup>
-import { ChevronLeftIcon, ChevronRightIcon, ChevronsLeftIcon, ChevronsRightIcon, ExternalLinkIcon, SearchIcon } from '@lucide/vue'
-import { ref, computed, onActivated, onDeactivated, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ChevronLeftIcon, ChevronRightIcon, ChevronsLeftIcon, ChevronsRightIcon, ExternalLinkIcon, RotateCwIcon, SearchIcon } from '@lucide/vue'
+import { ref, computed, inject, nextTick, onActivated, onDeactivated, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import PluginCard3D from '@/components/PluginCard3D.vue'
 import SkeletonCard from '@/components/SkeletonCard.vue'
 import ActionPanelModal from '@/declarative/components/ActionPanelModal.vue'
-import { RcBannerLink, RcButton, RcEmpty, RcSegmented, RcSelect } from '@/components/base'
+import { RcAlert, RcBannerLink, RcButton, RcEmpty, RcSegmented, RcSelect } from '@/components/base'
 
 import { useNavStore } from '@/stores/nav'
 import { usePluginsStore } from '@/stores/plugins'
@@ -33,6 +33,7 @@ import {
   resolveCategoryKey
 } from '@/utils/pluginCategories'
 import { resolveErrorMessage } from '@/utils/errorMessage'
+import { confirmDialog } from '@/utils/confirmDialog'
 
 const { t } = useAppI18n()
 const nav = useNavStore()
@@ -45,6 +46,8 @@ const route = useRoute()
 const router = useRouter()
 const { toastError, toastSuccess, toastWarning } = useToast()
 const { checkPluginCompat } = useVersionCompat()
+// 滚动容器归主布局管
+const mainScroll = inject('mainScroll', null)
 
 const CATEGORY_PREVIEW_LIMIT = 8
 // 每页固定 20 条，不提供每页条数切换
@@ -58,11 +61,14 @@ const pageSize = ref(PAGE_SIZE)
 const category = ref(normalizeCategoryRouteParam(route.params.category || ''))
 const loading = ref(false)
 const isFetching = ref(false)
+const hasLoadedOnce = ref(false)
 const loadingLocalPlugins = ref(false)
 const error = ref('')
 const isPageActive = ref(true)
 let loadRequestId = 0
 let needsReloadOnActivate = false
+// 当前列表取自哪一版目录：后台换了新目录时据此判断是否需要重取
+let renderedCatalogRevision = pluginsStore.catalogRevision
 
 // 是否为"全部"分类视图（需要分组展示）
 const isAllCategory = computed(() => !category.value || category.value === '')
@@ -101,14 +107,15 @@ const sourceCounts = ref({ all: null, official: null, community: null })
 let sourceCountsKey = ''
 let sourceCountsRequest = 0
 
-async function refreshSourceCounts({ requestCategory, requestKeyword, isFav }) {
+async function refreshSourceCounts({ requestCategory, requestKeyword, isFav, catalogChanged = false }) {
   const favIds = isFav ? Array.from(pluginsStore.favorites) : null
   const key = `${requestCategory}|${requestKeyword}|${favIds ? favIds.join(',') : ''}`
   // 只切换来源时数量不变，不重新统计，也不闪烁
-  if (key === sourceCountsKey) return
+  if (key === sourceCountsKey && !catalogChanged) return
   sourceCountsKey = key
   const requestId = ++sourceCountsRequest
-  sourceCounts.value = { all: null, official: null, community: null }
+  // 目录在后台更新时先留着原来的数字，统计完直接替换
+  if (!catalogChanged) sourceCounts.value = { all: null, official: null, community: null }
   if (favIds && favIds.length === 0) {
     sourceCounts.value = { all: 0, official: 0, community: 0 }
     return
@@ -122,7 +129,10 @@ async function refreshSourceCounts({ requestCategory, requestKeyword, isFav }) {
   }
   if (requestId !== sourceCountsRequest) return
   // 统计失败时不记住这组条件，下次加载（如网络恢复后重试）重新统计
-  if (!counts) sourceCountsKey = ''
+  if (!counts) {
+    sourceCountsKey = ''
+    if (catalogChanged) return
+  }
   const next = {}
   for (const type of SOURCE_TYPES) {
     const total = Number(counts?.[type])
@@ -148,14 +158,15 @@ const switchMarketSort = async (nextSort) => {
   await load()
 }
 
-const categoriesReady = computed(() => categoriesStore.loaded || categoriesStore.error)
+// 分类有内置的 8 类可用就算就绪，不等远程返回
+const categoriesReady = computed(
+  () => categoriesStore.items.length > 0 || categoriesStore.loaded || Boolean(categoriesStore.error)
+)
 // 当前系统上一个插件都没有的分类不显示（正在查看的分类保留，免得页面没有选中项）
 const visibleMarketCategories = computed(() =>
   (categoriesStore.sidebarCategories || []).filter((c) => pluginsStore.isCategoryVisible(resolveCategoryKey(c), category.value))
 )
-const isInitialLoading = computed(
-  () => loading.value || categoriesStore.loading || (!categoriesStore.loaded && !categoriesStore.error)
-)
+const isInitialLoading = computed(() => loading.value || !hasLoadedOnce.value || !categoriesReady.value)
 
 // 使用 Store 的状态
 const installedSet = computed(() => pluginsStore.installedSet)
@@ -201,12 +212,12 @@ const buildPreviewGroups = (categories) =>
     }
   })
 
-const fetchCategoryOverview = async (categoriesPromise, requestId, sortOptionsPayload = {}) => {
+const fetchCategoryOverview = async (categorySource, requestId, sortOptionsPayload = {}, silent = false) => {
   const nextGroups = []
   let catalogTotal = 0
 
   if (typeof pluginsStore.loadCategoryOverview === 'function') {
-    const categories = await categoriesPromise
+    const categories = await categorySource
     if (requestId !== loadRequestId) return null
 
     const groups = buildPreviewGroups(categories)
@@ -269,7 +280,7 @@ const fetchCategoryOverview = async (categoriesPromise, requestId, sortOptionsPa
   }
 
   const [categories, catalogResult] = await Promise.all([
-    categoriesPromise,
+    categorySource,
     pluginsStore.loadWithCache({ sourceType: 'all', page: 1, per_page: 1 })
   ])
   if (requestId !== loadRequestId) return null
@@ -320,14 +331,92 @@ const fetchCategoryOverview = async (categoriesPromise, requestId, sortOptionsPa
   if (failedCount === groups.length && groups.length > 0) {
     throw new Error(t('market.categoryPreviewFailed'))
   }
-  if (failedCount > 0) {
+  if (failedCount > 0 && !silent) {
     toastWarning(t('market.partialCategoryFailed', { count: failedCount }, failedCount))
   }
   catalogTotal = catalogResult.total
   return { nextGroups, catalogTotal }
 }
 
-const load = async () => {
+/** 进入列表时同步已安装状态，并在后台批量检查更新，不阻塞列表渲染 */
+function checkInstalledInBackground() {
+  const doBatchCheck = () => {
+    pluginsStore
+      .checkInstalledUpdates()
+      .catch((e) => console.warn('批量检查更新失败:', e))
+  }
+
+  if (pluginsStore.installedSet.size > 0) {
+    // 非首次加载，直接用已有的 installedPlugins 批量检查
+    doBatchCheck()
+    return
+  }
+
+  // 首次加载时获取本地插件列表，完成后再批量检查
+  loadingLocalPlugins.value = true
+  pluginsStore
+    .fetchInstalledPlugins()
+    .then(() => {
+      doBatchCheck()
+    })
+    .catch((e) => {
+      console.warn('获取本地插件列表失败:', e)
+    })
+    .finally(() => {
+      loadingLocalPlugins.value = false
+    })
+}
+
+/**
+ * 记住键盘焦点所在的插件，返回在新列表里找回它的函数。
+ * 同一插件可能出现在多个分类预览里，要连同所在分组一起比对，否则焦点会跳到别的分组。
+ */
+function captureCardFocus() {
+  const pluginId = getPluginId(focusedPlugin.value)
+  const group = getListNavGroup(focusedCardIndex.value)
+  const activeEl = document.activeElement
+  const hadDomFocus = Boolean(
+    listContainerRef.value?.contains(activeEl) && activeEl.closest('[data-nav-index]')
+  )
+
+  return () => {
+    if (pluginId) {
+      const nextIndex = currentDisplayList.value.findIndex(
+        (plugin, index) => getPluginId(plugin) === pluginId && getListNavGroup(index) === group
+      )
+      if (nextIndex < 0) {
+        // 该插件已不在当前页，动作面板继续开着会作用到别的插件上
+        actionPanelVisible.value = false
+      } else if (nextIndex !== focusedCardIndex.value) {
+        focusedCardIndex.value = nextIndex
+        gridNav.resetAnchor()
+      }
+    }
+    if (!hadDomFocus) return
+    // 卡片换位时浏览器会丢掉其中的焦点，等新顺序渲染完再还回去
+    nextTick(() => {
+      if (document.activeElement && document.activeElement !== document.body) return
+      if (activeEl.isConnected) activeEl.focus({ preventScroll: true })
+      else focusCurrentCard()
+    })
+  }
+}
+
+function applyLoadResult({ groups = [], list = [], count = 0 }, keepFocus = false) {
+  const restoreFocus = keepFocus ? captureCardFocus() : null
+  previewGroups.value = groups
+  items.value = list
+  total.value = count
+  error.value = ''
+  renderedCatalogRevision = pluginsStore.catalogRevision
+  restoreFocus?.()
+}
+
+/**
+ * @param {{ silent?: boolean }} [options] silent：后台换了新目录后更新当前列表，
+ * 不显示加载状态、不提示失败，焦点与滚动位置保持不变
+ */
+const load = async ({ silent = false } = {}) => {
   const requestId = ++loadRequestId
   const requestCategory = category.value || ''
   const requestPage = page.value
@@ -335,43 +424,31 @@ const load = async () => {
   const requestKeyword = searchKeyword.value
   const requestIsCategoryOverview =
     requestCategory === '' && requestKeyword === '' && selectedSourceType.value === 'all'
-  const hasWarmCache =
-    Boolean(pluginsStore.hasFreshCatalog?.()) &&
-    (categoriesStore.loaded || Boolean(categoriesStore.error))
-  if (!hasWarmCache) {
-    loading.value = true
+  if (!silent) {
+    // 内存里有目录就直接换内容，不闪骨架；目录过期由 store 在后台刷新
+    const hasWarmCache =
+      categoriesReady.value &&
+      Boolean(pluginsStore.hasFreshCatalog?.() || pluginsStore.hasDisplayableCatalog?.())
+    if (!hasWarmCache) {
+      loading.value = true
+    }
+    isFetching.value = true
+    error.value = ''
   }
-  isFetching.value = true
-  error.value = ''
   try {
     const isFav = requestCategory === FAVORITES_CATEGORY_ID
-    void refreshSourceCounts({ requestCategory: isFav ? '' : requestCategory, requestKeyword, isFav })
-    const categoriesPromise = categoriesStore.fetchCategories()
-
-    // 批量检查更新的公共函数（后台执行，不阻塞列表渲染）
-    const doBatchCheck = () => {
-      pluginsStore
-        .checkInstalledUpdates()
-        .catch((e) => console.warn('批量检查更新失败:', e))
-    }
-
-    // 首次加载时获取本地插件列表，完成后再批量检查
-    if (pluginsStore.installedSet.size === 0) {
-      loadingLocalPlugins.value = true
-      pluginsStore
-        .fetchInstalledPlugins()
-        .then(() => {
-          doBatchCheck()
-        })
-        .catch((e) => {
-          console.warn('获取本地插件列表失败:', e)
-        })
-        .finally(() => {
-          loadingLocalPlugins.value = false
-        })
-    } else {
-      // 非首次加载，直接用已有的 installedPlugins 批量检查
-      doBatchCheck()
+    void refreshSourceCounts({
+      requestCategory: isFav ? '' : requestCategory,
+      requestKeyword,
+      isFav,
+      catalogChanged: silent
+    })
+    let categorySource = categoriesStore.items
+    if (!silent) {
+      // 远程分类只补充数量字段，分组用已有的内置分类即可，不等它返回
+      const categoriesRequest = categoriesStore.fetchCategories()
+      categorySource = categoriesStore.items.length > 0 ? categoriesStore.items : categoriesRequest
+      checkInstalledInBackground()
     }
 
     let requestSort = selectedSort.value
@@ -379,7 +456,7 @@ const load = async () => {
       pluginStats.enabled && pluginStats.summaries && Object.keys(pluginStats.summaries).length > 0
         ? pluginStats.summaries
         : null
-    if (requestSort === 'downloads' || requestSort === 'users') {
+    if (!silent && (requestSort === 'downloads' || requestSort === 'users')) {
       if (!pluginStats.enabled) {
         pluginsStore.setMarketSort('default')
         requestSort = 'default'
@@ -408,21 +485,20 @@ const load = async () => {
     }
 
     if (requestIsCategoryOverview) {
-      const overviewResult = await fetchCategoryOverview(categoriesPromise, requestId, extraSortParams)
+      const overviewResult = await fetchCategoryOverview(categorySource, requestId, extraSortParams, silent)
       if (!overviewResult || requestId !== loadRequestId) return
 
-      previewGroups.value = overviewResult.nextGroups
-      items.value = []
       // 一个插件可以属于多个分类；总数取当前系统目录的去重结果，不累加分类或预览数量。
-      total.value = overviewResult.catalogTotal
+      applyLoadResult(
+        { groups: overviewResult.nextGroups, count: overviewResult.catalogTotal },
+        silent
+      )
     } else if (isFav) {
       // 收藏页：通过 IDs 批量获取，支持分页
       const favIds = Array.from(pluginsStore.favorites)
       if (!favIds || favIds.length === 0) {
         if (requestId !== loadRequestId) return
-        previewGroups.value = []
-        items.value = []
-        total.value = 0
+        applyLoadResult({}, silent)
         return
       }
 
@@ -435,11 +511,10 @@ const load = async () => {
       })
 
       if (requestId !== loadRequestId) return
-      previewGroups.value = []
-      items.value = result.list
-      total.value = result.total
+      if (silent && moveToLastPageIfGone(result, requestPage, requestPageSize)) return
+      applyLoadResult({ list: result.list, count: result.total }, silent)
     } else {
-      // 普通列表（走内存缓存，3分钟内不重复请求）
+      // 普通列表（直接查内存目录，过期由 store 后台刷新）
       const result = await pluginsStore.loadWithCache({
         category: requestCategory,
         sourceType: selectedSourceType.value,
@@ -449,21 +524,61 @@ const load = async () => {
         ...extraSortParams
       })
       if (requestId !== loadRequestId) return
-      previewGroups.value = []
-      items.value = result.list
-      total.value = result.total
+      if (silent && moveToLastPageIfGone(result, requestPage, requestPageSize)) return
+      applyLoadResult({ list: result.list, count: result.total }, silent)
     }
   } catch (e) {
     if (requestId !== loadRequestId) return
+    if (silent) {
+      console.warn('[List] 目录更新后刷新列表失败，保留当前内容:', e)
+      return
+    }
     error.value = resolveErrorMessage(e, 'common.unknownError')
     toastError(t('market.loadListFailed', { reason: error.value }))
   } finally {
     if (requestId === loadRequestId) {
       loading.value = false
       isFetching.value = false
+      hasLoadedOnce.value = true
     }
   }
 }
+
+/** 新目录里的插件变少、当前页已不存在时退到最后一页，避免停在空白页 */
+function moveToLastPageIfGone(result, requestPage, requestPageSize) {
+  if (requestPage <= 1 || result.list?.length > 0 || !(result.total > 0)) return false
+  page.value = Math.max(1, Math.ceil(result.total / requestPageSize))
+  void load({ silent: true })
+  return true
+}
+
+/** 后台换了新目录后更新当前列表；正在进行的加载会直接读到新目录，不重复触发 */
+function reloadForNewCatalog() {
+  if (isFetching.value || pluginsStore.catalogRevision === renderedCatalogRevision) return
+  void load({ silent: true })
+}
+
+watch(
+  () => pluginsStore.catalogRevision,
+  () => {
+    // 不在前台时由 onActivated 补上
+    if (isPageActive.value) reloadForNewCatalog()
+  }
+)
+
+// 冷启动后马上进市场时，首次查询还不知道装了哪些插件，已安装的排不到前面；列表读到后按新顺序更新一次
+watch(
+  () => pluginsStore.installedListLoaded,
+  (loaded) => {
+    if (!loaded) return
+    if (!isPageActive.value) {
+      needsReloadOnActivate = true
+      return
+    }
+    // 首次加载或切换分类还没完成时，由这次接替它并保留失败提示，否则出错了用户看不到
+    void load({ silent: hasLoadedOnce.value && !isFetching.value })
+  }
+)
 
 function syncRouteFilterAndReload(rawCategory, rawQuery) {
   const nextCategory = normalizeCategoryRouteParam(rawCategory || '')
@@ -520,7 +635,32 @@ const goCategory = (categoryIdOrName) => {
 const handlePaginationChange = async (nextPage) => {
   page.value = Math.max(1, Number(nextPage) || 1)
   resetListFocus()
-  await load()
+  const loaded = load()
+  const requestId = loadRequestId
+  await loaded
+  // 连续翻页以最后一次为准；没翻成功或已经离开时不动，否则会改到别的页面的位置
+  if (requestId !== loadRequestId || error.value || !isPageActive.value) return
+  mainScroll?.scrollToTop()
+}
+
+const retryingCatalog = ref(false)
+
+/** 市场目录没有加载成功时手动重试；成功后提示随 store 状态消失，列表由 catalogRevision 的监听换成完整目录 */
+const retryCatalog = async () => {
+  if (retryingCatalog.value) return
+  retryingCatalog.value = true
+  try {
+    const recovered = await pluginsStore.retryCatalog()
+    if (!recovered) {
+      // 断网时一点就失败，加载态几乎看不到，要明确告诉用户已经重试过；已经离开市场就不打扰，回来时说明还在
+      if (isPageActive.value) toastWarning(t('market.catalogUnavailableTitle'))
+    } else if (categoriesStore.error) {
+      // 分类和目录是一起失败的，网络恢复后不必让用户再到侧栏点一次
+      void categoriesStore.fetchCategories(true)
+    }
+  } finally {
+    retryingCatalog.value = false
+  }
 }
 
 const openApp = async (id) => {
@@ -675,6 +815,35 @@ const hasCardActions = computed(() => !isInitialLoading.value && !error.value &&
 const emptySearch = computed(() => !!searchKeyword.value && !isInitialLoading.value && !isFetching.value && !error.value && !currentDisplayList.value.length)
 defineExpose({ hasCardActions })
 
+// 确认框还开着（含卸载进行中）时为真，重复触发不再叠一层
+let isUninstallDialogOpen = false
+
+/** 市场里的卸载（卡片按钮与动作面板）统一先确认 */
+function confirmUninstall(plugin) {
+  const pid = getPluginId(plugin)
+  if (!pid || isUninstallDialogOpen) return
+  isUninstallDialogOpen = true
+  confirmDialog({
+    title: t('market.uninstallConfirmTitle', { name: getLocalizedPluginName(plugin) }),
+    content: t('details.uninstallConfirmContent'),
+    okText: t('common.uninstall'),
+    cancelText: t('common.cancel'),
+    okType: 'danger',
+    afterClose: () => {
+      isUninstallDialogOpen = false
+    },
+    onOk: async () => {
+      try {
+        const res = await pluginsStore.uninstallPlugin(pid)
+        if (!res?.success) throw new Error(resolveErrorMessage(res, 'common.unknownError'))
+        toastSuccess(t('market.uninstallSuccess'))
+      } catch (err) {
+        toastError(t('market.uninstallFailed', { reason: resolveErrorMessage(err, 'common.unknownError') }))
+      }
+    }
+  })
+}
+
 const activePluginActions = computed(() => {
   const p = focusedPlugin.value
   if (!p) return []
@@ -753,18 +922,7 @@ const activePluginActions = computed(() => {
         title: t('market.actionUninstallPlugin'),
         icon: 'trash',
         style: 'destructive',
-        onAction: async () => {
-          try {
-            const res = await pluginsStore.uninstallPlugin(pid)
-            if (res?.success === false) {
-              toastError(t('market.uninstallFailed', { reason: resolveErrorMessage(res, 'common.unknownError') }))
-            } else {
-              toastSuccess(t('market.uninstallSuccess'))
-            }
-          } catch (err) {
-            toastError(t('market.uninstallFailed', { reason: resolveErrorMessage(err, 'common.unknownError') }))
-          }
-        }
+        onAction: () => confirmUninstall(p)
       }
     })
   }
@@ -961,10 +1119,12 @@ onMounted(() => {
 onActivated(() => {
   isPageActive.value = true
   if (route.name && route.name !== ROUTES.LIST.name) return
-  const synced = syncRouteFilterAndReload(route.params.category, route.query.q)
-  if (!synced && needsReloadOnActivate) {
+  if (syncRouteFilterAndReload(route.params.category, route.query.q)) return
+  if (needsReloadOnActivate) {
     needsReloadOnActivate = false
     load()
+  } else {
+    reloadForNewCatalog()
   }
 })
 
@@ -1011,7 +1171,6 @@ onBeforeUnmount(() => {
         <RcSelect
           :value="selectedSort"
           :options="sortOptions"
-          size="small"
           class="market-sort-select"
           :aria-label="t('market.sortLabel')"
           @change="switchMarketSort"
@@ -1028,6 +1187,21 @@ onBeforeUnmount(() => {
         </RcButton>
       </div>
     </header>
+    <!-- 市场目录没有加载成功：说明现在只有内置插件，搜索不到时也要看得见，免得被当成市场里没有 -->
+    <RcAlert
+      v-if="pluginsStore.catalogUnavailable"
+      class="market-catalog-alert"
+      type="warning"
+      show-icon
+      :message="t('market.catalogUnavailableTitle')"
+      :description="t('market.catalogUnavailableDesc')"
+    >
+      <template #action>
+        <RcButton variant="secondary" size="sm" :icon="RotateCwIcon" :loading="retryingCatalog" @click="retryCatalog">
+          {{ t('common.retry') }}
+        </RcButton>
+      </template>
+    </RcAlert>
     <!-- 加载骨架屏：等分类和插件列表都就绪后再渲染 -->
     <div
       v-if="isInitialLoading"
@@ -1097,6 +1271,7 @@ onBeforeUnmount(() => {
             @open="goDetails"
             @open-app="openApp"
             @download="handleDownload"
+            @uninstall="confirmUninstall(p)"
             @plugin-updated="onPluginUpdated"
           />
         </div>
@@ -1141,6 +1316,7 @@ onBeforeUnmount(() => {
         @open="goDetails"
         @open-app="openApp"
         @download="handleDownload"
+        @uninstall="confirmUninstall(p)"
         @plugin-updated="onPluginUpdated"
       />
     </div>
@@ -1228,6 +1404,11 @@ onBeforeUnmount(() => {
   min-width: 124px;
 }
 
+/* 加上列间距 8，与下方卡片相隔 12px，和卡片之间的间距一致 */
+.market-catalog-alert {
+  margin-bottom: 4px;
+}
+
 .market-submit {
   flex-shrink: 0;
 }
@@ -1238,11 +1419,7 @@ onBeforeUnmount(() => {
 
 .is-list-card-focused {
   border-radius: var(--rc-radius-lg);
-  box-shadow: var(--rc-focus-ring);
-}
-
-.is-list-card-focused:focus-visible {
-  outline: none;
+  box-shadow: var(--rc-current-ring);
 }
 
 .is-list-card-focused:has(:focus-visible) {

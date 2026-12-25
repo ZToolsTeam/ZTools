@@ -8,6 +8,7 @@
 
 import router from '@/router'
 import { t } from '@/i18n'
+import { isAuxiliaryWindowContext } from '@/utils/windowContext'
 
 /**
  * 内置插件唯一标识
@@ -42,25 +43,6 @@ export function isPluginApiAvailable() {
   } catch {
     return false
   }
-}
-
-/**
- * 判断当前渲染上下文是否处于不承载工作台主路由的辅助窗口（极客悬浮条或独立分离插件窗）
- * @returns {boolean}
- */
-function isDetachedAuxiliaryWindow() {
-  if (typeof window === 'undefined') return false
-  const mode = window.__ztoolsWindowMode
-  const search = window.location?.search || ''
-  const hash = window.location?.hash || ''
-  const isLauncher =
-    mode === 'launcher' || search.includes('mode=launcher') || hash.includes('launcher')
-  const isPopout =
-    mode === 'popout' ||
-    search.includes('popout=1') ||
-    hash.startsWith('#/popout/') ||
-    hash.includes('/popout/')
-  return isLauncher || isPopout
 }
 
 /**
@@ -140,7 +122,7 @@ export async function openInternalPlugin(pluginId, payload, options = {}) {
     // 极客悬浮条与独立分离插件窗不承载工作台路由，需委托主窗口展开并跳转目标路由
     if (
       !options.router &&
-      isDetachedAuxiliaryWindow() &&
+      isAuxiliaryWindowContext() &&
       typeof window !== 'undefined' &&
       typeof window.__ztoolsLauncher?.expandToDashboard === 'function'
     ) {

@@ -13,7 +13,7 @@
       :aria-label="t('geekTrigger.switchAria')"
       @click="triggerGeekMode"
     >
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <svg class="[stroke-width:var(--rc-icon-stroke-width)]" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="3" y="9" width="18" height="6" rx="2" />
         <path d="M7 12h6" />
       </svg>
@@ -164,11 +164,6 @@ onBeforeUnmount(() => {
   color: var(--rc-text-primary);
 }
 
-.launcher-trigger:focus-visible {
-  outline: none;
-  box-shadow: var(--rc-focus-ring);
-}
-
 .guide-card {
   display: flex;
   flex-direction: column;
@@ -289,12 +284,6 @@ onBeforeUnmount(() => {
 @keyframes guide-blink {
   to {
     visibility: hidden;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .guide-caret {
-    animation: none;
   }
 }
 

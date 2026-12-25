@@ -112,11 +112,6 @@ const close = (event) => {
   color: var(--rc-text-primary);
 }
 
-.rc-dialog-close:focus-visible {
-  outline: none;
-  box-shadow: var(--rc-focus-ring);
-}
-
 .rc-dialog-title {
   margin: 0;
   color: var(--rc-text-primary);

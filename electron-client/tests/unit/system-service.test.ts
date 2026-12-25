@@ -11,6 +11,7 @@ import { FileSystemService } from '../../src/main/services/file-system-service.j
 import {
   createSystemBrowserUrlAdapter,
   createSystemPowerAdapter,
+  interpretWindowsEmptyTrashOutput,
   parseBrowserWindowTitle,
   readSystemBatteryStatus,
   resolveSystemVolumePath,
@@ -20,6 +21,7 @@ import {
   type SystemPowerAction,
   type SystemPowerAdapter
 } from '../../src/main/services/system-service.js'
+import type { AudioController } from '../../src/main/platform/macos/audio-controller.js'
 import type { WindowRegistry } from '../../src/main/windows/window-registry.js'
 
 const mainCaller: CallerIdentity = { type: 'main', webContentsId: 1 }
@@ -420,4 +422,160 @@ test('SystemService.getDiskUsage 对不存在的路径返回 FILE_NOT_FOUND 而�
       error.code === errorCodes.fileNotFound &&
       error.message === 'Drive or volume path not found'
   )
+})
+
+test('toggle-caffeinate 与全局 power_session 共用同一会话，不与 plugin 私有会话互相干扰', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-caffeinate-global-'))
+  const registry = { onRemoved: () => () => {} } as unknown as WindowRegistry
+  const files = new FileSystemService(registry, path.join(root, 'Cache'))
+  const activeBlockers = new Set<number>()
+  let nextId = 1
+  const adapter: SystemAdapter = {
+    appName: 'ZTools',
+    appVersion: '1.3.3.6',
+    isDev: true,
+    paths: {
+      app: root, home: root, appData: root, userData: root,
+      desktop: root, documents: root, downloads: root, music: root, pictures: root, videos: root
+    },
+    isDarkMode: () => false,
+    setDarkMode: () => {},
+    async showNotification() {},
+    async getFileIcon() { return '' },
+    async getNativeId() { return '00000000' },
+    startPreventSleep() {
+      const id = nextId++
+      activeBlockers.add(id)
+      return id
+    },
+    stopPreventSleep(id) {
+      activeBlockers.delete(id)
+    }
+  }
+  const service = new SystemService(files, registry, adapter, 'win32')
+  const caffeineCaller: CallerIdentity = { type: 'plugin', webContentsId: 10, pluginId: 'caffeine' }
+  const systemToolsCaller: CallerIdentity = { type: 'plugin', webContentsId: 11, pluginId: 'system-tools' }
+
+  try {
+    // 1. caffeine 以 scope: 'global' 开启后，toggle-caffeinate 立即将其切换为关闭
+    const started = service.managePowerSession({ action: 'start', scope: 'global', mode: 'display' }, caffeineCaller)
+    assert.equal(started.active, true)
+    assert.equal(started.scope, 'global')
+    assert.equal(activeBlockers.size, 1)
+
+    const toggledOff = await service.executeSystemAction('toggle-caffeinate')
+    assert.deepEqual(toggledOff.state, { caffeinated: false })
+    assert.equal(activeBlockers.size, 0)
+    assert.equal(service.managePowerSession({ action: 'status', scope: 'global' }, systemToolsCaller).active, false)
+
+    // 2. toggle-caffeinate 再次开启后，caffeine 和 system-tools 查询全局状态均为 active: true
+    const toggledOn = await service.executeSystemAction('toggle-caffeinate')
+    assert.deepEqual(toggledOn.state, { caffeinated: true })
+    assert.equal(service.managePowerSession({ action: 'status', scope: 'global' }, caffeineCaller).active, true)
+    assert.equal(service.managePowerSession({ action: 'status', scope: 'global' }, systemToolsCaller).active, true)
+
+    // 3. 插件私有作用域不受全局会话影响
+    assert.equal(service.managePowerSession({ action: 'status', scope: 'plugin' }, caffeineCaller).active, false)
+  } finally {
+    service.stop()
+    files.stop()
+    await fs.rm(root, { recursive: true, force: true })
+  }
+  assert.equal(activeBlockers.size, 0)
+})
+
+test('system_execute_action 假成功修复：非 macOS 动作如实报不支持，volume-set 严格校验 0~100，empty-trash 真实失败报错', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ztools-actions-fix-'))
+  const registry = { onRemoved: () => () => {} } as unknown as WindowRegistry
+  const files = new FileSystemService(registry, path.join(root, 'Cache'))
+  const volumeCalls: number[] = []
+  const fakeAudio = {
+    async list() { return [] },
+    async change(req: { volume?: number }) {
+      if (typeof req.volume === 'number') volumeCalls.push(req.volume)
+      return { volume: req.volume ?? 0, muted: false }
+    }
+  } as unknown as AudioController
+  const adapter: SystemAdapter = {
+    appName: 'ZTools',
+    appVersion: '1.3.3.6',
+    isDev: true,
+    paths: {
+      app: root, home: root, appData: root, userData: root,
+      desktop: root, documents: root, downloads: root, music: root, pictures: root, videos: root
+    },
+    isDarkMode: () => false,
+    setDarkMode: () => {},
+    async showNotification() {},
+    async getFileIcon() { return '' },
+    async getNativeId() { return '00000000' },
+    startPreventSleep: () => 1,
+    stopPreventSleep: () => {}
+  }
+  const winService = new SystemService(files, registry, adapter, 'win32', undefined, undefined, fakeAudio)
+  const linuxService = new SystemService(files, registry, adapter, 'linux', undefined, undefined, fakeAudio)
+
+  try {
+    // 非 macOS 平台不再伪报成功
+    for (const actionKey of ['toggle-hidden-files', 'toggle-desktop-icons', 'toggle-wifi'] as const) {
+      const res = await winService.executeSystemAction(actionKey)
+      assert.equal(res.success, false)
+      assert.equal(res.errorCode, 'PLATFORM_NOT_SUPPORTED')
+    }
+
+    // 非 Windows/macOS 平台清空回收站返回不支持
+    const linuxTrash = await linuxService.executeSystemAction('empty-trash')
+    assert.equal(linuxTrash.success, false)
+    assert.equal(linuxTrash.errorCode, 'PLATFORM_NOT_SUPPORTED')
+
+    // Windows 清空回收站输出解析：仅确认为空或本来为空才成功，其余失败如实报错
+    assert.deepEqual(interpretWindowsEmptyTrashOutput('OK'), { success: true, message: 'Trash emptied' })
+    assert.deepEqual(interpretWindowsEmptyTrashOutput('ALREADY_EMPTY'), {
+      success: true,
+      message: 'Trash is already empty',
+      alreadyEmpty: true
+    })
+    const remaining = interpretWindowsEmptyTrashOutput('REMAINING:4')
+    assert.equal(remaining.success, false)
+    assert.equal(remaining.errorCode, 'EMPTY_TRASH_INCOMPLETE')
+    assert.equal(remaining.remaining, 4)
+    const clearFailed = interpretWindowsEmptyTrashOutput('CLEAR_FAILED:文件被占用')
+    assert.equal(clearFailed.success, false)
+    assert.equal(clearFailed.errorCode, 'EMPTY_TRASH_FAILED')
+    assert.match(clearFailed.message, /文件被占用/)
+    const unconfirmed = interpretWindowsEmptyTrashOutput('')
+    assert.equal(unconfirmed.success, false)
+    assert.equal(unconfirmed.errorCode, 'EMPTY_TRASH_FAILED')
+
+    // volume-set 严格校验 0~100 有限数值（缺失与越界全部抛 invalidRequest，0 与 100 合法）
+    for (const badParams of [
+      {},
+      { volume: -1 },
+      { volume: 101 },
+      { volume: Number.NaN },
+      { volume: Number.POSITIVE_INFINITY },
+      { volume: '50' as unknown as number },
+      { level: -0.1 }
+    ]) {
+      await assert.rejects(
+        winService.executeSystemAction('volume-set', badParams),
+        (err: unknown) => err instanceof ZToolsError && err.code === errorCodes.invalidRequest
+      )
+    }
+    const zero = await winService.executeSystemAction('volume-set', { volume: 0 })
+    assert.equal(zero.success, true)
+    assert.deepEqual(zero.state, { volume: 0 })
+    const thirty = await winService.executeSystemAction('volume-set', { volume: 30 })
+    assert.equal(thirty.success, true)
+    assert.deepEqual(thirty.state, { volume: 30 })
+    const full = await winService.executeSystemAction('volume-set', { volume: 100 })
+    assert.equal(full.success, true)
+    assert.deepEqual(full.state, { volume: 100 })
+    assert.deepEqual(volumeCalls, [0, 30, 100])
+  } finally {
+    winService.stop()
+    linuxService.stop()
+    files.stop()
+    await fs.rm(root, { recursive: true, force: true })
+  }
 })

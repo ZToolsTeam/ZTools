@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch, nextTick, onMounted } from 'vue'
+import { ref, computed, watch, nextTick, onBeforeUnmount, onMounted, provide } from 'vue'
 import ShortcutKeys from '@/components/base/ShortcutKeys.vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -27,17 +27,81 @@ const pluginsStore = usePluginsStore()
 
 const mainScrollRef = ref(null)
 const activePage = ref(null)
-const workbenchScrollPositions = new Map()
 
 const isDeclarativeView = computed(() => route.name === 'declarative')
 
-function onMainScroll(event) {
-  if (isDeclarativeView.value) return
-  const target = event?.target || mainScrollRef.value
-  if (target && typeof target.scrollTop === 'number' && route.fullPath) {
-    workbenchScrollPositions.set(route.fullPath, target.scrollTop)
-  }
+// 各工作台页面共用下面这一个滚动容器，滚动位置统一在这里管理：离开页面时按地址记下；
+// 后退、前进或退出插件时放回原处，打开新页面从顶部开始，只变查询参数时还是同一页，不动
+const workbenchScrollPositions = new Map()
+let historyTarget = ''
+let restoredFullPath = ''
+// 返回时页面内容可能还没加载全，高度不够放不回原处：记下目标和当时停住的位置，等页面通知内容到齐再补一次
+let pendingRestore = null
+
+// 同一个地址，跳转时可能是中文原文，从历史记录回来却是编码后的；重新解析一遍，写法就一致了
+const scrollKeyOf = ({ name, params, query }) => router.resolve({ name, params, query }).fullPath
+
+function setMainScrollTop(top) {
+  if (mainScrollRef.value) mainScrollRef.value.scrollTop = top
 }
+
+function restoreMainScroll(top) {
+  setMainScrollTop(top)
+  const stoppedAt = mainScrollRef.value?.scrollTop ?? top
+  // 滚动位置可能带小数，差 1px 以内算已经到位
+  pendingRestore = top - stoppedAt > 1 ? { top, stoppedAt } : null
+}
+
+function finishMainScrollRestore() {
+  const pending = pendingRestore
+  pendingRestore = null
+  // 等待期间用户自己滚动过，就不再挪动
+  if (!pending || !mainScrollRef.value || Math.abs(mainScrollRef.value.scrollTop - pending.stoppedAt) > 1) return
+  setMainScrollTop(pending.top)
+}
+
+// 路由对象看不出是后退还是打开新页面，先由历史记录的通知记下要去的地址；步数为 0 是直接改地址，算打开新页面
+const stopHistoryListener = router.options.history.listen((location, _from, { delta }) => {
+  historyTarget = delta !== 0 ? location : ''
+})
+const stopScrollSync = router.afterEach((to, from, failure) => {
+  const isExitingPlugin =
+    from.name === ROUTES.DECLARATIVE.name && to.fullPath === nav.lastWorkbenchRoute?.fullPath
+  const isHistoryNavigation = historyTarget === to.fullPath
+  // 连续后退时前一次会被取消，它的失败通知不能清掉后一次的记录
+  if (isHistoryNavigation || !failure) historyTarget = ''
+  if (failure) return
+
+  const isReturning = isHistoryNavigation || isExitingPlugin
+  restoredFullPath = isReturning ? to.fullPath : ''
+  pendingRestore = null
+  if (to.path === from.path) return
+
+  // 这时页面还没有切换，读到的是旧页面的位置
+  if (isWorkbenchRouteName(from.name) && mainScrollRef.value) {
+    workbenchScrollPositions.set(scrollKeyOf(from), mainScrollRef.value.scrollTop)
+  }
+  if (!isReturning) {
+    // 立刻回顶：新页面自带的定位（如留言深链）随后就开始滚动，等到下一拍再设会把它取消
+    setMainScrollTop(0)
+    return
+  }
+  // 放回原处要等返回的页面渲染出来，否则会按旧页面的高度截断
+  const savedTop = workbenchScrollPositions.get(scrollKeyOf(to)) ?? 0
+  nextTick(() => restoreMainScroll(savedTop))
+})
+onBeforeUnmount(() => {
+  stopHistoryListener()
+  stopScrollSync()
+})
+
+provide('mainScroll', {
+  scrollToTop: () => setMainScrollTop(0),
+  /** 当前页面是返回来的、位置已经放回原处；页面自带的定位（如留言深链）不要再滚一次 */
+  isRestored: () => Boolean(restoredFullPath) && restoredFullPath === route.fullPath,
+  /** 页面后加载的内容到齐后调用：返回时因页面不够高没放回原处的，补放一次 */
+  finishRestore: finishMainScrollRestore
+})
 
 // 工作台核心页按路由名单实例复用，避免按分类/插件 ID/无害查询参数堆叠多个 keep-alive 实例
 const routeViewKey = computed(() => {
@@ -53,7 +117,7 @@ onMounted(() => {
   pluginsStore.refreshCategoryCounts()
 })
 
-// 根据路由同步导航状态、记录打开插件前的工作台路由，并在进出未分离插件时保存/恢复主内容区滚动位置
+// 根据路由同步导航状态，并记录打开插件前的工作台路由
 watch(
   () => ({
     name: route.name,
@@ -72,29 +136,9 @@ watch(
 
     if (isWorkbenchRouteName(toRoute.name)) {
       nav.recordWorkbenchRoute(toRoute)
-      if (fromRoute?.name === 'declarative') {
-        nav.markEnteredDeclarative(false)
-        const savedScrollTop = workbenchScrollPositions.get(toRoute.fullPath) ?? 0
-        nextTick(() => {
-          if (mainScrollRef.value) {
-            mainScrollRef.value.scrollTop = savedScrollTop
-          }
-        })
-      }
+      if (fromRoute?.name === 'declarative') nav.markEnteredDeclarative(false)
     } else if (toRoute.name === 'declarative') {
-      if (fromRoute && isWorkbenchRouteName(fromRoute.name)) {
-        if (
-          fromRoute.fullPath &&
-          !workbenchScrollPositions.has(fromRoute.fullPath) &&
-          mainScrollRef.value &&
-          typeof mainScrollRef.value.scrollTop === 'number'
-        ) {
-          workbenchScrollPositions.set(fromRoute.fullPath, mainScrollRef.value.scrollTop)
-        }
-        nav.markEnteredDeclarative(true)
-      } else {
-        nav.markEnteredDeclarative(false)
-      }
+      nav.markEnteredDeclarative(Boolean(fromRoute && isWorkbenchRouteName(fromRoute.name)))
     }
   },
   { immediate: true }
@@ -181,7 +225,6 @@ useKeymap(KEYMAP_SCOPES.GLOBAL, {
           background: 'var(--rc-canvas)',
           padding: '0'
         }"
-        @scroll.passive="onMainScroll"
       >
         <WakeHotkeyGuideBanner v-if="!isDeclarativeView" />
         <router-view v-slot="{ Component }">

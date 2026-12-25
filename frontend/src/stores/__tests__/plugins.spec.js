@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { setActivePinia, createPinia } from 'pinia'
+import { setActivePinia, createPinia, storeToRefs } from 'pinia'
 import {
   CATALOG_SNAPSHOT_MAX_CHARS,
   HIDDEN_BUNDLED_CONFIG_KEY,
@@ -8,6 +8,8 @@ import {
   sanitizeRecentUsedAt
 } from '../plugins'
 import { BUNDLED_PLUGIN_IDS } from '@/utils/bundledPlugins'
+import { PLUGIN_CATEGORIES } from '@/utils/pluginCategories'
+import router from '@/router'
 import { getLocalizedPluginDescription, getLocalizedPluginName } from '@/utils/pluginI18n'
 import PluginAPI from '../../../public/js/cef-ipc/src/api/plugin.js'
 
@@ -431,6 +433,32 @@ describe('usePluginsStore', () => {
       expect(store.installedSet.has('calculator')).toBe(true)
       expect(store.installedSet.has('local-tool')).toBe(true)
       expect(window.ztools.config.set).not.toHaveBeenCalled()
+    })
+
+    it('[竞态] 同时发起多次读取：先发起的也等到最新结果再返回，不会拿着空列表当成一个都没装', async () => {
+      const store = usePluginsStore()
+      const pending = []
+      apiMocks.getLocalPlugins.mockImplementation(() => new Promise((resolve) => pending.push(resolve)))
+      let firstDone = false
+      const first = store.fetchInstalledPlugins().then((list) => {
+        firstDone = true
+        return list
+      })
+      const second = store.fetchInstalledPlugins()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(pending.length).toBeGreaterThan(0)
+
+      // 第一次的宿主结果先到，但它已经不是最新的
+      const readLatest = pending.pop()
+      pending.forEach((resolve) => resolve([{ pluginId: 'old-tool' }]))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(firstDone).toBe(false)
+      expect(store.installedSet.has('old-tool')).toBe(false)
+
+      readLatest([{ pluginId: 'local-tool' }])
+      const [firstList, secondList] = await Promise.all([first, second])
+      expect(firstList).toBe(secondList)
+      expect(store.installedSet.has('local-tool')).toBe(true)
     })
 
     it('配置服务整体不可用时仍从宿主加载普通插件', async () => {
@@ -1142,6 +1170,103 @@ describe('usePluginsStore', () => {
       expect(listeners.size).toBe(1)
       expect(store.installingSet.has(pid)).toBe(false)
     })
+
+    describe('装完是否自动打开', () => {
+      const other = 'another-plugin'
+      const stayAt = (path) => {
+        router.currentRoute.value = router.resolve(path)
+      }
+      const setup = () => {
+        const store = usePluginsStore()
+        const bus = installBus(store)
+        apiMocks.installPluginNative.mockImplementation(async (id) => ({ success: true, operationId: `op-${id}` }))
+        const openPlugin = vi.spyOn(store, 'openPlugin').mockResolvedValue({ success: true })
+        const finish = (id, result = { success: true }) => bus.emit({ pluginId: id, operationId: `op-${id}`, ...result })
+        const start = async (id, options) => {
+          const done = store.installPlugin(id, options)
+          await vi.advanceTimersByTimeAsync(0)
+          return { done }
+        }
+        return { store, openPlugin, start, finish }
+      }
+
+      beforeEach(() => stayAt('/list/system'))
+      afterEach(() => stayAt('/'))
+
+      it.each([
+        ['详情页', '/plugin/ocr'],
+        ['插件市场', '/list/system?q=ocr'],
+        ['首页', '/']
+      ])('从%s发起，装完时还停在原页就打开；中途去看了别的再回来也算', async (_name, path) => {
+        stayAt(path)
+        const { openPlugin, start, finish } = setup()
+        const { done } = await start(pid)
+        stayAt('/about')
+        stayAt(path)
+        finish(pid)
+        await expect(done).resolves.toMatchObject({ success: true })
+        expect(openPlugin).toHaveBeenCalledExactlyOnceWith(pid)
+      })
+
+      it.each([
+        ['去了别的页面', '/about'],
+        ['打开了别的插件', '/declarative/json-format'],
+        ['换到另一个分类', '/list/media'],
+        ['换了搜索词', '/list/system?q=pdf']
+      ])('装完时已经%s：不打开，仍按安装成功返回', async (_name, path) => {
+        const { store, openPlugin, start, finish } = setup()
+        const { done } = await start(pid)
+        stayAt(path)
+        finish(pid)
+        await expect(done).resolves.toMatchObject({ success: true, pluginId: pid })
+        expect(openPlugin).not.toHaveBeenCalled()
+        expect(store.installedSet.has(pid)).toBe(true)
+      })
+
+      it('连着装两个：先装完的不打开，免得打断另一个；最后一个装完才打开', async () => {
+        const { openPlugin, start, finish } = setup()
+        const first = await start(pid)
+        const second = await start(other)
+        finish(pid)
+        await expect(first.done).resolves.toMatchObject({ success: true })
+        expect(openPlugin).not.toHaveBeenCalled()
+
+        finish(other)
+        await expect(second.done).resolves.toMatchObject({ success: true })
+        expect(openPlugin).toHaveBeenCalledExactlyOnceWith(other)
+      })
+
+      it('另一个安装失败后不再算进行中；其他插件在更新也不影响', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+        const { store, openPlugin, start, finish } = setup()
+        const first = await start(pid)
+        const second = await start(other)
+        const failed = expect(second.done).rejects.toThrow('校验失败')
+        finish(other, { success: false, error: '校验失败' })
+        await failed
+
+        store.startDownload('updating-plugin')
+        finish(pid)
+        await first.done
+        expect(openPlugin).toHaveBeenCalledExactlyOnceWith(pid)
+        errorSpy.mockRestore()
+      })
+
+      it('调用方要求不打开，或安装失败时都不打开', async () => {
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+        const { openPlugin, start, finish } = setup()
+        const silent = await start(pid, { autoOpen: false })
+        finish(pid)
+        await silent.done
+
+        const broken = await start(other)
+        const failed = expect(broken.done).rejects.toThrow('磁盘空间不足')
+        finish(other, { success: false, error: '磁盘空间不足' })
+        await failed
+        expect(openPlugin).not.toHaveBeenCalled()
+        errorSpy.mockRestore()
+      })
+    })
   })
 })
 
@@ -1617,4 +1742,322 @@ describe('性能优化与快照持久化契约（markRaw / 独立快照文件 / 
       warnSpy.mockRestore()
     })
   })
+})
+
+describe('目录过期时先显示已有数据，后台再刷新', () => {
+  const CATALOG_TTL_MS = 5 * 60 * 1000
+  const REFRESH_COOLDOWN_MS = 15 * 1000
+  const oldTool = { pluginId: 'old-tool', name: '旧工具', category: '系统工具', downloads: 10, downloadUrl: 'https://cdn.example.com/old.zip' }
+  const newTool = { pluginId: 'new-tool', name: '新工具', category: '系统工具', downloads: 20, downloadUrl: 'https://cdn.example.com/new.zip' }
+  let warnSpy
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    setActivePinia(createPinia())
+    setupZtools()
+    catalogMocks.load.mockReset().mockResolvedValue([])
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    warnSpy.mockRestore()
+  })
+
+  const flush = () => vi.advanceTimersByTimeAsync(0)
+  const findIds = async (store, ids) =>
+    (await store.loadWithCache({ ids, page: 1, per_page: 10 })).list.map((p) => p.pluginId)
+
+  /** 已同步过一次旧目录、随后过期的 store */
+  const createExpiredStore = async () => {
+    catalogMocks.load.mockResolvedValueOnce([oldTool])
+    const store = usePluginsStore()
+    await store.loadWithCache({ page: 1, per_page: 10 })
+    vi.advanceTimersByTime(CATALOG_TTL_MS + 1)
+    expect(store.hasFreshCatalog()).toBe(false)
+    expect(catalogMocks.load).toHaveBeenCalledTimes(1)
+    return store
+  }
+
+  it('列表和分类概览立即返回已有数据，同时触发也只刷新一次，成功后目录版本号加一', async () => {
+    const store = await createExpiredStore()
+    let resolveRemote
+    catalogMocks.load.mockImplementationOnce(() => new Promise((resolve) => { resolveRemote = resolve }))
+    const revision = store.catalogRevision
+
+    const [ids, overview] = await Promise.all([
+      findIds(store, ['old-tool', 'new-tool']),
+      store.loadCategoryOverview([{ id: 'system', name: '系统工具' }], 100),
+      store.loadWithCache({ category: 'system', page: 1, per_page: 10 })
+    ])
+    expect(ids).toEqual(['old-tool'])
+    expect(overview.groups[0].plugins.map((p) => p.pluginId)).toContain('old-tool')
+    await flush()
+    expect(catalogMocks.load).toHaveBeenCalledTimes(2)
+    expect(store.catalogRevision).toBe(revision)
+
+    resolveRemote([newTool])
+    await flush()
+    expect(store.catalogRevision).toBe(revision + 1)
+    expect(await findIds(store, ['old-tool', 'new-tool'])).toEqual(['new-tool'])
+    expect(catalogMocks.load).toHaveBeenCalledTimes(2)
+  })
+
+  it('[故障] 刷新失败时保留已有数据、版本号不变、不报错；冷却期内不再请求，过后由下一次查询重新触发', async () => {
+    const store = await createExpiredStore()
+    const revision = store.catalogRevision
+    catalogMocks.load.mockRejectedValueOnce(new Error('离线'))
+
+    expect(await findIds(store, ['old-tool'])).toEqual(['old-tool'])
+    await flush()
+    expect(await findIds(store, ['old-tool'])).toEqual(['old-tool'])
+    await flush()
+    expect(store.catalogRevision).toBe(revision)
+    expect(store.getCatalogEntry('old-tool')).toMatchObject({ pluginId: 'old-tool' })
+    expect(store.error).toBe(null)
+    expect(catalogMocks.load).toHaveBeenCalledTimes(2)
+
+    vi.advanceTimersByTime(REFRESH_COOLDOWN_MS + 1)
+    catalogMocks.load.mockResolvedValueOnce([newTool])
+    await findIds(store, ['old-tool'])
+    await flush()
+    expect(catalogMocks.load).toHaveBeenCalledTimes(3)
+    expect(await findIds(store, ['old-tool', 'new-tool'])).toEqual(['new-tool'])
+  })
+
+  it('[故障] 后台刷新抛错只记日志、不会变成未处理的拒绝，之后还能再次触发', async () => {
+    const store = usePluginsStore()
+    const refreshInBackground = vi.fn().mockRejectedValue(new Error('目录内容异常'))
+    const manager = { hasFreshCatalog: () => false, refreshInBackground, _catalog: [] }
+    await expect(store._refreshStaleCatalog(manager)).resolves.toBeUndefined()
+    await store._refreshStaleCatalog(manager)
+    expect(refreshInBackground).toHaveBeenCalledTimes(2)
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('后台刷新市场目录失败'), expect.anything())
+    // 刷新结束后不能在 store 上留下未声明的 null 字段：设置页的快捷键弹窗会对整个 store 做 storeToRefs，遇到就抛错白屏
+    expect(() => storeToRefs(store)).not.toThrow()
+  })
+
+  it('同步安装记录仍要等最新目录，不用过期目录判断', async () => {
+    const store = await createExpiredStore()
+    store.installedListLoaded = true
+    store.installedSet = new Set(['old-tool', 'new-tool'])
+    let resolveRemote
+    catalogMocks.load.mockImplementationOnce(() => new Promise((resolve) => { resolveRemote = resolve }))
+
+    let ids
+    const pending = store.getCatalogInstalledPluginIds().then((value) => { ids = value })
+    await flush()
+    expect(ids).toBeUndefined()
+    resolveRemote([newTool])
+    await pending
+    expect(ids).toEqual(['new-tool'])
+  })
+
+  it('getCatalogEntry 只读内存：没有目录或只有内置清单时返回 null，也不发请求', async () => {
+    const store = usePluginsStore()
+    expect(store.getCatalogEntry('old-tool')).toBe(null)
+    await store.ensureLocalCatalog()
+    expect(store.getCatalogItems().length).toBeGreaterThan(0)
+    expect(store.getCatalogEntry(BUNDLED_PLUGIN_IDS[0])).toBe(null)
+    expect(catalogMocks.load).not.toHaveBeenCalled()
+  })
+
+  it('首次启动没有本地快照：始终不按内置清单统计分类，同步前和失败后 8 个分类都可见；成功后按市场目录统计', async () => {
+    const start = async () => {
+      setActivePinia(createPinia())
+      let settle
+      catalogMocks.load.mockImplementationOnce(() => new Promise((resolve, reject) => { settle = { resolve, reject } }))
+      const store = usePluginsStore()
+      const warming = store.warmCatalogForSearch()
+      await flush()
+      // 搜索已经能用内置清单，但不能据此把其他分类当成空分类藏起来
+      expect(store.getCatalogItems().length).toBeGreaterThan(0)
+      expect(store.categoryCounts).toBe(null)
+      for (const { id } of PLUGIN_CATEGORIES) expect(store.isCategoryVisible(id)).toBe(true)
+      return { store, warming, settle }
+    }
+
+    const online = await start()
+    online.settle.resolve([oldTool])
+    await online.warming
+    expect(online.store.categoryCounts.system).toBeGreaterThan(0)
+    expect(online.store.isCategoryVisible('other')).toBe(false)
+
+    const offline = await start()
+    offline.settle.reject(new Error('离线'))
+    await offline.warming
+    expect(offline.store.categoryCounts).toBe(null)
+    for (const { id } of PLUGIN_CATEGORIES) expect(offline.store.isCategoryVisible(id)).toBe(true)
+  })
+
+  describe('市场目录没有加载成功（断网且没有本地快照）', () => {
+    const loadOffline = async () => {
+      catalogMocks.load.mockRejectedValueOnce(new Error('离线'))
+      const store = usePluginsStore()
+      await store.loadWithCache({ page: 1, per_page: 10 })
+      return store
+    }
+
+    it('同步有结论前不提示，失败后才提示', async () => {
+      let fail
+      catalogMocks.load.mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject }))
+      const store = usePluginsStore()
+      const warming = store.warmCatalogForSearch()
+      await flush()
+      expect(store.getCatalogItems().length).toBeGreaterThan(0)
+      expect(store.catalogUnavailable).toBe(false)
+
+      fail(new Error('离线'))
+      await warming
+      expect(store.catalogUnavailable).toBe(true)
+    })
+
+    it('重试跳过失败后的冷却时间；仍失败时保持提示，成功后提示消失、列表换成完整目录', async () => {
+      const store = await loadOffline()
+      expect(store.catalogUnavailable).toBe(true)
+      expect(await findIds(store, ['new-tool'])).toEqual([])
+
+      catalogMocks.load.mockRejectedValueOnce(new Error('还是离线'))
+      await expect(store.retryCatalog()).resolves.toBe(false)
+      expect(store.catalogUnavailable).toBe(true)
+      expect(catalogMocks.load).toHaveBeenCalledTimes(2)
+
+      let resolveRemote
+      catalogMocks.load.mockImplementationOnce(() => new Promise((resolve) => { resolveRemote = resolve }))
+      const revision = store.catalogRevision
+      const retrying = store.retryCatalog()
+      await flush()
+      expect(store.catalogUnavailable).toBe(true)
+      resolveRemote([newTool])
+      await expect(retrying).resolves.toBe(true)
+      expect(store.catalogUnavailable).toBe(false)
+      expect(store.catalogRevision).toBe(revision + 1)
+      expect(await findIds(store, ['new-tool'])).toEqual(['new-tool'])
+      expect(store.categoryCounts.system).toBeGreaterThan(0)
+    })
+
+    it('网络恢复后不点重试，冷却时间一过照常查询也会恢复', async () => {
+      const store = await loadOffline()
+      vi.advanceTimersByTime(REFRESH_COOLDOWN_MS + 1)
+      catalogMocks.load.mockResolvedValueOnce([newTool])
+      expect(await findIds(store, ['new-tool'])).toEqual(['new-tool'])
+      expect(store.catalogUnavailable).toBe(false)
+    })
+
+    it('本机有快照，或内存里已有市场目录时，断网也不提示', async () => {
+      setupZtools({ configValues: { 'plugins.catalog_snapshot': JSON.stringify([oldTool]) } })
+      const withSnapshot = await loadOffline()
+      expect(await findIds(withSnapshot, ['old-tool'])).toEqual(['old-tool'])
+      expect(withSnapshot.catalogUnavailable).toBe(false)
+
+      setActivePinia(createPinia())
+      setupZtools()
+      catalogMocks.load.mockReset()
+      const expired = await createExpiredStore()
+      catalogMocks.load.mockRejectedValueOnce(new Error('离线'))
+      await findIds(expired, ['old-tool'])
+      await flush()
+      expect(expired.catalogUnavailable).toBe(false)
+    })
+
+    it('[异常] 重试过程中抛错时返回 false，不往外抛', async () => {
+      const store = await loadOffline()
+      store._getCatalogManager = () => ({ ensureCatalog: vi.fn().mockRejectedValue(new Error('目录内容异常')) })
+      await expect(store.retryCatalog()).resolves.toBe(false)
+      expect(store.catalogUnavailable).toBe(true)
+    })
+  })
+
+  it('ensureLocalCatalog 只读本地快照，不等也不触发远程；读不到快照时不抛错', async () => {
+    setupZtools({ configValues: { 'plugins.catalog_snapshot': JSON.stringify([oldTool]) } })
+    const store = usePluginsStore()
+    const revision = store.catalogRevision
+    await store.ensureLocalCatalog()
+    expect(store.getCatalogEntry(' OLD-TOOL ')).toMatchObject({ pluginId: 'old-tool', downloadUrl: oldTool.downloadUrl })
+    expect(store.getCatalogEntry('missing')).toBe(null)
+    expect(store.catalogRevision).toBe(revision + 1)
+    expect(catalogMocks.load).not.toHaveBeenCalled()
+
+    setActivePinia(createPinia())
+    window.ztools.config.get = vi.fn().mockRejectedValue(new Error('配置服务不可用'))
+    const offline = usePluginsStore()
+    await expect(offline.ensureLocalCatalog()).resolves.toBeUndefined()
+    expect(offline.getCatalogEntry('old-tool')).toBe(null)
+  })
+
+  it('首页推荐多取已安装的数量作为候选，去掉已安装的插件后仍够展示', async () => {
+    catalogMocks.load.mockResolvedValue(
+      Array.from({ length: 12 }, (_, i) => ({ pluginId: `rec-${i}`, name: `推荐 ${i}`, category: '系统工具', downloads: 1000 - i }))
+    )
+    const store = usePluginsStore()
+    store.installedSet = new Set(['rec-0', 'rec-1', 'rec-2'])
+    await store.loadRecommendedPlugins(8)
+    expect(store.recommendedItems.map((p) => p.pluginId)).toEqual(Array.from({ length: 11 }, (_, i) => `rec-${i}`))
+    expect(store.recommendedItems.filter((p) => !store.installedSet.has(p.pluginId))).toHaveLength(8)
+  })
+})
+
+describe('启动时读取收藏与最近使用', () => {
+  let warnSpy
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    setupZtools()
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => warnSpy.mockRestore())
+
+  /** 只看配置读取：已安装列表、云端同步和目录预热都不参与 */
+  const createStore = () => {
+    const store = usePluginsStore()
+    store.fetchInstalledPlugins = vi.fn().mockResolvedValue()
+    store.fetchFavoritePlugins = vi.fn().mockResolvedValue()
+    store.warmCatalogForSearch = vi.fn().mockResolvedValue()
+    store.syncFromCloud = vi.fn().mockResolvedValue()
+    return store
+  }
+
+  it('互不依赖的四项一起读取；旧键没有收藏时才接着读新键', async () => {
+    const pendingReads = new Map()
+    window.ztools.config.get = vi.fn((key) => new Promise((resolve) => pendingReads.set(key, resolve)))
+    const store = createStore()
+    const done = store.init()
+    expect([...pendingReads.keys()].sort()).toEqual([
+      'favorite_plugins', 'plugins.favorites_at', 'plugins.recents', 'plugins.recents_at'
+    ])
+
+    pendingReads.get('favorite_plugins')('[]')
+    pendingReads.get('plugins.favorites_at')('{}')
+    pendingReads.get('plugins.recents')('["ocr"]')
+    pendingReads.get('plugins.recents_at')('{}')
+    await vi.waitFor(() => expect(pendingReads.has('plugins.favorites')).toBe(true))
+    pendingReads.get('plugins.favorites')('["json-tool"]')
+    await done
+    expect([...store.favorites]).toEqual(['json-tool'])
+    expect(store.recents).toEqual(['ocr'])
+  })
+
+  it('旧键里已有收藏时直接使用，不再读新键', async () => {
+    setupZtools({ configValues: { favorite_plugins: '["legacy-fav"]', 'plugins.favorites': '["other"]' } })
+    const store = createStore()
+    await store.init()
+    expect([...store.favorites]).toEqual(['legacy-fav'])
+    expect(window.ztools.config.get.mock.calls.map(([key]) => key)).not.toContain('plugins.favorites')
+  })
+
+  it.each(['favorite_plugins', 'plugins.favorites', 'plugins.favorites_at', 'plugins.recents', 'plugins.recents_at'])(
+    '[故障] %s 读取失败时收藏与最近使用整体留空，不影响加载已安装插件',
+    async (brokenKey) => {
+      window.ztools.config.get = vi.fn(async (key, fallback) => {
+        if (key === brokenKey) throw new Error('配置文件损坏')
+        return key === 'plugins.favorites' || key === 'plugins.recents' ? '["ocr"]' : fallback
+      })
+      const store = createStore()
+      await store.init()
+      expect(store.favorites.size).toBe(0)
+      expect(store.recents).toEqual([])
+      expect(store.fetchInstalledPlugins).toHaveBeenCalledOnce()
+    }
+  )
 })

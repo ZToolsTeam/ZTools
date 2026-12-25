@@ -7,7 +7,7 @@ import { computed, useAttrs } from 'vue'
  * 统一下拉选择：客户端各页面与插件的 Form.Dropdown / List.Dropdown 都用它。
  * 底层是 antd Select（键盘选择、搜索、分组、虚拟滚动沿用其行为），图标换成 Lucide，外观由下方样式统一。
  * 用法与 a-select 相同：v-model:value、options（分组写 { label, options: [...] }）、show-search、size 等原样透传。
- * size：small（工具栏、筛选条，高 26）/ middle（表单，高 32，默认）。
+ * size：small（工具栏、筛选条，高 28）/ middle（表单，高 32，默认）。
  */
 defineOptions({ inheritAttrs: false })
 const props = defineProps({
@@ -54,7 +54,7 @@ const popupClass = computed(() => ['rc-select-popup', props.popupClassName].filt
 
 :global(.rc-select.ant-select-focused .ant-select-selector),
 :global(.rc-select.ant-select-open .ant-select-selector) {
-  border-color: var(--rc-accent) !important;
+  border-color: transparent !important;
   box-shadow: var(--rc-focus-ring) !important;
 }
 

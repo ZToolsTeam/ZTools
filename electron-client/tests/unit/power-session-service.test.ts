@@ -157,3 +157,82 @@ test('[失败重试] 释放插件会话时系统暂时无法停止断言，保�
   t.mock.timers.tick(1000)
   assert.equal(active.size, 0)
 })
+
+test('scope 参数校验：只接受 plugin / global，返回体带回 scope 字段', () => {
+  validateMethodParams('system_power_session', { action: 'status', scope: 'plugin' })
+  validateMethodParams('system_power_session', { action: 'toggle', scope: 'global', mode: 'display' })
+  for (const badScope of ['all', '', 123, true, null]) {
+    assert.throws(() => validateMethodParams('system_power_session', { action: 'status', scope: badScope }))
+  }
+  const { service } = fixture()
+  try {
+    assert.equal(service.execute({ action: 'status' }, caller).scope, 'plugin')
+    assert.equal(service.execute({ action: 'status', scope: 'global' }, caller).scope, 'global')
+    assert.throws(() => service.execute({ action: 'status', scope: 'invalid' as unknown as 'plugin' }, caller))
+  } finally {
+    service.stop()
+  }
+})
+
+test('scope=global 跨插件共享同一个会话，releasePlugin 只释放开启者，releaseWindow 释放同窗口开启的全局会话', () => {
+  const { service, active } = fixture()
+  const caffeineCaller: CallerIdentity = {
+    type: 'main',
+    webContentsId: 10,
+    attributedPlugin: { pluginId: 'caffeine', sessionId: 's-caf', permissions: new Set(['system']), source: 'installed' }
+  }
+  const systemToolsCaller: CallerIdentity = {
+    type: 'main',
+    webContentsId: 11,
+    attributedPlugin: { pluginId: 'system-tools', sessionId: 's-sys', permissions: new Set(['system']), source: 'installed' }
+  }
+  const hostCaller: CallerIdentity = { type: 'main', webContentsId: 0 }
+
+  try {
+    // 1. caffeine 开启全局会话，system-tools 能立即看到并操作，不与 plugin 作用域冲突
+    const started = service.execute({ action: 'start', scope: 'global', mode: 'display', durationMinutes: 30 }, caffeineCaller)
+    assert.equal(started.active, true)
+    assert.equal(started.scope, 'global')
+    assert.equal(active.size, 1)
+
+    const seenBySystemTools = service.execute({ action: 'status', scope: 'global' }, systemToolsCaller)
+    assert.equal(seenBySystemTools.active, true)
+    assert.equal(seenBySystemTools.durationMinutes, 30)
+    assert.equal(seenBySystemTools.scope, 'global')
+    // 插件私有作用域互不影响
+    assert.equal(service.execute({ action: 'status', scope: 'plugin' }, caffeineCaller).active, false)
+    assert.equal(service.execute({ action: 'status' }, systemToolsCaller).active, false)
+
+    // 2. 非开启者卸载不应释放全局会话，开启者卸载才释放
+    service.releasePlugin('system-tools')
+    assert.equal(service.execute({ action: 'status', scope: 'global' }, caffeineCaller).active, true)
+    assert.equal(active.size, 1)
+    service.releasePlugin('CAFFEINE')
+    assert.equal(service.execute({ action: 'status', scope: 'global' }, systemToolsCaller).active, false)
+    assert.equal(active.size, 0)
+
+    // 3. system-tools 在窗口 11 开启全局会话，caffeine 可以直接 toggle 关闭
+    service.execute({ action: 'start', scope: 'global', mode: 'display' }, systemToolsCaller)
+    const toggledOff = service.execute({ action: 'toggle', scope: 'global', mode: 'display' }, caffeineCaller)
+    assert.equal(toggledOff.active, false)
+    assert.equal(toggledOff.scope, 'global')
+    assert.equal(active.size, 0)
+
+    // 4. 窗口销毁释放从该窗口开启的全局会话，其他窗口销毁不影响
+    service.execute({ action: 'start', scope: 'global', mode: 'display' }, systemToolsCaller)
+    service.releaseWindow(10)
+    assert.equal(active.size, 1)
+    service.releaseWindow(11)
+    assert.equal(active.size, 0)
+
+    // 5. 宿主内部开启的全局会话，任何插件卸载都不会释放它
+    service.execute({ action: 'start', scope: 'global', mode: 'display' }, hostCaller)
+    service.releasePlugin('caffeine')
+    service.releasePlugin('system-tools')
+    assert.equal(service.execute({ action: 'status', scope: 'global' }, caffeineCaller).active, true)
+    assert.equal(active.size, 1)
+  } finally {
+    service.stop()
+    assert.equal(active.size, 0)
+  }
+})

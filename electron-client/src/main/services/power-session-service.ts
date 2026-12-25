@@ -1,5 +1,5 @@
 import type { CallerIdentity } from '../../contracts/capabilities.js'
-import type { SystemPowerSessionParams } from '../../contracts/method-params.js'
+import type { PowerSessionScope, SystemPowerSessionParams } from '../../contracts/method-params.js'
 
 export interface PowerSessionAdapter {
   startPreventSleep(mode?: 'display' | 'system'): number
@@ -14,7 +14,17 @@ interface PowerSession {
   startedAtMs: number
   expiresAtMs: number | null
   sessionId: number
+  /** 开启该会话的插件（小写）；宿主内部或无插件身份的调用为 null */
+  startedByPluginId: string | null
   timer?: ReturnType<typeof setTimeout>
+}
+
+/** 全局共享防止熄屏会话的归属键：所有调用方（caffeine、系统快捷操作等）共用同一个会话 */
+export const GLOBAL_POWER_SESSION_OWNER = JSON.stringify(['global', 'keep-awake'])
+
+function readPluginId(caller: CallerIdentity): string | null {
+  const raw = caller.attributedPlugin?.pluginId ?? caller.pluginId ?? null
+  return typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : null
 }
 
 /** 主进程持有定时器与电源断言；退出插件页面不影响任务，开启它的窗口销毁、插件卸载停用和应用退出会释放。 */
@@ -26,12 +36,13 @@ export class PowerSessionService {
 
   /**
    * 插件的防休眠按插件归属，不按窗口：在主窗口开启后，从悬浮条或独立窗口打开同一插件能看到并关闭它。
-   * 没有插件身份的调用仍按窗口区分。
+   * 没有插件身份的调用仍按窗口区分；scope 为 global 时所有调用方共用同一个全局会话。
    */
-  #owner(caller: CallerIdentity): string {
+  #owner(caller: CallerIdentity, scope: PowerSessionScope): string {
     if (caller.stalePluginSession) throw new Error('Plugin session has expired; please reopen the plugin')
-    const pluginId = caller.attributedPlugin?.pluginId ?? caller.pluginId ?? null
-    return pluginId ? JSON.stringify(['plugin', pluginId.toLowerCase()]) : JSON.stringify(['window', caller.webContentsId])
+    if (scope === 'global') return GLOBAL_POWER_SESSION_OWNER
+    const pluginId = readPluginId(caller)
+    return pluginId ? JSON.stringify(['plugin', pluginId]) : JSON.stringify(['window', caller.webContentsId])
   }
 
   #release(owner: string): void {
@@ -61,7 +72,9 @@ export class PowerSessionService {
   }
 
   execute(params: SystemPowerSessionParams, caller: CallerIdentity) {
-    const owner = this.#owner(caller)
+    const scope: PowerSessionScope = params.scope ?? 'plugin'
+    if (scope !== 'plugin' && scope !== 'global') throw new Error('Invalid power session scope')
+    const owner = this.#owner(caller, scope)
     let session = this.#sessions.get(owner)
     if (session?.expiresAtMs !== null && session?.expiresAtMs !== undefined && session.expiresAtMs <= Date.now()) {
       this.#release(owner)
@@ -82,7 +95,8 @@ export class PowerSessionService {
       const next: PowerSession = {
         windowId: caller.webContentsId, blockerId, mode, durationMinutes,
         startedAtMs: now, expiresAtMs: durationMinutes ? now + durationMinutes * 60000 : null,
-        sessionId: ++this.#sequence
+        sessionId: ++this.#sequence,
+        startedByPluginId: readPluginId(caller)
       }
       this.#sessions.set(owner, next)
       if (next.expiresAtMs !== null) this.#schedule(owner, next, next.expiresAtMs - now)
@@ -94,19 +108,26 @@ export class PowerSessionService {
       active: Boolean(current), mode: current?.mode ?? 'display', durationMinutes: current?.durationMinutes ?? 0,
       startedAtMs: current?.startedAtMs ?? null, expiresAtMs: current?.expiresAtMs ?? null,
       remainingMs: current?.expiresAtMs === null || !current ? null : Math.max(0, current.expiresAtMs - Date.now()),
-      sessionId: current?.sessionId ?? 0
+      sessionId: current?.sessionId ?? 0,
+      scope
     }
   }
 
-  /** 插件卸载、停用或下架后不再有界面可以关闭它的防休眠，必须一并释放（不论在哪个窗口建立） */
+  /**
+   * 插件卸载、停用或下架后不再有界面可以关闭它的防休眠，必须一并释放（不论在哪个窗口建立）。
+   * 全局共享会话只有在由该插件开启时才释放，避免卸载一个插件误关其他调用方正在使用的常亮。
+   */
   releasePlugin(pluginId: string): void {
     const target = pluginId.trim().toLowerCase()
+    if (!target) return
     const owner = JSON.stringify(['plugin', target])
     const session = this.#sessions.get(owner)
     if (session) this.#releaseSafely(owner, session)
+    const global = this.#sessions.get(GLOBAL_POWER_SESSION_OWNER)
+    if (global?.startedByPluginId === target) this.#releaseSafely(GLOBAL_POWER_SESSION_OWNER, global)
   }
 
-  /** 窗口销毁时释放从这个窗口开启的防休眠（独立窗口关闭后不能留下无人可见的断言） */
+  /** 窗口销毁时释放从这个窗口开启的防休眠（独立窗口关闭后不能留下无人可见的断言），全局会话规则相同 */
   releaseWindow(windowId: number): void {
     for (const [owner, session] of this.#sessions) {
       if (session.windowId !== windowId) continue

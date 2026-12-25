@@ -27,6 +27,7 @@ import {
 import type { WindowRegistry } from '../windows/window-registry.js'
 import type { FileSystemService } from './file-system-service.js'
 import { readSystemAvailableMemoryBytes } from '../platform/macos/memory.js'
+import { runPowerShell } from './host-plugins/shared-utils.js'
 
 export interface ProcessSummary {
   pid: number
@@ -595,13 +596,6 @@ export class ProcessService {
         return mapped
       }
 
-      const psExe = path.win32.join(
-        process.env.SystemRoot ?? 'C:\\Windows',
-        'System32',
-        'WindowsPowerShell',
-        'v1.0',
-        'powershell.exe'
-      )
       const script = [
         'Get-CimInstance Win32_Process -Property ProcessId,Name,ParentProcessId,ExecutablePath,ThreadCount,HandleCount,WorkingSetSize,PrivatePageCount,KernelModeTime,UserModeTime,SessionId,CommandLine | ForEach-Object {',
         '  [pscustomobject]@{',
@@ -620,15 +614,7 @@ export class ProcessService {
         '} | ConvertTo-Json -Compress'
       ].join('\n')
 
-      const res = await execFileAsync(psExe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
-        encoding: 'utf8',
-        timeout: 8_000,
-        maxBuffer: 16 * 1024 * 1024,
-        windowsHide: true,
-        signal
-      })
-
-      const rawText = String(res.stdout || '').trim()
+      const rawText = (await runPowerShell(script, 8_000, signal)).trim()
       const parsed: unknown = rawText ? JSON.parse(rawText) : []
       const rows: Array<Record<string, unknown>> = Array.isArray(parsed)
         ? (parsed as Array<Record<string, unknown>>)
@@ -807,13 +793,6 @@ export class ProcessService {
           }
         }
 
-        const psExe = path.win32.join(
-          process.env.SystemRoot ?? 'C:\\Windows',
-          'System32',
-          'WindowsPowerShell',
-          'v1.0',
-          'powershell.exe'
-        )
         const script = [
           `$targetPid = ${pid}`,
           '$proc = Get-CimInstance Win32_Process -Filter "ProcessId = $targetPid"',
@@ -854,14 +833,8 @@ export class ProcessService {
           '} | ConvertTo-Json -Compress'
         ].join('\n')
 
-        const res = await execFileAsync(psExe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
-          encoding: 'utf8',
-          timeout: 6_000,
-          maxBuffer: 1024 * 1024,
-          windowsHide: true,
-          signal
-        })
-        const parsed = JSON.parse(String(res.stdout || '{}').trim() || '{}')
+        const stdout = await runPowerShell(script, 6_000, signal)
+        const parsed = JSON.parse(stdout || '{}')
         return { success: true, data: parsed }
       }
 
@@ -874,13 +847,6 @@ export class ProcessService {
           return { success: true, data: { services: [] } }
         }
 
-        const psExe = path.win32.join(
-          process.env.SystemRoot ?? 'C:\\Windows',
-          'System32',
-          'WindowsPowerShell',
-          'v1.0',
-          'powershell.exe'
-        )
         const script = [
           `$targetPid = ${pid}`,
           '$items = @(Get-CimInstance Win32_Service -Filter "ProcessId = $targetPid" | ForEach-Object {',
@@ -895,14 +861,8 @@ export class ProcessService {
           '[pscustomobject]@{ services = $items } | ConvertTo-Json -Compress'
         ].join('\n')
 
-        const res = await execFileAsync(psExe, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
-          encoding: 'utf8',
-          timeout: 6_000,
-          maxBuffer: 1024 * 1024,
-          windowsHide: true,
-          signal
-        })
-        const parsed = JSON.parse(String(res.stdout || '{}').trim() || '{}')
+        const stdout = await runPowerShell(script, 6_000, signal)
+        const parsed = JSON.parse(stdout || '{}')
         const rawServices = parsed?.services
         const services = Array.isArray(rawServices) ? rawServices : rawServices ? [rawServices] : []
         return { success: true, data: { services } }

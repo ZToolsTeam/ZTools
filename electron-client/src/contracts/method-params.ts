@@ -630,19 +630,27 @@ export interface SystemPreventSleepParams {
   enable: boolean
 }
 
+/** 防休眠会话归属范围：plugin 按插件归属（默认）；global 为全局共享的同一个会话（防止熄屏统一状态） */
+export type PowerSessionScope = 'plugin' | 'global'
+
 export interface SystemPowerSessionParams {
   action: 'status' | 'start' | 'stop' | 'toggle'
   mode?: 'display' | 'system'
   durationMinutes?: number
+  scope?: PowerSessionScope
 }
 
 export type ScheduledPowerAction = 'shutdown' | 'restart' | 'lock' | 'sleep' | 'hibernate'
+
+/** 定时电源计划的时间设定方式：countdown 倒计时、clock 指定时刻（仅回显给插件界面，调度统一按 delaySeconds） */
+export type PowerScheduleTimeMode = 'countdown' | 'clock'
 
 export interface SystemPowerScheduleParams {
   op: 'status' | 'schedule' | 'cancel'
   action?: ScheduledPowerAction
   delaySeconds?: number
   force?: boolean
+  timeMode?: PowerScheduleTimeMode
 }
 
 export interface RuntimeCapabilityQueryParams {
@@ -1679,6 +1687,32 @@ function requireTriggerOwnerIdentifier(params: Record<string, unknown>, key: str
   requirePluginIdentifier(params, key)
 }
 
+export const OPEN_PINNED_CUSTOM_TARGET = 'open_pinned_custom' as const
+const MAX_PINNED_CUSTOM_KEY_LENGTH = 32_800
+const MAX_PINNED_CUSTOM_LABEL_LENGTH = 256
+
+/**
+ * 校验 open_pinned_custom 触发器的 pinKey 格式：
+ * 仅允许非空、无空字节、长度不超限且以 file: 或 system-tool: 开头并带非空后缀的受控键。
+ */
+export function isValidPinnedCustomKey(value: unknown): value is string {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > MAX_PINNED_CUSTOM_KEY_LENGTH ||
+    value.includes('\0')
+  ) {
+    return false
+  }
+  if (value.startsWith('file:')) {
+    return value.slice('file:'.length).trim().length > 0
+  }
+  if (value.startsWith('system-tool:')) {
+    return value.slice('system-tool:'.length).trim().length > 0
+  }
+  return false
+}
+
 function validateTriggerRegister(params: Record<string, unknown>): void {
   rejectUnknownKeys(params, [
     'id',
@@ -1726,8 +1760,32 @@ function validateTriggerRegister(params: Record<string, unknown>): void {
   const action = hasNestedAction ? params.action as Record<string, unknown> : {
     mode: params.actionMode, target: params.actionTarget, params: params.actionParams
   }
-  if (action.mode === 'builtin' && action.target !== 'toggle_main_window') {
-    throw new ZToolsError(errorCodes.invalidRequest, 'Unsupported built-in trigger action')
+  if (action.mode === 'builtin') {
+    if (action.target === OPEN_PINNED_CUSTOM_TARGET) {
+      const actionParams = action.params
+      if (!isRecord(actionParams)) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'action.params must be an object')
+      }
+      rejectUnknownKeys(actionParams, ['pinKey', 'label'])
+      if (!isValidPinnedCustomKey(actionParams.pinKey)) {
+        throw new ZToolsError(errorCodes.invalidRequest, 'Invalid open_pinned_custom pinKey', {
+          path: 'action.params.pinKey'
+        })
+      }
+      if (actionParams.label !== undefined) {
+        if (
+          typeof actionParams.label !== 'string' ||
+          actionParams.label.length > MAX_PINNED_CUSTOM_LABEL_LENGTH ||
+          actionParams.label.includes('\0')
+        ) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'Invalid open_pinned_custom label', {
+            path: 'action.params.label'
+          })
+        }
+      }
+    } else if (action.target !== 'toggle_main_window') {
+      throw new ZToolsError(errorCodes.invalidRequest, 'Unsupported built-in trigger action')
+    }
   }
   requirePluginIdentifier(params, 'pluginId')
   if (params.priority !== undefined) {
@@ -2080,14 +2138,15 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       requireBoolean(params, 'enable')
       return
     case 'system_power_session':
-      rejectUnknownKeys(params, ['action', 'mode', 'durationMinutes'])
+      rejectUnknownKeys(params, ['action', 'mode', 'durationMinutes', 'scope'])
       requireString(params, 'action', { min: 1, max: 16 })
       if (!['status', 'start', 'stop', 'toggle'].includes(String(params.action))) throw new ZToolsError(errorCodes.invalidRequest, 'Invalid power session action')
       if (params.mode !== undefined && params.mode !== 'display' && params.mode !== 'system') throw new ZToolsError(errorCodes.invalidRequest, 'Invalid power session mode')
+      if (params.scope !== undefined && params.scope !== 'plugin' && params.scope !== 'global') throw new ZToolsError(errorCodes.invalidRequest, 'Invalid power session scope', { path: 'scope' })
       if (params.durationMinutes !== undefined) requireInteger(params, 'durationMinutes', { min: 0, max: 10080 })
       return
     case 'system_power_schedule':
-      rejectUnknownKeys(params, ['op', 'action', 'delaySeconds', 'force'])
+      rejectUnknownKeys(params, ['op', 'action', 'delaySeconds', 'force', 'timeMode'])
       requireString(params, 'op', { min: 1, max: 16 })
       if (!['status', 'schedule', 'cancel'].includes(String(params.op))) {
         throw new ZToolsError(errorCodes.invalidRequest, 'Invalid power schedule operation')
@@ -2099,8 +2158,11 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
         }
         requireInteger(params, 'delaySeconds', { min: 1, max: 86_400 })
         if (params.force !== undefined) requireBoolean(params, 'force')
+        if (params.timeMode !== undefined && params.timeMode !== 'countdown' && params.timeMode !== 'clock') {
+          throw new ZToolsError(errorCodes.invalidRequest, 'Invalid power schedule timeMode', { path: 'timeMode' })
+        }
       } else {
-        if (params.action !== undefined || params.delaySeconds !== undefined || params.force !== undefined) {
+        if (params.action !== undefined || params.delaySeconds !== undefined || params.force !== undefined || params.timeMode !== undefined) {
           throw new ZToolsError(errorCodes.invalidRequest, 'status and cancel operations do not accept schedule fields')
         }
       }

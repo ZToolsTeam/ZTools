@@ -37,7 +37,10 @@ export function registerZToolsScheme(): void {
         secure: true,
         supportFetchAPI: true,
         corsEnabled: true,
-        stream: true
+        stream: true,
+        // 允许 V8 缓存界面脚本的编译结果：主窗口、悬浮条与独立窗口共用同一份 2MB 主包，
+        // 自定义协议默认不缓存，不开的话每开一个窗口都要把整包重新编译一遍
+        codeCache: true
       }
     }
   ])

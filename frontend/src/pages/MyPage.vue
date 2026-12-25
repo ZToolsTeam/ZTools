@@ -1,11 +1,11 @@
 <script>
 // 跨次挂载保留的首页状态：从插件返回时先按上次的样子直接画出来，
 // 不再先闪「加载中」、也不会先按默认列数 / 默认顺序排一遍再跳到正确位置
-const homeLayoutCache = { ready: false, gridColumns: 5, pinnedList: [], recentOrder: [], activeTab: 'plugins', showAllPlugins: false, focusedCardIndex: 0 }
+const homeLayoutCache = { ready: false, gridColumns: 5, recommendedColumns: 2, pinnedList: [], recentOrder: [], activeTab: 'plugins', showAllPlugins: false, focusedCardIndex: 0 }
 
 /** 仅供测试：清空跨挂载缓存，模拟应用刚启动 */
 export function resetHomeLayoutCache() {
-  Object.assign(homeLayoutCache, { ready: false, gridColumns: 5, pinnedList: [], recentOrder: [], activeTab: 'plugins', showAllPlugins: false, focusedCardIndex: 0 })
+  Object.assign(homeLayoutCache, { ready: false, gridColumns: 5, recommendedColumns: 2, pinnedList: [], recentOrder: [], activeTab: 'plugins', showAllPlugins: false, focusedCardIndex: 0 })
 }
 </script>
 
@@ -34,7 +34,6 @@ import { LayoutGridIcon, RocketIcon, StarIcon } from '@lucide/vue'
 import { routeUtils, ROUTES } from '@/router/routes'
 import { isClientProvidedPlugin } from '@/utils/officialPlugins'
 import { isBundledPlugin } from '@/utils/bundledPlugins'
-import { getHotkeyHostPlatform } from '@/utils/hotkeyRecorder'
 import { useVisualGridNav } from '@/composables/useVisualGridNav'
 import { SHELL_SHORTCUTS, matchesShellShortcut } from '@/utils/shellShortcuts'
 import {
@@ -42,6 +41,7 @@ import {
   registerKeyHandler,
   KEYMAP_SCOPES,
   dispatchKeyEvent,
+  getKeyboardFocusedElement,
   isComposingEvent,
   isModalOpen,
   isInteractiveControlTarget
@@ -60,7 +60,6 @@ const { hasUsableUpdate, isUpdatingPlugin, updateWithFeedback } = usePluginUpdat
 const userStore = useUserStore()
 const uiStore = useUIStore()
 const router = useRouter()
-const hostPlatform = ref('unknown')
 const {
   success,
   error,
@@ -133,6 +132,7 @@ const syncError = ref(null)
 const selectedPlugin = ref(null)
 const showMenu = ref(false)
 const menuPosition = ref({ x: 0, y: 0 })
+const menuRef = ref(null)
 const draggingPlugin = ref(null)
 const dragOverIndex = ref(null)
 const recentOrder = ref([...homeLayoutCache.recentOrder])
@@ -148,11 +148,15 @@ const menuFocusedActionIndex = ref(0)
 const MAX_PINNED_COUNT = 8
 const DEFAULT_ROWS = 2 // 「常用」默认显示行数
 const RECENT_LIMIT = 5 // 「最近使用」最多显示条数
+const RECOMMENDED_LIMIT = 8 // 「热门推荐」最多显示张数
 
 // 网格实际列数：auto-fill 会随窗口宽度变化，键盘上下移动与默认显示数量都以真实列数为准。
 // 观察的是两个标签共用的内容区（始终存在），从其中任一磁贴网格读列数：两个标签宽度相同，列数也相同
 const gridBodyRef = ref(null)
 const gridColumns = ref(homeLayoutCache.gridColumns)
+// 热门推荐卡片比磁贴宽，列数单独读取
+const recommendedGridRef = ref(null)
+const recommendedColumns = ref(homeLayoutCache.recommendedColumns)
 let gridObserver = null
 let observedGridEl = null
 let lastObservedWidth = null
@@ -166,14 +170,26 @@ function cancelPendingGridMeasure() {
   gridMeasureRafId = null
 }
 
-function measureGridColumns(container) {
-  const el = container?.querySelector?.('.plugin-tile-grid')
-  if (!el) return
+function countGridColumns(el) {
+  if (!el) return 0
   const template = getComputedStyle(el).gridTemplateColumns || ''
-  const count = template.split(' ').filter((part) => part && part !== 'none').length
+  return template.split(' ').filter((part) => part && part !== 'none').length
+}
+
+function measureGridColumns(container) {
+  const count = countGridColumns(container?.querySelector?.('.plugin-tile-grid'))
   if (count > 0 && count !== gridColumns.value) {
     gridColumns.value = count
     homeLayoutCache.gridColumns = count
+  }
+  measureRecommendedColumns()
+}
+
+function measureRecommendedColumns() {
+  const count = countGridColumns(recommendedGridRef.value)
+  if (count > 0 && count !== recommendedColumns.value) {
+    recommendedColumns.value = count
+    homeLayoutCache.recommendedColumns = count
   }
 }
 
@@ -217,6 +233,8 @@ watch(
   },
   { flush: 'post' }
 )
+// 推荐数据晚于首屏到达，网格出现时在绘制前量一次，避免先按默认列数显示再跳变
+watch(recommendedGridRef, () => measureRecommendedColumns(), { flush: 'post' })
 const DEBOUNCE_DELAY = 300
 
 // Debounce timer
@@ -412,10 +430,13 @@ function onTileOpen(plugin) {
   }
 }
 
+// 热门推荐：只推荐没装过的，数量取列数的整数倍，末行不落单；候选不够时有几张显示几张
 const recommendedPlugins = computed(() => {
+  const cols = recommendedColumns.value
+  const limit = Math.max(1, Math.floor(RECOMMENDED_LIMIT / cols)) * cols
   return (pluginsStore.recommendedItems || [])
     .filter((p) => !pluginsStore.installedSet.has(getPluginId(p)))
-    .slice(0, 8)
+    .slice(0, limit)
 })
 
 const activeTilePlugins = computed(() => {
@@ -440,7 +461,7 @@ const navigableItems = computed(() => {
     list.push({ plugin, section: 'recents', cols: 1 })
   }
   for (const plugin of recommendedPlugins.value) {
-    list.push({ plugin, section: 'recommended', cols: 2 })
+    list.push({ plugin, section: 'recommended', cols: recommendedColumns.value })
   }
   return list
 })
@@ -706,6 +727,24 @@ function reorderPlugins(plugin, toIndex) {
 }
 
 // Menu handling
+/** 在 (x, y) 弹出菜单；靠近窗口右侧或底部时往回收，保证每一项都看得到、点得到 */
+function openMenuAt(x, y) {
+  const place = () => {
+    // 画出来之前先按最多 7 项的大致尺寸估算
+    const width = menuRef.value?.offsetWidth || 180
+    const height = menuRef.value?.offsetHeight || 248
+    const keepInside = (value, size, viewport) => Math.max(8, Math.min(viewport - size - 8, Math.round(value)))
+    menuPosition.value = {
+      x: keepInside(x, width, window.innerWidth),
+      y: keepInside(y, height, window.innerHeight)
+    }
+  }
+  showMenu.value = true
+  place()
+  // 菜单项数和文字长短不固定，渲染后按实际大小再摆一次
+  nextTick(place)
+}
+
 function showPluginMenu(plugin, event, meta = null) {
   event?.preventDefault?.()
   const incomingId = getPluginId(plugin)
@@ -721,17 +760,9 @@ function showPluginMenu(plugin, event, meta = null) {
   }
 
   selectedPlugin.value = plugin
-  if (meta?.anchorRect) {
-    const viewportW = window.innerWidth || 1024
-    const viewportH = window.innerHeight || 768
-    menuPosition.value = {
-      x: Math.max(8, Math.min(viewportW - 180, Math.round(meta.anchorRect.right - 152))),
-      y: Math.max(8, Math.min(viewportH - 248, Math.round(meta.anchorRect.bottom + 6)))
-    }
-  } else {
-    menuPosition.value = { x: event?.clientX ?? 0, y: event?.clientY ?? 0 }
-  }
-  showMenu.value = true
+  const rect = meta?.anchorRect
+  if (rect) openMenuAt(rect.right - 152, rect.bottom + 6)
+  else openMenuAt(event?.clientX ?? 0, event?.clientY ?? 0)
 }
 
 function hideMenu() {
@@ -958,7 +989,7 @@ function handlePluginUninstalled(event) {
         })
       }
     })
-    info(t('market.uninstallSuccess'))
+    // 结果由发起卸载的页面提示（主页、市场、详情各自弹一次），这里只更新数据
   }
 }
 
@@ -1061,12 +1092,11 @@ function handleNavFocus(idx) {
   uiStore.focusGrid()
 }
 
+// 列表变短（卸载、取消收藏、推荐随列数减少）时把焦点拉回范围内
 watch(
-  () => currentTabList.value.length,
+  () => navigableItems.value.length,
   (newLen, oldLen) => {
-    if (oldLen > 0 && newLen < oldLen) {
-      clampFocusedCardIndex()
-    }
+    if (newLen < oldLen) clampFocusedCardIndex()
   }
 )
 
@@ -1078,14 +1108,9 @@ function openCardActionMenu(plugin) {
     container?.querySelector?.(`[data-nav-index="${focusedCardIndex.value}"]`) ||
     (typeof document !== 'undefined' ? document.querySelector('.is-card-focused, .is-recent-focused') : null)
   const rect = navEl?.getBoundingClientRect?.()
-  const viewportW = (typeof window !== 'undefined' && window.innerWidth) || 1024
-  const viewportH = (typeof window !== 'undefined' && window.innerHeight) || 768
   const hasRect = Boolean(rect && (rect.width > 0 || rect.height > 0 || rect.left !== 0 || rect.top !== 0))
-  menuPosition.value = {
-    x: Math.max(8, Math.min(viewportW - 200, hasRect ? Math.round(rect.left + 12) : 160)),
-    y: Math.max(8, Math.min(viewportH - 248, hasRect ? Math.round(rect.bottom + 6) : 240))
-  }
-  showMenu.value = true
+  if (hasRect) openMenuAt(rect.left + 12, rect.bottom + 6)
+  else openMenuAt(160, 240)
 }
 
 // 右键快捷菜单动作列表（保持与原 DOM 结构与行为完全一致，同时驱动键盘上下选择与回车执行）
@@ -1104,8 +1129,8 @@ const contextMenuItems = computed(() => {
           ? t('myPage.menu.platformUnsupported')
           : t('myPage.menu.revoked'),
       disabled: true,
-      title: pluginsStore.getRevokedReason(pid),
-      style: 'opacity: 0.5; cursor: not-allowed; color: var(--rc-error);'
+      danger: true,
+      title: pluginsStore.getRevokedReason(pid)
     })
   } else if (installedSet.value.has(pid)) {
     items.push({
@@ -1122,8 +1147,7 @@ const contextMenuItems = computed(() => {
         items.push({
           key: 'updating',
           label: t('myPage.menu.updating'),
-          disabled: true,
-          style: 'opacity: 0.6; cursor: not-allowed;'
+          disabled: true
         })
       } else {
         items.push({
@@ -1143,15 +1167,14 @@ const contextMenuItems = computed(() => {
       key: 'revoked',
       label: t('myPage.menu.revoked'),
       disabled: true,
-      title: pluginsStore.getRevokedReason(pid),
-      style: 'opacity: 0.5; cursor: not-allowed; color: var(--rc-error);'
+      danger: true,
+      title: pluginsStore.getRevokedReason(pid)
     })
   } else if (downloadingSet.value.has(pid)) {
     items.push({
       key: 'downloading',
       label: t('myPage.menu.installing'),
-      disabled: true,
-      style: 'opacity: 0.6; cursor: not-allowed;'
+      disabled: true
     })
   } else {
     items.push({
@@ -1273,7 +1296,12 @@ const contextMenuKeymap = registerKeyHandler(
       hideMenu()
       return true
     },
-    onKeyDown: (_event, { combo }) => {
+    onKeyDown: (event, { combo }) => {
+      // 焦点要移走了，菜单跟着收起：否则在别的按钮上按回车，执行的还是菜单里高亮的那一项
+      if (event.key === 'Tab') {
+        hideMenu()
+        return false
+      }
       if (matchesShellShortcut(combo, 'ACTION_PANEL')) {
         hideMenu()
         return true
@@ -1454,6 +1482,24 @@ watch(activeTab, (tab) => { homeLayoutCache.activeTab = tab || 'plugins' })
 watch(showAllPlugins, (expanded) => { homeLayoutCache.showAllPlugins = Boolean(expanded) })
 watch(focusedCardIndex, (idx) => { homeLayoutCache.focusedCardIndex = Number(idx) || 0 })
 
+// 收藏或固定后卡片会换位置，浏览器移动节点时会丢掉焦点：换好位置再还给原来的按钮，键盘可以接着操作
+watch(displayedPlugins, async () => {
+  const focused = getKeyboardFocusedElement()
+  if (!focused?.closest('.plugin-tile')) return
+  await nextTick()
+  if (focused.isConnected && document.activeElement === document.body) focused.focus()
+})
+
+// 收藏与推荐先用本地目录显示，目录在后台更新后按新内容重取一次；首次加载由 init 与 onMounted 负责
+let recommendedRequested = false
+watch(
+  () => pluginsStore.catalogRevision,
+  () => {
+    if (pluginsStore.favoritePluginsLoaded) void pluginsStore.fetchFavoritePlugins()
+    if (recommendedRequested) void pluginsStore.loadRecommendedPlugins(RECOMMENDED_LIMIT)
+  }
+)
+
 let windowListenersBound = false
 function bindMyPageWindowListeners() {
   if (windowListenersBound) return
@@ -1510,17 +1556,9 @@ onMounted(async () => {
     window.ztools.events.on('plugin_uninstalled', handlePluginUninstalled)
   }
 
-  hostPlatform.value = await getHotkeyHostPlatform()
-  if (isUnmounted) return
-
   try {
-    await pluginsStore.init()
-    if (isUnmounted) return
-
-    // 每次页面挂载时都重新获取本地插件列表，确保数据最新
-    // （init 中的 fetchInstalledPlugins 可能因启动时序问题获取到空数据）
     await Promise.all([
-      pluginsStore.fetchInstalledPlugins(),
+      pluginsStore.init(),
       loadPinnedList().then((list) => {
         if (list) pinnedList.value = list
       }),
@@ -1529,6 +1567,19 @@ onMounted(async () => {
       }),
       loadDragTipState()
     ])
+    if (isUnmounted) return
+
+    // 每次页面挂载时都重新获取本地插件列表，确保数据最新；
+    // init 已经读到完整列表时先显示，刷新放到后台，没读到（启动时序、读取失败）才等这一次
+    const listReady = pluginsStore.installedListLoaded
+    const refreshInstalled = pluginsStore.fetchInstalledPlugins()
+    if (listReady) {
+      refreshInstalled.catch((err) => {
+        console.warn('[MyPage] 后台刷新已安装插件失败，继续使用现有列表:', err)
+      })
+    } else {
+      await refreshInstalled
+    }
   } catch (e) {
     console.warn('[MyPage] 首屏初始化失败:', e)
   } finally {
@@ -1543,7 +1594,8 @@ onMounted(async () => {
   if (isUnmounted) return
 
   // 推荐插件和云端同步不阻塞首屏，完成后响应式刷新页面数据
-  pluginsStore.loadRecommendedPlugins(8)
+  recommendedRequested = true
+  pluginsStore.loadRecommendedPlugins(RECOMMENDED_LIMIT)
   loadRemoteState()
 })
 
@@ -1606,9 +1658,9 @@ onUnmounted(() => {
             {{ t('myPage.welcomeDescLine2') }}
           </p>
           <div class="welcome-actions">
-            <Button type="primary" size="large" @click="goToMarket">
-              <LayoutGridIcon /> {{ t('myPage.browseMarket') }}
-            </Button>
+            <RcButton variant="primary" size="md" :icon="LayoutGridIcon" @click="goToMarket">
+              {{ t('myPage.browseMarket') }}
+            </RcButton>
           </div>
         </div>
       </section>
@@ -1764,7 +1816,7 @@ onUnmounted(() => {
       <!-- 热门推荐：只在拿到推荐数据时显示，避免空状态占位 -->
       <section v-if="recommendedPlugins.length > 0" class="plugin-section">
         <h2 class="section-title">{{ t('myPage.recommendedTitle') }}</h2>
-        <div class="plugin-grid-3d">
+        <div ref="recommendedGridRef" class="plugin-grid-3d">
           <div
             v-for="(plugin, recIdx) in recommendedPlugins"
             :key="getPluginId(plugin)"
@@ -1772,7 +1824,7 @@ onUnmounted(() => {
             :class="{ 'is-card-focused': !uiStore.isSearchInputActive && focusedCardIndex === recommendedNavIndex(recIdx) }"
             :data-nav-index="recommendedNavIndex(recIdx)"
             data-nav-group="recommended"
-            :data-nav-cols="2"
+            :data-nav-cols="recommendedColumns"
             @click="handleNavFocus(recommendedNavIndex(recIdx))"
             @focusin="handleNavFocus(recommendedNavIndex(recIdx))"
           >
@@ -1788,6 +1840,7 @@ onUnmounted(() => {
               @open="goDetails"
               @open-app="openApp"
               @download="handleDownload"
+              @uninstall="handleUninstallPlugin"
               @plugin-updated="onPluginUpdated"
             />
           </div>
@@ -1807,13 +1860,14 @@ onUnmounted(() => {
       <!-- 右键菜单 -->
       <div
         v-if="showMenu && selectedPlugin"
+        ref="menuRef"
         class="context-menu"
         role="menu"
         :style="{ top: menuPosition.y + 'px', left: menuPosition.x + 'px' }"
         @click.stop
       >
         <template v-for="(item, idx) in contextMenuItems" :key="item.key">
-          <div v-if="item.dividerBefore" class="menu-divider"></div>
+          <div v-if="item.dividerBefore" class="menu-divider" role="separator"></div>
           <div
             class="menu-item"
             :class="{
@@ -1822,7 +1876,6 @@ onUnmounted(() => {
               accent: item.accent,
               'is-selected': !item.disabled && menuFocusedActionIndex === idx
             }"
-            :style="item.style"
             :title="item.title"
             role="menuitem"
             :aria-disabled="item.disabled ? 'true' : undefined"
@@ -1967,6 +2020,11 @@ onUnmounted(() => {
   background: var(--rc-surface-hover);
 }
 
+.recent-row:hover,
+.recent-row.is-recent-focused {
+  --rc-text-faint: var(--rc-text-muted);
+}
+
 .recent-text {
   flex: 1;
   min-width: 0;
@@ -2035,20 +2093,18 @@ onUnmounted(() => {
 
 .recent-row.is-recent-focused {
   outline: none;
-  background: var(--rc-surface-active);
+  background: var(--rc-state-selected-bg);
 }
 
-
-
-
-
-
+.recent-row.is-recent-focused .recent-name {
+  color: var(--rc-state-selected-text);
+}
 
 /* 推荐卡片网格 */
 .plugin-grid-3d {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 8px;
+  gap: 12px;
 }
 
 .draggable-card {
@@ -2080,7 +2136,6 @@ onUnmounted(() => {
 @media (max-width: 768px) {
   .plugin-grid-3d {
     grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-    gap: 12px;
   }
 
   .welcome-card {
@@ -2092,7 +2147,7 @@ onUnmounted(() => {
   }
 }
 
-/* 右键菜单 */
+/* 右键菜单：按鼠标或卡片位置弹出，RcMenu 只能跟随触发按钮，所以单独实现；外观与 RcMenu 保持一致 */
 .context-menu {
   position: fixed;
   background: var(--rc-surface);
@@ -2100,6 +2155,8 @@ onUnmounted(() => {
   border-radius: var(--rc-radius-md);
   box-shadow: var(--rc-shadow-lg);
   z-index: 1000;
+  /* 宽度只由内容决定；默认会被右侧剩余空间压窄，量出来的尺寸就不准 */
+  width: max-content;
   min-width: 168px;
   padding: 4px;
 }
@@ -2117,10 +2174,6 @@ onUnmounted(() => {
 }
 
 .menu-item:hover,
-.menu-item.is-selected {
-  background-color: var(--rc-surface-hover);
-}
-
 .menu-item.is-selected {
   background-color: var(--rc-surface-active);
 }
@@ -2144,10 +2197,17 @@ onUnmounted(() => {
   background-color: var(--rc-error-subtle);
 }
 
+.menu-item.disabled,
+.menu-item.disabled:hover {
+  opacity: var(--rc-disabled-opacity);
+  background-color: transparent;
+  cursor: not-allowed;
+}
+
 .menu-divider {
   height: 1px;
   background-color: var(--rc-border);
-  margin: 4px 0;
+  margin: 4px 6px;
 }
 
 /* 同步状态指示器 */
@@ -2173,7 +2233,7 @@ onUnmounted(() => {
 .plugin-grid-3d .is-card-focused,
 .is-card-focused:not(.draggable-card) {
   border-radius: var(--rc-radius-lg);
-  box-shadow: var(--rc-focus-ring);
+  box-shadow: var(--rc-current-ring);
 }
 
 .is-card-focused :deep(.card-compact) {

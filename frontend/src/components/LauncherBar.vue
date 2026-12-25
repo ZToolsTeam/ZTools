@@ -2,6 +2,7 @@
   <div
     class="launcher-window-root flex flex-col h-screen w-screen overflow-hidden select-none"
     @keydown="handleKeyDown"
+    @mousedown="keepSearchFocus"
   >
     <!-- 悬浮搜索条主体：克制的中性面板，橙色只用于标志、选中标记与匹配高亮 -->
     <div class="launcher-panel" :class="{ 'uses-native-corners': nativeCorners }">
@@ -71,68 +72,25 @@
         </div>
         <div class="launcher-hairline" aria-hidden="true"></div>
 
-        <!-- 1.5 首屏固定磁贴宫格（搜索词为空且存在固定项时展示，输入搜索词自动收起让位） -->
-        <div
-          v-if="!query.trim() && displayedPinnedItems.length > 0"
-          class="launcher-pinned-section"
-          :aria-label="t('launcher.pinnedSectionAria')"
-        >
-          <div class="launcher-pinned-header">
-            <span class="launcher-pinned-title">{{ t('launcher.pinnedTitle', { count: displayedPinnedItems.length }) }}</span>
-            <span class="launcher-pinned-hint">{{ pinnedHeaderHint }}</span>
-          </div>
-          <div
-            ref="pinnedGridRef"
-            class="launcher-pinned-grid"
-            :class="{ 'is-two-rows': displayedPinnedItems.length >= 10 }"
-            tabindex="-1"
-          >
-            <div
-              v-for="(pinItem, pinIdx) in displayedPinnedItems"
-              :key="pinItem.pinKey || pinItem.key || pinItem.id || pinIdx"
-              class="launcher-pinned-tile"
-              :class="{ 'is-focused': pinnedFocusIndex === pinIdx, 'is-unavailable': pinItem.available === false }"
-              :data-nav-index="pinIdx"
-              data-nav-group="pinned"
-              role="button"
-              tabindex="-1"
-              :title="pinItem.available === false ? t('launcher.unavailableSuffix', { name: pinItem.name || pinItem.title }) : (pinItem.name || pinItem.title)"
-              @click="executeItem(pinItem)"
-            >
-              <button
-                type="button"
-                tabindex="-1"
-                class="launcher-pinned-unpin"
-                :title="t('common.unpin')"
-                :aria-label="t('common.unpin')"
-                @click.stop="handleTogglePin(pinItem)"
-              >
-                ×
-              </button>
-              <img
-                v-if="usesNativeTileIcon(pinItem) && isTileImageIcon(pinItem.icon) && !failedTileIconKeys.has(tileIconKey(pinItem, pinIdx))"
-                :src="pinItem.icon"
-                class="launcher-pinned-app-icon"
-                alt=""
-                @error="markTileIconFailed(tileIconKey(pinItem, pinIdx))"
-              />
-              <RcSquircle
-                v-else
-                class="launcher-pinned-icon"
-                :plugin-id="pinItem.pluginId || pinItem.id || ''"
-                :glyph="resolveItemGlyph(pinItem)"
-                :fallback-glyph="resolveKeywordGlyph(pinItem.name || pinItem.title)"
-                :src="!usesNativeTileIcon(pinItem) && isTileImageIcon(pinItem.icon) ? pinItem.icon : ''"
-                :size="24"
-              />
-              <span class="launcher-pinned-name">{{ pinItem.name || pinItem.title }}</span>
-              <span v-if="pinItem.available === false" class="launcher-pinned-unavailable-tag">{{ t('launcher.unavailableTag') }}</span>
-            </div>
-          </div>
-        </div>
+        <!-- 1.5 空输入态：纯净独占三栏快捷启动面板（无底部旧最近使用列表） -->
+        <LauncherQuickLaunchPanel
+          v-if="isEmptyQuickLaunchMode"
+          ref="quickLaunchPanelRef"
+          :sections="quickLaunchSections"
+          :focused-nav-index="pinnedFocusIndex"
+          :command-candidates="commandCandidates"
+          :columns="PINNED_GRID_COLUMNS"
+          @execute="executeItem"
+          @unpin="handleTogglePin"
+          @pin-candidate="handlePinCandidate"
+          @reorder-section="handleSectionDragReorder"
+          @apply-pinned-entries="handleApplyPinnedEntries"
+          @feedback="handlePanelFeedback"
+          @overlay-change="handleQuickLaunchOverlayChange"
+        />
 
-        <!-- 2. 候选结果 -->
         <div
+          v-else
           ref="listContainerRef"
           class="launcher-list custom-scrollbar"
           tabindex="-1"
@@ -143,10 +101,10 @@
               :key="item.key || item.pluginId || index"
               :ref="el => registerItemEl(index, el)"
               :item="displayItems[index]"
-              :active="pinnedFocusIndex < 0 && activeIndex === index"
+              :active="activeIndex === index"
               :parts="displayHighlightParts[index]"
-              @mouseenter="pinnedFocusIndex = -1; activeIndex = index"
-              @click="pinnedFocusIndex = -1; executeItem(item)"
+              @mousemove="handleRowPointerMove($event, index)"
+              @click="selectRow(index); executeItem(item)"
             />
           </template>
 
@@ -165,8 +123,11 @@
 
         <!-- 3. 底栏 -->
         <div class="launcher-foot">
-          <span v-if="noViewStatus" class="truncate min-w-0" :class="noViewStatus.isError ? 'text-[var(--rc-error)]' : 'text-[var(--rc-accent-text)]'">
-            {{ noViewStatus.text }}
+          <span v-if="footStatus" class="truncate min-w-0" role="status" :class="footStatus.isError ? 'text-[var(--rc-error)]' : 'text-[var(--rc-accent-text)]'">
+            {{ footStatus.text }}
+          </span>
+          <span v-else-if="isEmptyQuickLaunchMode" class="truncate min-w-0">
+            {{ displayedPinnedItems.length > 0 ? t('launcher.quickLaunch.footStatusCount', { count: displayedPinnedItems.length }) : t('launcher.quickLaunch.footStatusEmpty') }}
           </span>
           <span v-else-if="isSearching" class="truncate min-w-0" role="status">{{ t('launcher.searchingShort') }}</span>
           <span v-else-if="fileSearchError" class="truncate min-w-0" role="status">{{ fileSearchError }}</span>
@@ -231,7 +192,7 @@
 
 <script setup>
 import { XIcon } from '@lucide/vue'
-import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
+import { ref, shallowRef, computed, onMounted, onBeforeUnmount, nextTick, watch } from 'vue'
 import ShortcutKeys from '@/components/base/ShortcutKeys.vue'
 import { useRouter } from 'vue-router'
 import { usePluginsStore } from '@/stores/plugins'
@@ -239,10 +200,8 @@ import { switchWindowMode, WINDOW_MODES, windowModeState } from '@/utils/windowM
 import { getOfficialPlugin } from '@/utils/officialPlugins'
 import { isBundledPlugin } from '@/utils/bundledPlugins'
 import { isPluginVisible, isDevLocalPlugin, resolveTargetFeatureCode, resolveTargetPluginId } from '@/utils/pluginVisibility'
-import {
-  loadInstalledDeclarativePlugin,
-  executeDeclarativeNoViewCommand
-} from '@/utils/declarativePluginLoader'
+import { loadInstalledDeclarativePlugin } from '@/utils/declarativePluginLoader'
+import { executeNoViewCommandOnce, isNoViewCommandRunning } from '@/utils/noViewCommand'
 import { useDeclarativePluginSession } from '@/declarative/composables/useDeclarativePluginSession'
 import { fetchVersions, checkCompat } from '@/composables/useVersionCompat'
 import { ROUTES, routeUtils } from '@/router/routes'
@@ -253,8 +212,15 @@ import {
   copyInlineAnswerToClipboard,
   PINNED_GRID_COLUMNS,
   canPinItem,
-  resolvePinKey
+  resolvePinKey,
+  createPointerTracker
 } from '@/composables/useCommandSearch'
+import {
+  useQuickLaunchSections,
+  classifyPinnedItemSection
+} from '@/composables/useQuickLaunchSections'
+import { CUSTOM_QUICK_LAUNCH_HOTKEY_QUERY_KEY } from '@/utils/customQuickLaunchHotkeys'
+import LauncherQuickLaunchPanel from '@/components/LauncherQuickLaunchPanel.vue'
 import {
   useKeymap,
   registerKeyHandler,
@@ -278,10 +244,9 @@ import ActionPanelModal from '@/declarative/components/ActionPanelModal.vue'
 import DeclarativeView from '@/declarative/DeclarativeView.vue'
 import { requestPopoutWindow } from '@/declarative/popoutHandoff'
 import BrandMark from '@/components/BrandMark.vue'
-import { RcButton, RcSquircle } from '@/components/base'
-import { resolveItemGlyph, resolveKeywordGlyph } from '@/utils/brandIcons'
+import { RcButton } from '@/components/base'
 import SearchResultRow from '@/components/SearchResultRow.vue'
-import { shortcutLabel, isMacOS, isPluginSupportedOnCurrentPlatform } from '@/utils/platform'
+import { isMacOS, isPluginSupportedOnCurrentPlatform } from '@/utils/platform'
 import { win as nativeWin } from '@/api/apiserver'
 import { usePluginInstall } from '@/composables/usePluginInstall'
 import { auth, track } from '@edition'
@@ -295,8 +260,10 @@ const pluginsStore = usePluginsStore()
 // 由宿主选择圆角策略；系统裁切时页面铺满窗口，避免两层圆角和边框互相露底。
 const nativeCorners = new URLSearchParams(window.location.search).get('nativeCorners') === '1'
 
+const STANDARD_LAUNCHER_HEIGHT = 480
+
 const inputRef = ref(null)
-const pinnedGridRef = ref(null)
+const quickLaunchPanelRef = ref(null)
 const listContainerRef = ref(null)
 const declarativeViewRef = ref(null)
 const activeIndex = ref(0)
@@ -309,15 +276,22 @@ useDeclarativePluginSession(activeDeclarativePlugin, { onInvalidated: exitDeclar
 const loadingDeclarative = ref(false)
 const declarativeLoadError = ref('')
 const noViewStatus = ref(null)
-const failedTileIconKeys = ref(new Set())
+// 已经显示「正在执行」的无界面命令，后开始的排在后面
+const runningNoViewCommands = shallowRef([])
 const itemElements = new Map()
+const rowPointer = createPointerTracker()
 
 let declarativeLoadToken = 0
-let executingNoViewKey = ''
 let noViewStatusTimer = null
 let reorderTimer = null
 let pendingReorderBaseline = null
+let pendingReorderSectionId = ''
+let pendingReorderInitialKeys = null
 let reorderGeneration = 0
+let lastReportedWindowHeight = null
+let fileActionPending = false
+let externalPluginPending = false
+let launcherUnmounted = false
 
 const commandSearch = useCommandSearch({ enableFileSearch: true })
 const {
@@ -334,58 +308,66 @@ const {
 } = commandSearch
 const pinnedEntries = commandSearch.pinnedEntries || computed(() => [])
 const pinnedItems = commandSearch.pinnedItems || computed(() => [])
+const commandCandidates = commandSearch.commandCandidates || computed(() => [])
+const applyPinnedEntriesSnapshot = commandSearch.applyPinnedEntriesSnapshot || null
 const toggleItemPin = commandSearch.toggleItemPin || (async () => ({ success: false }))
 const setItemPinned = commandSearch.setItemPinned
   || ((item, pinned) => (Boolean(pinned) !== Boolean(item?.pinned) ? toggleItemPin(item) : Promise.resolve({ success: true, pinned: Boolean(pinned) })))
 const reorderPinned = commandSearch.reorderPinned || (async () => ({ success: true }))
+const reorderPinnedInSubset = commandSearch.reorderPinnedInSubset || null
 const swapPinnedKeys = commandSearch.swapPinnedKeys || null
 const restorePinnedEntries = commandSearch.restorePinnedEntries || null
 const refreshPanelData = commandSearch.refreshPanelData || (() => Promise.resolve())
 const prepareItemForLaunch = commandSearch.prepareItemForLaunch || (async (item) => item)
 
-/** 校验磁贴图片地址合法性（拦截空 base64 载荷） */
-function isTileImageIcon(icon) {
-  if (typeof icon !== 'string' || !icon) return false
-  if (/^(https?:|ztools:)/i.test(icon)) return true
-  if (/^data:image\/svg\+xml;utf8,.+/i.test(icon)) return true
-  return /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon|svg\+xml);base64,[A-Za-z0-9+/]{4,}={0,2}$/i.test(icon)
-}
+const {
+  sections: quickLaunchSections,
+  flatNavItems,
+  targetWindowHeight,
+  getSectionForNavIndex,
+  getSectionItemKeys
+} = useQuickLaunchSections(pinnedItems, { columns: PINNED_GRID_COLUMNS || 8 })
 
-/** 判断固定磁贴是否应直出原生系统图标（已安装应用、系统工具、普通 .exe / .lnk 文件） */
-function usesNativeTileIcon(item) {
-  return Boolean(
-    item?.isApplication ||
-    item?.type === 'system-tool' ||
-    (item?.type === 'file' && !item?.isDir && /\.(exe|lnk)$/i.test(String(item?.fileName || item?.name || item?.path || '')))
-  )
-}
-
-function tileIconKey(item, idx) {
-  return `${item?.pinKey || item?.key || idx}:${item?.icon || ''}`
-}
-
-function markTileIconFailed(key) {
-  if (!key || failedTileIconKeys.value.has(key)) return
-  const next = new Set(failedTileIconKeys.value)
-  next.add(key)
-  failedTileIconKeys.value = next
-}
+const isEmptyQuickLaunchMode = computed(() => !query.value.trim())
 
 const displayedPinnedItems = computed(() => {
-  if (query.value.trim()) return []
-  return pinnedItems.value || []
+  if (!isEmptyQuickLaunchMode.value) return []
+  return flatNavItems.value
 })
 
-const pinnedHeaderHint = computed(() => {
-  const pinShortcut = shortcutLabel('Ctrl+P')
-  if (pinnedFocusIndex.value >= 0) {
-    const reorderShortcut = isMacOS()
-      ? `${shortcutLabel('Ctrl+Shift')}←/→`
-      : `${shortcutLabel('Ctrl+Shift')}+←/→`
-    return t('launcher.pinnedHintFocused', { reorder: reorderShortcut, pin: pinShortcut })
+const desiredWindowHeight = computed(() => {
+  if (
+    activeDeclarativePlugin.value ||
+    loadingDeclarative.value ||
+    declarativeLoadError.value ||
+    !isEmptyQuickLaunchMode.value
+  ) {
+    return STANDARD_LAUNCHER_HEIGHT
   }
-  return t('launcher.pinnedHintIdle', { pin: pinShortcut })
+  return targetWindowHeight.value
 })
+
+function reportLauncherWindowHeight(height, force = false) {
+  if (launcherUnmounted) return
+  const normalized = Math.round(Number(height))
+  if (!Number.isFinite(normalized) || normalized <= 0) return
+  if (!force && lastReportedWindowHeight === normalized) return
+  lastReportedWindowHeight = normalized
+  const resize = typeof window !== 'undefined' ? window.__ztoolsLauncher?.resizeHeight : null
+  if (typeof resize === 'function') {
+    Promise.resolve(resize(normalized)).catch((err) => {
+      console.warn('[LauncherBar] 动态调整窗口高度失败:', err)
+    })
+  }
+}
+
+watch(
+  desiredWindowHeight,
+  (nextHeight) => {
+    reportLauncherWindowHeight(nextHeight)
+  },
+  { immediate: true }
+)
 
 async function handleTogglePin(item) {
   if (!canPinItem(item)) return
@@ -400,6 +382,64 @@ async function handleTogglePin(item) {
     )
   } else if (res?.error) {
     showNoViewFeedback(resolveErrorMessage(res, 'launcher.pinnedErrors.togglePinFailed'), true)
+  }
+}
+
+async function handlePinCandidate(candidate) {
+  if (!candidate || !canPinItem(candidate)) return
+  const res = await setItemPinned(candidate, true)
+  if (res?.success) {
+    showNoViewFeedback(t('launcher.pinSuccess', { name: candidate.name || candidate.title }), false)
+  } else if (res?.error) {
+    showNoViewFeedback(resolveErrorMessage(res, 'launcher.pinnedErrors.togglePinFailed'), true)
+  }
+}
+
+function handleApplyPinnedEntries(entries) {
+  if (typeof applyPinnedEntriesSnapshot === 'function') {
+    applyPinnedEntriesSnapshot(entries)
+  } else {
+    void refreshPanelData({ force: true })
+  }
+}
+
+function handlePanelFeedback(payload) {
+  if (!payload?.text) return
+  showNoViewFeedback(payload.text, Boolean(payload.isError))
+}
+
+function handleQuickLaunchOverlayChange(open) {
+  if (!open) {
+    nextTick(restoreLauncherFocus)
+  }
+}
+
+async function handleSectionDragReorder({ sectionId, initialKeys, nextKeys }) {
+  if (!Array.isArray(initialKeys) || !Array.isArray(nextKeys) || nextKeys.length === 0) return
+  if (reorderTimer) {
+    clearTimeout(reorderTimer)
+    reorderTimer = null
+    pendingReorderBaseline = null
+    pendingReorderSectionId = ''
+    pendingReorderInitialKeys = null
+  }
+  const generation = ++reorderGeneration
+  const baseline = Array.isArray(pinnedEntries.value) && pinnedEntries.value.length > 0
+    ? [...pinnedEntries.value]
+    : null
+  let res
+  if (typeof reorderPinnedInSubset === 'function') {
+    res = await reorderPinnedInSubset(initialKeys, nextKeys, { kind: sectionId, baselineEntries: baseline })
+  } else {
+    res = await reorderPinned(nextKeys, { kind: sectionId, baselineEntries: baseline })
+  }
+  if (res?.success === false || res?.stale) {
+    if (generation === reorderGeneration || res?.stale) {
+      if (!Array.isArray(res?.pinnedEntries) && baseline && typeof restorePinnedEntries === 'function') {
+        restorePinnedEntries(baseline)
+      }
+      showNoViewFeedback(resolveErrorMessage(res, 'launcher.reorderFailed'), true)
+    }
   }
 }
 
@@ -439,16 +479,26 @@ const isUniformResultType = computed(() => {
   return visibleItems.value.length >= 2 && typeBadges.length === visibleItems.value.length && new Set(typeBadges).size === 1
 })
 
+// 条目和标签都没变时沿用上一份副本：文件结果或图标到达后，只有变化的行需要重渲染
+const displayCopies = new WeakMap()
+function displayCopy(item, badge, badgeQuiet = item.badgeQuiet) {
+  const previous = displayCopies.get(item)
+  if (previous && previous.badge === badge && previous.badgeQuiet === badgeQuiet) return previous
+  const copy = { ...item, badge, badgeQuiet }
+  displayCopies.set(item, copy)
+  return copy
+}
+
 // 渲染用副本只在结果或分组判断变化时重建，避免每次悬停都给全部行传入新对象、整列重绘；执行和选中仍用原始 item
 // 类型标签（插件/应用/系统…）与来源名（子命令所属插件）在同一列：来源名由搜索层标记为 badgeKind='source'，降一档显示
 // 注意：未安装插件（type === 'market-plugin'）的「未安装 / 安装中」标签不在 TYPE_BADGE_KEYS 中，全同类时也始终保留
 const displayItems = computed(() =>
   visibleItems.value.map(item => {
     if (item?.type === 'market-plugin' && pluginsStore.isInstalling?.(item.pluginId)) {
-      return { ...item, badge: t('common.installing') }
+      return displayCopy(item, t('common.installing'))
     }
-    if (isUniformResultType.value) return { ...item, badge: '' }
-    if (item?.badge && item.badgeKind === 'source') return { ...item, badgeQuiet: true }
+    if (isUniformResultType.value) return displayCopy(item, '')
+    if (item?.badge && item.badgeKind === 'source') return displayCopy(item, item.badge, true)
     return item
   })
 )
@@ -459,8 +509,11 @@ const displayHighlightParts = computed(() =>
 )
 
 const currentFocusedItem = computed(() => {
-  if (pinnedFocusIndex.value >= 0 && displayedPinnedItems.value[pinnedFocusIndex.value]) {
-    return displayedPinnedItems.value[pinnedFocusIndex.value]
+  if (isEmptyQuickLaunchMode.value) {
+    if (pinnedFocusIndex.value >= 0 && displayedPinnedItems.value[pinnedFocusIndex.value]) {
+      return displayedPinnedItems.value[pinnedFocusIndex.value]
+    }
+    return null
   }
   return visibleItems.value[activeIndex.value] || null
 })
@@ -474,16 +527,36 @@ function registerItemEl(index, el) {
   else itemElements.delete(index)
 }
 
+// 结果只停留几秒，过后如果还有命令没执行完，底栏要回到「正在执行」
+const footStatus = computed(() => {
+  if (noViewStatus.value) return noViewStatus.value
+  const running = runningNoViewCommands.value.at(-1)
+  return running ? { text: t('launcher.commandRunning', { name: running.name }), isError: false } : null
+})
+
+function clearNoViewFeedback() {
+  clearTimeout(noViewStatusTimer)
+  noViewStatusTimer = null
+  noViewStatus.value = null
+}
+
 function showNoViewFeedback(text, isError = false) {
-  if (noViewStatusTimer) {
-    clearTimeout(noViewStatusTimer)
-    noViewStatusTimer = null
-  }
+  // 操作返回时悬浮条可能已经卸载，不再留下没人清理的定时器
+  if (launcherUnmounted) return
+  clearTimeout(noViewStatusTimer)
   noViewStatus.value = { text: String(text || ''), isError: Boolean(isError) }
-  noViewStatusTimer = setTimeout(() => {
-    noViewStatus.value = null
-    noViewStatusTimer = null
-  }, 2600)
+  noViewStatusTimer = setTimeout(clearNoViewFeedback, 2600)
+}
+
+/** 底栏显示「正在执行」，返回收起它的函数 */
+function showCommandRunning(name) {
+  const entry = { name }
+  // 上一条结果还没消失时，也要立刻让位给新命令
+  clearNoViewFeedback()
+  runningNoViewCommands.value = [...runningNoViewCommands.value, entry]
+  return () => {
+    runningNoViewCommands.value = runningNoViewCommands.value.filter((item) => item !== entry)
+  }
 }
 
 function findInstalledPluginMeta(pluginId) {
@@ -513,8 +586,35 @@ const runLauncherAction = (action) => {
   }
 }
 
+function appendCustomHotkeyAction(actions, item) {
+  if (!item?.pinned) return
+  if (classifyPinnedItemSection(item) !== 'custom') return
+  const pinKey = item.pinKey || resolvePinKey(item)
+  if (!pinKey) return
+  const setHotkeyTitle = t('launcher.actionSetHotkey')
+  if (actions.some((a) => a.props?.title === setHotkeyTitle)) return
+  actions.push({
+    type: 'Action',
+    props: {
+      title: setHotkeyTitle,
+      onAction: () => {
+        actionPanelVisible.value = false
+        expandToDashboard({
+          ...ROUTES.ADVANCED_SETTINGS,
+          query: {
+            tab: 'shortcuts',
+            [CUSTOM_QUICK_LAUNCH_HOTKEY_QUERY_KEY]: 'true',
+            pinKey
+          }
+        })
+      }
+    }
+  })
+}
+
 function appendPinnedTileActions(actions, item) {
   if (pinnedFocusIndex.value < 0) return
+  appendCustomHotkeyAction(actions, item)
   const pinTitle = t('launcher.actionPin')
   const unpinTitle = t('launcher.actionUnpin')
   if (canPinItem(item) && !actions.some((a) => a.props?.title === unpinTitle || a.props?.title === pinTitle)) {
@@ -530,9 +630,10 @@ function appendPinnedTileActions(actions, item) {
       }
     })
   }
-  const total = displayedPinnedItems.value.length
-  if (total <= 1) return
-  if (pinnedFocusIndex.value > 0) {
+  const section = getSectionForNavIndex(pinnedFocusIndex.value)
+  if (!section || section.count <= 1) return
+  const localIdx = pinnedFocusIndex.value - section.navStartIndex
+  if (localIdx > 0) {
     actions.push({
       type: 'Action',
       props: {
@@ -545,7 +646,7 @@ function appendPinnedTileActions(actions, item) {
       }
     })
   }
-  if (pinnedFocusIndex.value < total - 1) {
+  if (localIdx < section.count - 1) {
     actions.push({
       type: 'Action',
       props: {
@@ -915,13 +1016,24 @@ const activeItemActions = computed(() => {
   return actions
 })
 
+/** 选中行滚动到可视区（长按方向键时不用平滑滚动，避免画面落后于选中项） */
 function scrollToActiveItem() {
   nextTick(() => {
     const el = itemElements.get(activeIndex.value)
     if (el && typeof el.scrollIntoView === 'function') {
-      el.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      el.scrollIntoView({ block: 'nearest' })
     }
   })
+}
+
+/** 用鼠标选中一行；焦点还在宫格里时一并交还搜索框，否则接着打的字没有输入框接收 */
+function selectRow(index) {
+  if (pinnedFocusIndex.value >= 0) focusSearchInputFromPinned()
+  activeIndex.value = index
+}
+
+function handleRowPointerMove(event, index) {
+  if (rowPointer.hasMoved(event)) selectRow(index)
 }
 
 function resetPinnedFocus() {
@@ -930,24 +1042,19 @@ function resetPinnedFocus() {
 }
 
 function resetPinnedScroll() {
-  if (pinnedGridRef.value) {
-    pinnedGridRef.value.scrollTop = 0
-  }
+  quickLaunchPanelRef.value?.resetScroll?.()
 }
 
 function scrollPinnedTileIntoView(index = pinnedFocusIndex.value) {
   if (index < 0) return
   nextTick(() => {
-    const el = pinnedGridRef.value?.querySelector?.(`[data-nav-index="${index}"]`)
-    if (el && typeof el.scrollIntoView === 'function') {
-      el.scrollIntoView({ block: 'nearest', behavior: 'instant' })
-    }
+    quickLaunchPanelRef.value?.scrollNavIndexIntoView?.(index)
   })
 }
 
 function focusPinnedGrid() {
   inputRef.value?.blur?.()
-  pinnedGridRef.value?.focus?.({ preventScroll: true })
+  quickLaunchPanelRef.value?.getGridContainer?.()?.focus?.({ preventScroll: true })
 }
 
 function focusSearchInputFromPinned() {
@@ -955,51 +1062,38 @@ function focusSearchInputFromPinned() {
   inputRef.value?.focus?.()
 }
 
-function getPinnedVisualRows() {
-  const count = displayedPinnedItems.value.length
-  if (count <= 0) return []
-  return collectVisualRowsFromDOM(pinnedGridRef.value, {
-    totalCount: count,
-    fallbackColumns: PINNED_GRID_COLUMNS || 9,
-    getGroup: () => 'pinned'
-  })
+/** 点按钮、行或空白处时焦点留在搜索框：点完「清空」「固定」等可以接着打字 */
+function keepSearchFocus(e) {
+  if (isLauncherNavBlocked() || isInputElement(e.target)) return
+  e.preventDefault()
 }
 
 /**
- * 计算按 ↑ 进入固定宫格时的目标磁贴：当前可见区域最后一排第 1 项；
- * 在 JSDOM 无真实几何时安全回退为最后一排第 1 项。
+ * 动作面板或选择浮层关闭后的兜底：防止焦点落到 body 导致后续打字丢失。
  */
-function resolveLastVisiblePinnedRowFirstCell(rows) {
-  if (!rows.length) return null
-  const container = pinnedGridRef.value
-  if (!container) return rows[rows.length - 1][0]
+function restoreLauncherFocus() {
+  if (launcherUnmounted || isLauncherNavBlocked()) return
+  const active = document.activeElement
+  if (active && active !== document.body) return
+  if (pinnedFocusIndex.value >= 0) quickLaunchPanelRef.value?.getGridContainer?.()?.focus?.({ preventScroll: true })
+  else inputRef.value?.focus?.()
+}
 
-  const clientHeight = Number(container.clientHeight) || 0
-  const scrollTop = Number(container.scrollTop) || 0
-  const containerRect = typeof container.getBoundingClientRect === 'function'
-    ? container.getBoundingClientRect()
-    : { top: 0, bottom: 0, height: 0 }
+watch(actionPanelVisible, (visible) => {
+  if (!visible) nextTick(restoreLauncherFocus)
+})
 
-  if (containerRect.height > 0) {
-    const visibleRows = rows.filter((row) => {
-      const cell = row[0]
-      return cell.height > 0 && cell.top >= containerRect.top - 4 && (cell.top + cell.height) <= containerRect.bottom + 4
-    })
-    if (visibleRows.length > 0) return visibleRows[visibleRows.length - 1][0]
-  }
-
-  if (clientHeight > 0 && typeof container.querySelector === 'function') {
-    const visibleRows = rows.filter((row) => {
-      const el = container.querySelector(`[data-nav-index="${row[0].index}"]`)
-      if (!el) return false
-      const top = Number(el.offsetTop) || 0
-      const height = Number(el.offsetHeight) || 0
-      return height > 0 && top >= scrollTop - 4 && (top + height) <= (scrollTop + clientHeight + 4)
-    })
-    if (visibleRows.length > 0) return visibleRows[visibleRows.length - 1][0]
-  }
-
-  return rows[rows.length - 1][0]
+function getPinnedVisualRows() {
+  const count = displayedPinnedItems.value.length
+  if (count <= 0) return []
+  const container = quickLaunchPanelRef.value?.getGridContainer?.() || null
+  const cols = PINNED_GRID_COLUMNS || 8
+  return collectVisualRowsFromDOM(container, {
+    totalCount: count,
+    fallbackColumns: cols,
+    getGroup: (idx) => displayedPinnedItems.value[idx]?.sectionId || 'plugins',
+    getColumns: () => cols
+  })
 }
 
 watch(query, (newVal) => {
@@ -1043,6 +1137,13 @@ function clearQuery() {
   nextTick(resetPinnedScroll)
 }
 
+/** 用快捷键关掉正在运行的插件前调用：表单里有没保存的输入会先问，同意放弃才执行 leave */
+async function leaveRunningPlugin(leave) {
+  const running = activeDeclarativePlugin.value
+  const allowed = await (declarativeViewRef.value?.confirmLeave?.() ?? true)
+  if (allowed && running && activeDeclarativePlugin.value === running) leave(running)
+}
+
 function exitDeclarative() {
   declarativeLoadToken++
   loadingDeclarative.value = false
@@ -1057,6 +1158,8 @@ function exitDeclarative() {
 function isLauncherNavBlocked() {
   return Boolean(
     actionPanelVisible.value ||
+    quickLaunchPanelRef.value?.hasOpenOverlay ||
+    quickLaunchPanelRef.value?.isDragging ||
     activeDeclarativePlugin.value ||
     loadingDeclarative.value ||
     declarativeLoadError.value
@@ -1065,7 +1168,17 @@ function isLauncherNavBlocked() {
 
 function handleLauncherArrowDown() {
   if (isLauncherNavBlocked()) return false
-  if (pinnedFocusIndex.value >= 0) {
+  if (isEmptyQuickLaunchMode.value) {
+    if (displayedPinnedItems.value.length === 0) return false
+    if (pinnedFocusIndex.value < 0) {
+      const rows = getPinnedVisualRows()
+      const firstCell = rows[0]?.[0]
+      pinnedFocusIndex.value = firstCell ? firstCell.index : 0
+      pinnedAnchorX.value = firstCell ? firstCell.centerX : null
+      focusPinnedGrid()
+      scrollPinnedTileIntoView(pinnedFocusIndex.value)
+      return true
+    }
     const rows = getPinnedVisualRows()
     if (rows.length === 0) {
       focusSearchInputFromPinned()
@@ -1075,10 +1188,6 @@ function handleLauncherArrowDown() {
       preferredCenterX: pinnedAnchorX.value
     })
     if (step.reachBottom) {
-      resetPinnedFocus()
-      activeIndex.value = 0
-      scrollToActiveItem()
-      inputRef.value?.focus?.()
       return true
     }
     if (step.nextIndex >= 0) {
@@ -1101,7 +1210,8 @@ function handleLauncherArrowDown() {
 
 function handleLauncherArrowUp() {
   if (isLauncherNavBlocked()) return false
-  if (pinnedFocusIndex.value >= 0) {
+  if (isEmptyQuickLaunchMode.value) {
+    if (pinnedFocusIndex.value < 0) return false
     const rows = getPinnedVisualRows()
     if (rows.length === 0) {
       focusSearchInputFromPinned()
@@ -1122,23 +1232,6 @@ function handleLauncherArrowUp() {
     }
     scrollPinnedTileIntoView(pinnedFocusIndex.value)
     return true
-  }
-
-  // 空搜索词且存在首屏固定宫格时，从列表第 0 行按 ↑ 进入当前可见区域最后一排第 1 项
-  if (
-    !query.value.trim() &&
-    displayedPinnedItems.value.length > 0 &&
-    (visibleItems.value.length === 0 || activeIndex.value === 0)
-  ) {
-    const rows = getPinnedVisualRows()
-    const targetCell = resolveLastVisiblePinnedRowFirstCell(rows)
-    if (targetCell) {
-      pinnedFocusIndex.value = targetCell.index
-      pinnedAnchorX.value = targetCell.centerX
-      focusPinnedGrid()
-      scrollPinnedTileIntoView(targetCell.index)
-      return true
-    }
   }
 
   if (visibleItems.value.length > 0) {
@@ -1169,9 +1262,18 @@ function handleLauncherHorizontalKey(key) {
 
 function handleLauncherHomeEnd(key) {
   if (isLauncherNavBlocked()) return false
-  if (pinnedFocusIndex.value >= 0) {
+  if (isEmptyQuickLaunchMode.value) {
+    if (displayedPinnedItems.value.length === 0) return false
     const rows = getPinnedVisualRows()
     if (rows.length === 0) return false
+    if (pinnedFocusIndex.value < 0) {
+      const target = key === 'Home' ? rows[0][0] : rows[rows.length - 1][rows[rows.length - 1].length - 1]
+      pinnedFocusIndex.value = target.index
+      pinnedAnchorX.value = target.centerX
+      focusPinnedGrid()
+      scrollPinnedTileIntoView(target.index)
+      return true
+    }
     const step = computeVisualNavStep(rows, pinnedFocusIndex.value, key, {
       preferredCenterX: pinnedAnchorX.value
     })
@@ -1195,20 +1297,13 @@ function handleLauncherHomeEnd(key) {
 
 function handleLauncherPageStep(delta) {
   if (isLauncherNavBlocked()) return false
-  if (pinnedFocusIndex.value >= 0) {
-    if (delta > 0 && visibleItems.value.length > 0) {
-      resetPinnedFocus()
-      activeIndex.value = 0
-      scrollToActiveItem()
-      inputRef.value?.focus?.()
-      return true
-    }
-    if (delta < 0) {
-      pinnedFocusIndex.value = 0
-      scrollPinnedTileIntoView(0)
-      return true
-    }
-    return false
+  if (isEmptyQuickLaunchMode.value) {
+    if (pinnedFocusIndex.value < 0 || displayedPinnedItems.value.length === 0) return false
+    const nextIdx = delta < 0 ? 0 : displayedPinnedItems.value.length - 1
+    pinnedFocusIndex.value = nextIdx
+    pinnedAnchorX.value = null
+    scrollPinnedTileIntoView(nextIdx)
+    return true
   }
 
   if (visibleItems.value.length > 0) {
@@ -1220,45 +1315,62 @@ function handleLauncherPageStep(delta) {
 }
 
 /**
- * 调整固定磁贴顺序（跨行连续交换相邻可见项，跳过隐藏/下架项并维持其在底层数组的位置）；
- * 本地乐观更新后 150ms 防抖提交主进程，失败或 stale 时回滚并提示。
+ * 栏内键盘调序（Ctrl+Shift+←/→）：
+ * 严格限定在当前所属分栏内前移/后移，到达栏首/栏尾原地止步不跨栏；
+ * 与鼠标拖拽共用 reorderPinnedInSubset 持久化通道，支持 150ms 防抖合并及失败/stale 回滚。
  */
 function handlePinnedReorder(delta, allowFromPanel = false) {
   if (!allowFromPanel && isLauncherNavBlocked()) return false
   if (pinnedFocusIndex.value < 0) return false
-  const list = displayedPinnedItems.value
   const curIdx = pinnedFocusIndex.value
-  const targetIdx = curIdx + delta
-  if (list.length <= 1 || targetIdx < 0 || targetIdx >= list.length) return true
+  const section = getSectionForNavIndex(curIdx)
+  if (!section || section.count <= 1) return true
 
-  const curItem = list[curIdx]
-  const adjItem = list[targetIdx]
+  const localIdx = curIdx - section.navStartIndex
+  const targetLocalIdx = localIdx + delta
+  // 栏首/栏尾原地止步，绝不跨栏
+  if (targetLocalIdx < 0 || targetLocalIdx >= section.count) return true
+
+  const curItem = displayedPinnedItems.value[curIdx]
+  const adjItem = displayedPinnedItems.value[curIdx + delta]
   if (!curItem || !adjItem) return true
 
   const curPinKey = curItem.pinKey || resolvePinKey(curItem)
   const adjPinKey = adjItem.pinKey || resolvePinKey(adjItem)
   if (!curPinKey || !adjPinKey) return true
 
-  const movedKind = curItem.pinEntry?.kind || resolvePinKey(curItem).split(':')[0] || 'unknown'
-  if (reorderTimer === null && !pendingReorderBaseline && Array.isArray(pinnedEntries.value) && pinnedEntries.value.length > 0) {
-    pendingReorderBaseline = [...pinnedEntries.value]
+  const currentSubsetKeys = getSectionItemKeys(section.id)
+  const movedKind = curItem.pinEntry?.kind || resolvePinKey(curItem).split(':')[0] || section.id
+
+  // 切换分栏时重置上一栏防抖基线
+  if (reorderTimer !== null && pendingReorderSectionId && pendingReorderSectionId !== section.id) {
+    clearTimeout(reorderTimer)
+    reorderTimer = null
+    pendingReorderBaseline = null
+    pendingReorderSectionId = ''
+    pendingReorderInitialKeys = null
   }
 
-  let nextOrder = null
+  if (reorderTimer === null && !pendingReorderBaseline) {
+    pendingReorderBaseline = Array.isArray(pinnedEntries.value) && pinnedEntries.value.length > 0
+      ? [...pinnedEntries.value]
+      : null
+    pendingReorderSectionId = section.id
+    pendingReorderInitialKeys = [...currentSubsetKeys]
+  }
+
+  const nextSubsetKeys = [...currentSubsetKeys]
+  const temp = nextSubsetKeys[localIdx]
+  nextSubsetKeys[localIdx] = nextSubsetKeys[targetLocalIdx]
+  nextSubsetKeys[targetLocalIdx] = temp
+
   if (typeof swapPinnedKeys === 'function' && Array.isArray(pinnedEntries.value) && pinnedEntries.value.length > 0) {
-    nextOrder = swapPinnedKeys(curPinKey, adjPinKey)
-  } else {
-    const keys = list.map((item) => item.pinKey || resolvePinKey(item)).filter(Boolean)
-    const temp = keys[curIdx]
-    keys[curIdx] = keys[targetIdx]
-    keys[targetIdx] = temp
-    nextOrder = keys
+    swapPinnedKeys(curPinKey, adjPinKey)
   }
-  if (!Array.isArray(nextOrder) || nextOrder.length === 0) return true
 
-  pinnedFocusIndex.value = targetIdx
+  pinnedFocusIndex.value = curIdx + delta
   pinnedAnchorX.value = null
-  scrollPinnedTileIntoView(targetIdx)
+  scrollPinnedTileIntoView(pinnedFocusIndex.value)
 
   if (reorderTimer) {
     clearTimeout(reorderTimer)
@@ -1266,17 +1378,28 @@ function handlePinnedReorder(delta, allowFromPanel = false) {
   }
   const generation = ++reorderGeneration
   const baseline = pendingReorderBaseline
+  const initialKeys = pendingReorderInitialKeys || [...currentSubsetKeys]
   reorderTimer = setTimeout(() => {
     reorderTimer = null
     pendingReorderBaseline = null
-    void commitPinnedReorder(nextOrder, movedKind, baseline, generation)
+    pendingReorderSectionId = ''
+    pendingReorderInitialKeys = null
+    void commitPinnedReorder(initialKeys, nextSubsetKeys, movedKind, baseline, generation)
   }, 150)
 
   return true
 }
 
-async function commitPinnedReorder(order, kind, baseline, generation) {
-  const res = await reorderPinned(order, { kind, baselineEntries: baseline })
+async function commitPinnedReorder(initialSubsetKeys, nextSubsetKeys, kind, baseline, generation) {
+  let res
+  if (typeof reorderPinnedInSubset === 'function') {
+    res = await reorderPinnedInSubset(initialSubsetKeys, nextSubsetKeys, { kind, baselineEntries: baseline })
+  } else {
+    const fullOrder = Array.isArray(pinnedEntries.value) && pinnedEntries.value.length > 0
+      ? pinnedEntries.value.map((r) => r.pinKey)
+      : nextSubsetKeys
+    res = await reorderPinned(fullOrder, { kind, baselineEntries: baseline })
+  }
   if (res?.success === false || res?.stale) {
     if (generation === reorderGeneration || res?.stale) {
       if (!Array.isArray(res?.pinnedEntries) && baseline && typeof restorePinnedEntries === 'function') {
@@ -1361,10 +1484,8 @@ useKeymap(KEYMAP_SCOPES.HOST_RESERVED, {
     if (!matchesShellShortcut(combo, 'POPOUT_WINDOW')) return false
     if (actionPanelVisible.value) return false
     if (activeDeclarativePlugin.value) {
-      popoutDeclarativePlugin(
-        activeDeclarativePlugin.value.pluginId,
-        activeDeclarativePlugin.value.featureCode || '',
-        collectDeclarativeQuery(activeDeclarativePlugin.value)
+      void leaveRunningPlugin((running) =>
+        popoutDeclarativePlugin(running.pluginId, running.featureCode || '', collectDeclarativeQuery(running))
       )
       return true
     }
@@ -1381,7 +1502,8 @@ useKeymap(KEYMAP_SCOPES.HOST_RESERVED, {
 useKeymap(KEYMAP_SCOPES.ACTION_PANEL, {
   onKeyDown: (_event, { combo }) => {
     if (matchesShellShortcut(combo, 'OPEN_SETTINGS')) {
-      expandToDashboard(ROUTES.ADVANCED_SETTINGS)
+      if (activeDeclarativePlugin.value) void leaveRunningPlugin(() => expandToDashboard(ROUTES.ADVANCED_SETTINGS))
+      else expandToDashboard(ROUTES.ADVANCED_SETTINGS)
       return true
     }
     return false
@@ -1515,10 +1637,6 @@ function handleKeyDown(e) {
   }
 }
 
-let fileActionPending = false
-let externalPluginPending = false
-let launcherUnmounted = false
-
 const { installWithFeedback } = usePluginInstall({
   autoOpen: false,
   isDisposed: () => launcherUnmounted,
@@ -1632,6 +1750,8 @@ function executeItem(item) {
     showNoViewFeedback(item.unavailableReason || t('launcher.pinnedItemUnavailable'), true)
     return
   }
+  // 命令没结束时连按回车：不重复执行，也不多记使用次数
+  if (isNoViewCommandRunning(item)) return
   if (!item.omitFromFrecencyTracking) {
     recordUsage(item.key || item.pluginId, item)
   }
@@ -1725,23 +1845,16 @@ async function installMarketPluginFromLauncher(item) {
 }
 
 async function runNoViewCommand(item) {
-  const lockKey = `${item.pluginId}:${item.featureCode || ''}`
-  if (executingNoViewKey === lockKey) return
-  executingNoViewKey = lockKey
-
+  const name = item.name || item.title
   try {
-    await pluginsStore.markRecent?.(item.pluginId)
-    const res = await executeDeclarativeNoViewCommand(item.pluginId, {
-      featureCode: item.featureCode || '',
-      query: query.value
+    const res = await executeNoViewCommandOnce(item, {
+      query: query.value,
+      markRecent: pluginsStore.markRecent,
+      onRunning: () => showCommandRunning(name)
     })
-    showNoViewFeedback(`✓ ${resolveResponseMessage(res, 'launcher.commandExecuted', { name: item.name || item.title })}`, false)
+    if (res) showNoViewFeedback(`✓ ${resolveResponseMessage(res, 'launcher.commandExecuted', { name })}`, false)
   } catch (err) {
     showNoViewFeedback(resolveErrorMessage(err, 'launcher.runNoViewFailed'), true)
-  } finally {
-    if (executingNoViewKey === lockKey) {
-      executingNoViewKey = ''
-    }
   }
 }
 
@@ -1843,25 +1956,41 @@ function searchInMarket() {
 }
 
 function handleLauncherEscape() {
+  // 0. 声明式加载/异常或运行态保持既有逻辑
   if (loadingDeclarative.value || declarativeLoadError.value) {
     exitDeclarative()
     return true
   }
   if (activeDeclarativePlugin.value) return false
+  // 1. 正在拖拽磁贴 → 取消本次拖拽并还原
+  if (quickLaunchPanelRef.value?.isDragging) {
+    quickLaunchPanelRef.value.cancelDrag()
+    return true
+  }
+  // 2. 打开了添加选择浮层/栏 1 轻菜单 或 动作面板 → 关闭浮层并还原焦点
+  if (quickLaunchPanelRef.value?.hasOpenOverlay) {
+    quickLaunchPanelRef.value.closeOverlays()
+    nextTick(restoreLauncherFocus)
+    return true
+  }
   if (actionPanelVisible.value) {
     actionPanelVisible.value = false
     return true
-  } else if (pinnedFocusIndex.value >= 0) {
+  }
+  // 3. 当前焦点在三栏磁贴 → 交还搜索框
+  if (pinnedFocusIndex.value >= 0) {
     focusSearchInputFromPinned()
     return true
-  } else if (query.value) {
+  }
+  // 4. 搜索框存在输入内容 → 清空输入并恢复三栏
+  if (query.value) {
     clearQuery()
     return true
-  } else {
-    resetPinnedFocus()
-    hideLauncher()
-    return true
   }
+  // 5. 搜索框为空且聚焦 → 隐藏悬浮条
+  resetPinnedFocus()
+  hideLauncher()
+  return true
 }
 
 function toggleActionPanel() {
@@ -1955,10 +2084,15 @@ function hideLauncher() {
 }
 
 function handleWindowFocus() {
+  // 悬浮条可能正好弹在鼠标底下，之前记下的坐标不能再用来判断鼠标有没有动
+  rowPointer.reset()
   actionPanelVisible.value = false
+  quickLaunchPanelRef.value?.cancelDrag?.()
+  quickLaunchPanelRef.value?.closeOverlays?.()
   resetPinnedFocus()
   resetPinnedScroll()
   void refreshPanelData()
+  reportLauncherWindowHeight(desiredWindowHeight.value, true)
   if (!activeDeclarativePlugin.value && !loadingDeclarative.value && !declarativeLoadError.value) {
     inputRef.value?.focus()
     inputRef.value?.select?.()
@@ -1997,6 +2131,8 @@ onBeforeUnmount(() => {
     clearTimeout(reorderTimer)
     reorderTimer = null
     pendingReorderBaseline = null
+    pendingReorderSectionId = ''
+    pendingReorderInitialKeys = null
   }
   if (typeof window !== 'undefined') {
     window.removeEventListener('focus', handleWindowFocus)
@@ -2050,6 +2186,7 @@ watch(
   min-width: 0;
   height: 40px;
   border: none;
+  /* 整个窗口就是这个输入框，光标已经指明焦点，不再画环 */
   outline: none;
   background: transparent;
   font: inherit;
@@ -2110,165 +2247,17 @@ watch(
   background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--rc-accent) 42%, transparent) 14%, transparent 55%);
 }
 
-.launcher-pinned-section {
-  flex-shrink: 0;
-  padding: 8px 14px 10px;
-  border-bottom: 1px solid var(--rc-border);
-  background: var(--rc-surface);
-}
-
-.launcher-pinned-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 6px;
-  padding: 0 2px;
-}
-
-.launcher-pinned-title {
-  font-size: var(--rc-fs-caption);
-  font-weight: 600;
-  color: var(--rc-text-muted);
-}
-
-.launcher-pinned-hint {
-  font-size: var(--rc-fs-caption);
-  color: var(--rc-text-faint);
-}
-
-.launcher-pinned-grid {
-  --pinned-tile-h: 55px;
-  display: grid;
-  grid-template-columns: repeat(9, minmax(0, 1fr));
-  grid-auto-rows: var(--pinned-tile-h);
-  gap: 6px;
-  max-height: var(--pinned-tile-h);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-width: thin;
-  outline: none;
-}
-
-.launcher-pinned-grid.is-two-rows {
-  max-height: calc(var(--pinned-tile-h) * 2 + 6px);
-}
-
-.launcher-pinned-tile {
-  position: relative;
-  height: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 6px 4px 5px;
-  border-radius: var(--rc-radius-md);
-  border: 1px solid var(--rc-card-border);
-  background: var(--rc-surface-subtle);
-  box-shadow: var(--rc-card-shadow);
-  cursor: pointer;
-  transition: background-color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease, box-shadow var(--rc-dur-fast) ease;
-}
-
-.launcher-pinned-tile:hover {
-  border-color: var(--rc-card-hover-border);
-  background: var(--rc-state-hover-bg);
-}
-
-.launcher-pinned-tile.is-focused,
-.launcher-pinned-tile.is-focused:hover {
-  outline: none;
-  border-color: var(--rc-state-selected-border);
-  background: var(--rc-state-selected-bg);
-  box-shadow: var(--rc-focus-ring);
-}
-
-.launcher-pinned-tile.is-focused .launcher-pinned-name {
-  color: var(--rc-state-selected-text);
-  font-weight: 600;
-}
-
-.launcher-pinned-tile.is-unavailable {
-  opacity: 0.56;
-}
-
-.launcher-pinned-tile.is-unavailable .launcher-pinned-icon,
-.launcher-pinned-tile.is-unavailable .launcher-pinned-app-icon {
-  filter: grayscale(1);
-}
-
-.launcher-pinned-app-icon {
-  width: 24px;
-  height: 24px;
-  flex-shrink: 0;
-  object-fit: contain;
-}
-
-.launcher-pinned-unavailable-tag {
-  position: absolute;
-  top: 2px;
-  left: 3px;
-  padding: 0 3px;
-  border-radius: var(--rc-radius-xs);
-  border: 1px solid var(--rc-border);
-  background: var(--rc-surface);
-  font-size: var(--rc-fs-caption);
-  line-height: 12px;
-  color: var(--rc-text-faint);
-  pointer-events: none;
-}
-
-.launcher-pinned-unpin {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  width: 16px;
-  height: 16px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: none;
-  border-radius: var(--rc-radius-xs);
-  background: transparent;
-  color: var(--rc-text-faint);
-  font-size: var(--rc-fs-small);
-  line-height: 1;
-  opacity: 0;
-  cursor: pointer;
-}
-
-.launcher-pinned-tile:hover .launcher-pinned-unpin,
-.launcher-pinned-tile.is-unavailable .launcher-pinned-unpin {
-  opacity: 1;
-}
-
-.launcher-pinned-unpin:hover {
-  background: var(--rc-surface);
-  color: var(--rc-text-primary);
-}
-
-.launcher-pinned-name {
-  max-width: 100%;
-  font-size: var(--rc-fs-caption);
-  line-height: 14px;
-  color: var(--rc-text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .launcher-list {
   flex: 1;
   overflow-y: auto;
   scrollbar-width: auto;
   scrollbar-color: auto;
   padding: 6px 8px;
+  /* 键盘滚动到首尾行时保留上下留白，选中框不贴边 */
+  scroll-padding-block: 6px;
   display: flex;
   flex-direction: column;
   gap: 1px;
-  outline: none;
 }
 
 .launcher-list::-webkit-scrollbar {
@@ -2322,7 +2311,10 @@ watch(
   align-items: center;
   gap: 6px;
   border: none;
-  padding: 0;
+  /* 内边距让键盘焦点环不贴着文字；等量负外边距抵消，间距不变 */
+  padding: 3px 5px;
+  margin: -3px -5px;
+  border-radius: var(--rc-radius-sm);
   background: transparent;
   font: inherit;
   color: var(--rc-text-muted);

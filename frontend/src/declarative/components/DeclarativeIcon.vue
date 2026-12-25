@@ -18,11 +18,11 @@
     <!-- 内置图标（线性描边；圆点类为实心）；未知图标名显示中性圆角方块轮廓 -->
     <svg
       v-else
+      class="decl-icon-glyph"
       :class="isThumbnail ? 'w-4 h-4' : 'w-full h-full'"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      stroke-width="1.75"
       stroke-linecap="round"
       stroke-linejoin="round"
       aria-hidden="true"
@@ -113,3 +113,10 @@ const customStyle = computed(() => ({
   color: tint.value || "inherit"
 }));
 </script>
+
+<style scoped>
+/* 线宽跟随主题方案，与旁边的 Lucide 图标、品牌图形一致（SVG 属性里不能写变量） */
+.decl-icon-glyph {
+  stroke-width: var(--rc-icon-stroke-width);
+}
+</style>

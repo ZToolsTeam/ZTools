@@ -40,6 +40,9 @@
   --rc-dur-slow: 0.2s;
   --rc-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 
+  /* 控件禁用时的整体透明度，各控件共用，不各写一个数 */
+  --rc-disabled-opacity: 0.5;
+
   /* ===== 6. 字体 ===== */
   --rc-font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   --rc-font-mono: "SF Mono", "Cascadia Mono", ui-monospace, Menlo, Consolas, monospace;

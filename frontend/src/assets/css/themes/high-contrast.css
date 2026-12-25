@@ -3,7 +3,7 @@
  * 核心特征：
  * 1. 背景与表面色系完整纳入配色方案：6 款主题色在浅/深双态下各自拥有同色温协调的
  *    画布 / 侧栏 / 顶栏 / 卡片 / 边框 / 悬浮层阶梯（告别冷硬原底与鲜亮色块割裂感）；
- * 2. 按钮采用高饱和鲜明渐变、内高光与柔和彩影，次/幽灵/危险按钮轮廓锐利清晰；
+ * 2. 主按钮为高饱和实色填充（白字对比度不低于 4.5，不用渐变），配内高光与柔和彩影；次/幽灵/危险按钮轮廓锐利清晰；
  * 3. 非选中 / 悬浮 / 选中三态通过协调染底、克制高亮描边、左侧高亮条与粗体字强区分；
  * 4. 18 档高对比鲜亮双色渐变插件图标色板（黑白双形态分别精调亮度与柔和光晕）。
  */
@@ -34,8 +34,8 @@
   /* 3. WCAG AAA 级高对比暖墨文字 */
   --rc-text-primary: #1c1714;
   --rc-text-secondary: #3f352e;
-  --rc-text-muted: #665a50;
-  --rc-text-faint: #7d7065;
+  --rc-text-muted: #64584e;
+  --rc-text-faint: #6f6257;
   --rc-text-inverse: #fffdfb;
   --rc-text-on-color: #ffffff;
 
@@ -45,13 +45,14 @@
   --rc-accent-hover: #cf3d0e;
   --rc-accent-text: #b83208;
   --rc-accent-subtle: rgba(232, 77, 26, 0.14);
-  --rc-accent-fill: #e34c1c;
-  --rc-accent-fill-top: #ff6e3a;
-  --rc-accent-fill-hover: #ce3d10;
-  --rc-accent-fill-hover-top: #f25b26;
+  --rc-accent-fill: #d84006;
+  --rc-accent-fill-hover: #be3604;
   --rc-accent-fill-border: #c2370b;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 2px rgba(232, 77, 26, 0.56), 0 0 0 4px rgba(232, 77, 26, 0.14);
+  --rc-focus-ring-color: var(--rc-accent-fill);
+  --rc-focus-glow: 0 0 14px color-mix(in srgb, var(--rc-accent) 16%, transparent);
+  --rc-focus-ring: 0 0 0 2px var(--rc-focus-ring-color), var(--rc-focus-glow);
+  --rc-current-ring: 0 0 0 1px var(--rc-focus-ring-color), var(--rc-focus-glow);
 
   --rc-mark-ink: #1c1714;
   --rc-mark-glow-soft: 0.36;
@@ -66,11 +67,11 @@
   --rc-scrollbar-thumb-hover: rgba(48, 36, 26, 0.36);
 
   /* 6. 高辨识度语义状态色 */
-  --rc-success: #047857;
+  --rc-success: #065f46;
   --rc-success-subtle: rgba(4, 120, 87, 0.14);
-  --rc-warning: #c2410c;
+  --rc-warning: #9a3412;
   --rc-warning-subtle: rgba(194, 65, 12, 0.14);
-  --rc-error: #dc2626;
+  --rc-error: #b42318;
   --rc-error-subtle: rgba(220, 38, 38, 0.13);
 
   /* 7. 温润暖灰阴影 */
@@ -91,8 +92,8 @@
   --rc-state-dim-border: var(--rc-border);
 
   /* 9. 突出按钮配色体系（随主题表面变量动态联动，换色自动融合） */
-  --rc-btn-primary-bg: linear-gradient(180deg, var(--rc-accent-fill-top), var(--rc-accent-fill));
-  --rc-btn-primary-bg-hover: linear-gradient(180deg, var(--rc-accent-fill-hover-top), var(--rc-accent-fill-hover));
+  --rc-btn-primary-bg: var(--rc-accent-fill);
+  --rc-btn-primary-bg-hover: var(--rc-accent-fill-hover);
   --rc-btn-primary-text: var(--rc-accent-contrast);
   --rc-btn-primary-border: var(--rc-accent-fill-border);
   --rc-btn-primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 2px 7px rgba(var(--rc-accent-rgb), 0.28);
@@ -254,8 +255,8 @@
   /* 3. 柔和暖白高可读文字 */
   --rc-text-primary: #f8f5f1;
   --rc-text-secondary: #dcd4cc;
-  --rc-text-muted: #a3988e;
-  --rc-text-faint: #847970;
+  --rc-text-muted: #a69b91;
+  --rc-text-faint: #978c83;
   --rc-text-inverse: #141210;
   --rc-text-on-color: #ffffff;
 
@@ -265,13 +266,14 @@
   --rc-accent-hover: #ff875c;
   --rc-accent-text: #ff9e78;
   --rc-accent-subtle: rgba(255, 108, 56, 0.2);
-  --rc-accent-fill: #f05421;
-  --rc-accent-fill-top: #ff7a48;
-  --rc-accent-fill-hover: #ff6532;
-  --rc-accent-fill-hover-top: #ff8e5f;
+  --rc-accent-fill: #d84006;
+  --rc-accent-fill-hover: #be3604;
   --rc-accent-fill-border: #ff8d61;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 2px rgba(255, 108, 56, 0.72), 0 0 16px rgba(255, 108, 56, 0.28);
+  --rc-focus-ring-color: var(--rc-accent);
+  --rc-focus-glow: 0 0 18px color-mix(in srgb, var(--rc-accent) 20%, transparent);
+  --rc-focus-ring: 0 0 0 2px var(--rc-focus-ring-color), var(--rc-focus-glow);
+  --rc-current-ring: 0 0 0 1px var(--rc-focus-ring-color), var(--rc-focus-glow);
 
   --rc-mark-ink: #f8f5f1;
   --rc-mark-glow-soft: 0.78;
@@ -290,7 +292,7 @@
   --rc-success-subtle: rgba(34, 197, 94, 0.18);
   --rc-warning: #f59e0b;
   --rc-warning-subtle: rgba(245, 158, 11, 0.18);
-  --rc-error: #ff5763;
+  --rc-error: #ff858e;
   --rc-error-subtle: rgba(255, 87, 99, 0.18);
 
   /* 7. 暗色深度投影 */
@@ -311,8 +313,8 @@
   --rc-state-dim-border: var(--rc-border);
 
   /* 9. 突出按钮配色体系（随主题表面变量动态融合） */
-  --rc-btn-primary-bg: linear-gradient(180deg, var(--rc-accent-fill-top), var(--rc-accent-fill));
-  --rc-btn-primary-bg-hover: linear-gradient(180deg, var(--rc-accent-fill-hover-top), var(--rc-accent-fill-hover));
+  --rc-btn-primary-bg: var(--rc-accent-fill);
+  --rc-btn-primary-bg-hover: var(--rc-accent-fill-hover);
   --rc-btn-primary-text: var(--rc-accent-contrast);
   --rc-btn-primary-border: var(--rc-accent-fill-border);
   --rc-btn-primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 10px rgba(var(--rc-accent-rgb), 0.34);
@@ -338,7 +340,7 @@
   --rc-btn-ghost-border-hover: var(--rc-border-highlight);
 
   --rc-btn-danger-bg: rgba(255, 87, 99, 0.18);
-  --rc-btn-danger-bg-hover: #ef4444;
+  --rc-btn-danger-bg-hover: #dc2626;
   --rc-btn-danger-text: #ff858e;
   --rc-btn-danger-text-hover: #ffffff;
   --rc-btn-danger-border: rgba(255, 87, 99, 0.5);
@@ -467,8 +469,8 @@
   --rc-border-highlight: #99b2d1;
   --rc-text-primary: #0d1829;
   --rc-text-secondary: #263854;
-  --rc-text-muted: #4b6182;
-  --rc-text-faint: #677d9e;
+  --rc-text-muted: #495f80;
+  --rc-text-faint: #546989;
   --rc-kbd-bg: #e2ebf7;
   --rc-kbd-border: #a5bcd9;
   --rc-kbd-text: #263854;
@@ -478,12 +480,9 @@
   --rc-accent-text: #1e3a8a;
   --rc-accent-subtle: rgba(29, 78, 216, 0.14);
   --rc-accent-fill: #1d4ed8;
-  --rc-accent-fill-top: #3b82f6;
   --rc-accent-fill-hover: #1e40af;
-  --rc-accent-fill-hover-top: #2563eb;
   --rc-accent-fill-border: #1e3a8a;
   --rc-mark-ink: #0d1829;
-  --rc-focus-ring: 0 0 0 2px rgba(29, 78, 216, 0.56), 0 0 0 4px rgba(29, 78, 216, 0.14);
   --rc-marker-glow: 0 0 7px rgba(29, 78, 216, 0.48);
 }
 
@@ -505,7 +504,7 @@
   --rc-text-primary: #f3f7fc;
   --rc-text-secondary: #d4e2f5;
   --rc-text-muted: #93a9c7;
-  --rc-text-faint: #738aad;
+  --rc-text-faint: #7e95b8;
   --rc-kbd-bg: #223047;
   --rc-kbd-border: #49628a;
   --rc-kbd-text: #d4e2f5;
@@ -515,12 +514,9 @@
   --rc-accent-text: #7cc0ff;
   --rc-accent-subtle: rgba(59, 130, 246, 0.2);
   --rc-accent-fill: #2563eb;
-  --rc-accent-fill-top: #4b91ff;
-  --rc-accent-fill-hover: #3b82f6;
-  --rc-accent-fill-hover-top: #60a5fa;
+  --rc-accent-fill-hover: #1d4ed8;
   --rc-accent-fill-border: #60a5fa;
   --rc-mark-ink: #f3f7fc;
-  --rc-focus-ring: 0 0 0 2px rgba(59, 130, 246, 0.72), 0 0 16px rgba(59, 130, 246, 0.28);
   --rc-marker-glow: 0 0 10px rgba(59, 130, 246, 0.8);
 }
 
@@ -542,8 +538,8 @@
   --rc-border-highlight: #95b8a8;
   --rc-text-primary: #0c1f18;
   --rc-text-secondary: #1c4a39;
-  --rc-text-muted: #466b5c;
-  --rc-text-faint: #638779;
+  --rc-text-muted: #416557;
+  --rc-text-faint: #4c6f62;
   --rc-kbd-bg: #e0ede7;
   --rc-kbd-border: #a1c2b3;
   --rc-kbd-text: #1c4a39;
@@ -553,12 +549,9 @@
   --rc-accent-text: #065f46;
   --rc-accent-subtle: rgba(4, 120, 87, 0.14);
   --rc-accent-fill: #047857;
-  --rc-accent-fill-top: #10b981;
   --rc-accent-fill-hover: #065f46;
-  --rc-accent-fill-hover-top: #059669;
   --rc-accent-fill-border: #064e3b;
   --rc-mark-ink: #0c1f18;
-  --rc-focus-ring: 0 0 0 2px rgba(4, 120, 87, 0.56), 0 0 0 4px rgba(4, 120, 87, 0.14);
   --rc-marker-glow: 0 0 7px rgba(4, 120, 87, 0.48);
 }
 
@@ -580,7 +573,7 @@
   --rc-text-primary: #f1faf6;
   --rc-text-secondary: #d2ece0;
   --rc-text-muted: #8fb8a6;
-  --rc-text-faint: #6f9987;
+  --rc-text-faint: #76a08e;
   --rc-kbd-bg: #21382f;
   --rc-kbd-border: #477363;
   --rc-kbd-text: #d2ece0;
@@ -589,13 +582,10 @@
   --rc-accent-hover: #34d399;
   --rc-accent-text: #5eead4;
   --rc-accent-subtle: rgba(16, 185, 129, 0.2);
-  --rc-accent-fill: #059669;
-  --rc-accent-fill-top: #22c58b;
-  --rc-accent-fill-hover: #10b981;
-  --rc-accent-fill-hover-top: #34d399;
+  --rc-accent-fill: #09875f;
+  --rc-accent-fill-hover: #047857;
   --rc-accent-fill-border: #34d399;
   --rc-mark-ink: #f1faf6;
-  --rc-focus-ring: 0 0 0 2px rgba(16, 185, 129, 0.72), 0 0 16px rgba(16, 185, 129, 0.28);
   --rc-marker-glow: 0 0 10px rgba(16, 185, 129, 0.8);
 }
 
@@ -618,7 +608,7 @@
   --rc-text-primary: #161029;
   --rc-text-secondary: #382a63;
   --rc-text-muted: #5d5082;
-  --rc-text-faint: #786c9c;
+  --rc-text-faint: #6a5e8d;
   --rc-kbd-bg: #e7e2f5;
   --rc-kbd-border: #b3a7d6;
   --rc-kbd-text: #382a63;
@@ -628,12 +618,9 @@
   --rc-accent-text: #5b21b6;
   --rc-accent-subtle: rgba(109, 40, 217, 0.14);
   --rc-accent-fill: #6d28d9;
-  --rc-accent-fill-top: #8b5cf6;
   --rc-accent-fill-hover: #5b21b6;
-  --rc-accent-fill-hover-top: #7c3aed;
   --rc-accent-fill-border: #4c1d95;
   --rc-mark-ink: #161029;
-  --rc-focus-ring: 0 0 0 2px rgba(109, 40, 217, 0.56), 0 0 0 4px rgba(109, 40, 217, 0.14);
   --rc-marker-glow: 0 0 7px rgba(109, 40, 217, 0.48);
 }
 
@@ -655,7 +642,7 @@
   --rc-text-primary: #f5f2fc;
   --rc-text-secondary: #ddd6f7;
   --rc-text-muted: #a69cc9;
-  --rc-text-faint: #847aa8;
+  --rc-text-faint: #9288b7;
   --rc-kbd-bg: #2c2642;
   --rc-kbd-border: #594e87;
   --rc-kbd-text: #ddd6f7;
@@ -665,12 +652,9 @@
   --rc-accent-text: #c4b5fd;
   --rc-accent-subtle: rgba(155, 107, 255, 0.2);
   --rc-accent-fill: #7c3aed;
-  --rc-accent-fill-top: #9b6bff;
-  --rc-accent-fill-hover: #8b5cf6;
-  --rc-accent-fill-hover-top: #a78bfa;
+  --rc-accent-fill-hover: #6d28d9;
   --rc-accent-fill-border: #a78bfa;
   --rc-mark-ink: #f5f2fc;
-  --rc-focus-ring: 0 0 0 2px rgba(155, 107, 255, 0.72), 0 0 16px rgba(155, 107, 255, 0.28);
   --rc-marker-glow: 0 0 10px rgba(155, 107, 255, 0.8);
 }
 
@@ -693,7 +677,7 @@
   --rc-text-primary: #211017;
   --rc-text-secondary: #542435;
   --rc-text-muted: #754c5b;
-  --rc-text-faint: #8f6876;
+  --rc-text-faint: #805a68;
   --rc-kbd-bg: #efe3e7;
   --rc-kbd-border: #c7a7b1;
   --rc-kbd-text: #542435;
@@ -703,12 +687,9 @@
   --rc-accent-text: #9f1239;
   --rc-accent-subtle: rgba(190, 18, 60, 0.14);
   --rc-accent-fill: #be123c;
-  --rc-accent-fill-top: #f43f5e;
   --rc-accent-fill-hover: #9f1239;
-  --rc-accent-fill-hover-top: #e11d48;
   --rc-accent-fill-border: #881337;
   --rc-mark-ink: #211017;
-  --rc-focus-ring: 0 0 0 2px rgba(190, 18, 60, 0.56), 0 0 0 4px rgba(190, 18, 60, 0.14);
   --rc-marker-glow: 0 0 7px rgba(190, 18, 60, 0.48);
 }
 
@@ -730,7 +711,7 @@
   --rc-text-primary: #faf2f5;
   --rc-text-secondary: #f0d4de;
   --rc-text-muted: #ba95a3;
-  --rc-text-faint: #967380;
+  --rc-text-faint: #a88491;
   --rc-kbd-bg: #36252d;
   --rc-kbd-border: #6e4b5b;
   --rc-kbd-text: #f0d4de;
@@ -740,12 +721,9 @@
   --rc-accent-text: #fda4af;
   --rc-accent-subtle: rgba(255, 77, 109, 0.2);
   --rc-accent-fill: #e11d48;
-  --rc-accent-fill-top: #ff4d6d;
-  --rc-accent-fill-hover: #f43f5e;
-  --rc-accent-fill-hover-top: #ff6b84;
+  --rc-accent-fill-hover: #be123c;
   --rc-accent-fill-border: #fb7185;
   --rc-mark-ink: #faf2f5;
-  --rc-focus-ring: 0 0 0 2px rgba(255, 77, 109, 0.72), 0 0 16px rgba(255, 77, 109, 0.28);
   --rc-marker-glow: 0 0 10px rgba(255, 77, 109, 0.8);
 }
 
@@ -768,7 +746,7 @@
   --rc-text-primary: #09090b;
   --rc-text-secondary: #27272a;
   --rc-text-muted: #52525b;
-  --rc-text-faint: #71717a;
+  --rc-text-faint: #66666f;
   --rc-kbd-bg: #e5e7eb;
   --rc-kbd-border: #a1a8b5;
   --rc-kbd-text: #27272a;
@@ -778,13 +756,10 @@
   --rc-accent-text: #09090b;
   --rc-accent-subtle: rgba(24, 24, 27, 0.11);
   --rc-accent-fill: #18181b;
-  --rc-accent-fill-top: #323238;
   --rc-accent-fill-hover: #09090b;
-  --rc-accent-fill-hover-top: #27272a;
   --rc-accent-fill-border: #09090b;
   --rc-accent-contrast: #ffffff;
   --rc-mark-ink: #09090b;
-  --rc-focus-ring: 0 0 0 2px rgba(24, 24, 27, 0.64), 0 0 0 4px rgba(24, 24, 27, 0.12);
   --rc-marker-glow: 0 0 5px rgba(24, 24, 27, 0.3);
 }
 
@@ -805,8 +780,8 @@
   --rc-border-highlight: #525a6c;
   --rc-text-primary: #f8fafc;
   --rc-text-secondary: #e4e4e7;
-  --rc-text-muted: #a1a1aa;
-  --rc-text-faint: #7f8594;
+  --rc-text-muted: #b3b3bc;
+  --rc-text-faint: #898f9e;
   --rc-kbd-bg: #272c36;
   --rc-kbd-border: #525a6c;
   --rc-kbd-text: #e4e4e7;
@@ -816,15 +791,12 @@
   --rc-accent-text: #ffffff;
   --rc-accent-subtle: rgba(248, 250, 252, 0.16);
   --rc-accent-fill: #e4e4e7;
-  --rc-accent-fill-top: #ffffff;
   --rc-accent-fill-hover: #f4f4f5;
-  --rc-accent-fill-hover-top: #ffffff;
   --rc-accent-fill-border: #ffffff;
   --rc-accent-contrast: #09090b;
   --rc-mark-ink: #f8fafc;
   --rc-btn-primary-shadow: 0 2px 10px rgba(255, 255, 255, 0.2);
   --rc-btn-primary-shadow-hover: 0 4px 14px rgba(255, 255, 255, 0.3);
-  --rc-focus-ring: 0 0 0 2px rgba(248, 250, 252, 0.78), 0 0 16px rgba(248, 250, 252, 0.24);
   --rc-marker-glow: 0 0 9px rgba(248, 250, 252, 0.72);
 }
 
@@ -843,7 +815,6 @@
   font-weight: 700;
 }
 
-[data-scheme='high-contrast'] .ant-dropdown-menu,
 [data-scheme='high-contrast'] .ant-modal-content {
   border: 1px solid var(--rc-border-highlight) !important;
   box-shadow: var(--rc-shadow-lg) !important;

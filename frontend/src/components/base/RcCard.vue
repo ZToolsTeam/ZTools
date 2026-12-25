@@ -37,9 +37,4 @@ defineProps({
   background: var(--rc-surface);
   border: 1px solid var(--rc-border);
 }
-
-:global(.dark) .rc-card {
-  background: var(--rc-surface);
-  border: 1px solid var(--rc-border);
-}
 </style>

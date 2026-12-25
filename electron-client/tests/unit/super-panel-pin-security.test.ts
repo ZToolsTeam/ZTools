@@ -147,6 +147,7 @@ test('真实装配集成：读权限校验、路径规范化、符号链接拒�
   const pluginState = new PluginStateService(dataRoot)
   const events = new EventService(registry)
 
+  const removedPinKeys: string[] = []
   const superPanel = new SuperPanelControllerClass({
     dataRoot,
     config,
@@ -162,6 +163,9 @@ test('真实装配集成：读权限校验、路径规范化、符号链接拒�
     },
     onChanged: () => {
       events.publishHostToMain('super_panel_changed', {})
+    },
+    onPinRemoved: (pinKey) => {
+      removedPinKeys.push(pinKey)
     }
   })
 
@@ -178,6 +182,7 @@ test('真实装配集成：读权限校验、路径规范化、符号链接拒�
       togglePin: (id, itemType) => superPanel.togglePin(id, itemType),
       setPin: (entry, pinned, caller) => superPanel.setPin(entry, pinned, caller),
       reorderPins: (order) => superPanel.reorderPins(order),
+      pinLocalPaths: (paths) => superPanel.pinLocalPaths(paths),
       openItem: (id, itemType, query, action) => superPanel.openPanelItem(id, itemType, query, action)
     }
   })
@@ -355,6 +360,67 @@ test('真实装配集成：读权限校验、路径规范化、符号链接拒�
     error?: string
   }
   assert.deepEqual(removedAddLocalRes, { success: false, error: '未知动作' })
+
+  // 8. pin_dropped_files 端到端：批量固定文件/目录/应用、自动推断字段、去重与单条非法/symlink 跳过不中断整批
+  const batchFile = path.join(workDir, 'notes.md')
+  const batchExe = path.join(workDir, 'Editor.exe')
+  const missingPath = path.join(workDir, 'does-not-exist.txt')
+  await fs.writeFile(batchFile, '# notes', 'utf8')
+  await fs.writeFile(batchExe, 'MZ', 'utf8')
+  const batchLink = path.join(workDir, 'symlink-notes.md')
+  const createdBatchLink = await createSymlinkOrJunction(batchFile, batchLink, false)
+
+  const dropPaths = [
+    batchFile,
+    subDir,
+    batchExe,
+    greenExe, // 已固定，应被去重跳过
+    missingPath,
+    'relative/path.txt',
+    ...(createdBatchLink ? [batchLink] : [])
+  ]
+  const dropPinRes = await callHandler(launcherEvent, 'pin_dropped_files', { paths: dropPaths }) as {
+    success: boolean
+    added: string[]
+    skipped: Array<{ path: string; reason: string }>
+    pinnedEntries: Array<{
+      pinKey: string
+      entry: { kind: string; name?: string; isDir?: boolean; isApplication?: boolean }
+    }>
+  }
+  assert.equal(dropPinRes.success, true)
+  assert.equal(dropPinRes.added.length, 3)
+  assert.ok(dropPinRes.skipped.some((item) => item.path === greenExe && item.reason === 'already_pinned'))
+  assert.ok(dropPinRes.skipped.some((item) => item.path === missingPath && item.reason === 'not_found'))
+  assert.ok(dropPinRes.skipped.some((item) => item.path === 'relative/path.txt' && item.reason === 'invalid_path'))
+  if (createdBatchLink) {
+    assert.ok(dropPinRes.skipped.some((item) => item.path === batchLink && item.reason === 'symlink_forbidden'))
+  }
+
+  const exePinned = dropPinRes.pinnedEntries.find((item) => item.entry.kind === 'file' && item.entry.name === 'Editor')
+  assert.ok(exePinned, '.exe 应用名应自动去除扩展名')
+  assert.equal(exePinned.entry.isDir, false)
+  assert.equal(exePinned.entry.isApplication, process.platform === 'win32')
+  assert.equal(superPanel.getPinnedEntryLabel(exePinned.pinKey), 'Editor')
+
+  const dirPinned = dropPinRes.pinnedEntries.find((item) => item.entry.kind === 'file' && item.entry.name === 'sub')
+  assert.ok(dirPinned)
+  assert.equal(dirPinned.entry.isDir, true)
+  assert.equal(dirPinned.entry.isApplication, false)
+
+  // 9. 取消固定触发 onPinRemoved 回调，重复取消不重复触发
+  const beforeRemovedCount = removedPinKeys.length
+  const unpinExeRes = await callHandler(launcherEvent, 'set_pin', {
+    entry: exePinned.entry,
+    pinned: false
+  }) as { success: boolean; pinned: boolean }
+  assert.equal(unpinExeRes.success, true)
+  assert.equal(unpinExeRes.pinned, false)
+  assert.equal(removedPinKeys.length, beforeRemovedCount + 1)
+  assert.equal(removedPinKeys.at(-1), exePinned.pinKey)
+
+  await callHandler(launcherEvent, 'set_pin', { entry: exePinned.entry, pinned: false })
+  assert.equal(removedPinKeys.length, beforeRemovedCount + 1)
 })
 
 test('super_panel_changed 广播仅主进程发往宿主窗口，渲染进程伪造发布与请求被拒', async (context) => {
@@ -460,6 +526,12 @@ test('preload/main.ts 仅在 ztools://web 主框架暴露 __ztoolsLauncher 及�
           return Promise.resolve({ success: true })
         }
       },
+      webUtils: {
+        getPathForFile: (file: { __mockPath?: string; __throw?: boolean }) => {
+          if (file?.__throw) throw new Error('boom')
+          return file?.__mockPath ?? ''
+        }
+      },
       invoke: () => Promise.resolve({ success: true })
     })
     return { exposed, invoked }
@@ -476,23 +548,34 @@ test('preload/main.ts 仅在 ztools://web 主框架暴露 __ztoolsLauncher 及�
     assert.equal('__ztoolsLauncher' in result.exposed, false, `${String(isMainFrame)}:${protocol}//${hostname}`)
   }
 
-  // 主框架 ztools://web 正常暴露冻结的桥接对象并包含 setPin / reorderPins / openPanelItem(action)
+  // 主框架 ztools://web 正常暴露冻结的桥接对象并包含全部悬浮条新方法
   const webResult = runBranch(true, 'ztools:', 'web')
   const api = webResult.exposed.__ztoolsLauncher
   assert.ok(api)
   assert.ok(Object.isFrozen(api))
-  const { setPin, reorderPins, openPanelItem } = api
+  const { setPin, reorderPins, openPanelItem, resizeHeight, pickAndPinFiles, pinDroppedFiles, getPathForFile } = api
   assert.equal('addLocalApp' in api, false)
   assert.equal(typeof setPin, 'function')
   assert.equal(typeof reorderPins, 'function')
   assert.equal(typeof openPanelItem, 'function')
-  if (!setPin || !reorderPins || !openPanelItem) {
+  assert.equal(typeof resizeHeight, 'function')
+  assert.equal(typeof pickAndPinFiles, 'function')
+  assert.equal(typeof pinDroppedFiles, 'function')
+  assert.equal(typeof getPathForFile, 'function')
+  if (!setPin || !reorderPins || !openPanelItem || !resizeHeight || !pickAndPinFiles || !pinDroppedFiles || !getPathForFile) {
     throw new Error('__ztoolsLauncher 方法缺失')
   }
 
   await setPin({ kind: 'builtin', commandKey: 'system:lock' }, true)
   await reorderPins(['builtin:system:lock'])
   await openPanelItem('file:c:\\a.txt', 'pinned', 'q', 'reveal')
+  await resizeHeight(537)
+  await pickAndPinFiles({ mode: 'directory' })
+  await pickAndPinFiles()
+  await pinDroppedFiles(['C:\\Apps\\Demo.exe'])
+  assert.equal(getPathForFile({ __mockPath: 'C:\\Apps\\Demo.exe' }), 'C:\\Apps\\Demo.exe')
+  assert.equal(getPathForFile({ __throw: true }), '')
+  assert.equal(getPathForFile(null), '')
   assert.deepEqual(JSON.parse(JSON.stringify(webResult.invoked)), [
     {
       channel: 'ztools:launcher_call',
@@ -505,6 +588,22 @@ test('preload/main.ts 仅在 ztools://web 主框架暴露 __ztoolsLauncher 及�
     {
       channel: 'ztools:launcher_call',
       args: ['open_panel_item', { id: 'file:c:\\a.txt', itemType: 'pinned', query: 'q', action: 'reveal' }]
+    },
+    {
+      channel: 'ztools:launcher_call',
+      args: ['resize_height', { height: 537 }]
+    },
+    {
+      channel: 'ztools:launcher_call',
+      args: ['pick_and_pin_files', { mode: 'directory' }]
+    },
+    {
+      channel: 'ztools:launcher_call',
+      args: ['pick_and_pin_files', {}]
+    },
+    {
+      channel: 'ztools:launcher_call',
+      args: ['pin_dropped_files', { paths: ['C:\\Apps\\Demo.exe'] }]
     }
   ])
 })

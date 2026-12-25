@@ -22,6 +22,7 @@ import { useToast } from '@/composables/useToast'
 import { syncGlobalWakeHotkey } from '@/utils/globalWakeHotkey'
 import { initShellShortcuts } from '@/utils/shellShortcuts'
 import { openSettings } from '@/utils/internalPlugins'
+import { isAuxiliaryWindowContext } from '@/utils/windowContext'
 
 // 创建应用
 const app = createApp(App)
@@ -32,25 +33,8 @@ app.use(i18n)
 app.use(router)
 app.mount('#app')
 
-/**
- * 识别当前是否为悬浮条（launcher）或独立弹出插件窗（popout）等辅助窗口
- * 优先依据 window.__ztoolsWindowMode，非显式辅助模式时回退检查 URL search/hash
- */
-function detectAuxiliaryWindow() {
-  if (typeof window === 'undefined') return false
-  const mode = window.__ztoolsWindowMode
-  if (mode === 'launcher' || mode === 'popout') return true
-  const search = window.location?.search || ''
-  const hash = window.location?.hash || ''
-  const isLauncher = search.includes('mode=launcher') || hash.includes('launcher')
-  const isPopout =
-    search.includes('popout=1') ||
-    hash.startsWith('#/popout/') ||
-    hash.includes('/popout/')
-  return isLauncher || isPopout
-}
-
-const isAuxiliaryWindow = detectAuxiliaryWindow()
+// 悬浮条与独立弹出窗不做主窗口专属的初始化
+const isAuxiliaryWindow = isAuxiliaryWindowContext()
 
 // 全局暴露 router 供宿主控制与 CDP 联调
 window.__router = router

@@ -101,7 +101,7 @@ Bundled plugin assets ship directly with the repository and client installer, wi
 
 Bundled plugins can be hidden or restored in Settings. Hiding removes the plugin from the installed list and search results while preserving its assets and user data; restoring brings back the existing data.
 
-Image Base64, 2FA Authenticator, Download Manager, Image Compressor, Archive Manager, Invoice Assistant, and Selection Translate are now on-demand marketplace plugins. Users upgrading from older versions can install them from the marketplace; plugin IDs and storage namespaces remain unchanged so existing data is preserved.
+All other tools beyond these 9 bundled utilities (such as image processing, 2FA Authenticator, Download Manager, Archive Manager, and Selection Translate) are installed on demand from the plugin marketplace. Plugin IDs and local storage namespaces remain stable, so user data is preserved across reinstalls.
 
 ## Native Helpers
 
@@ -111,8 +111,12 @@ Image Base64, 2FA Authenticator, Download Manager, Image Compressor, Archive Man
 | `ZToolsService/` | Windows | Runs allowlisted commands that require elevated privileges |
 | `ztools-indexer/` | Windows | File indexing and fast search |
 | `ztools-uiaccess/` | Windows | Cross-privilege operations such as reading selected text from other apps |
+| `ztools-input-lock/` | Windows | Timed keyboard input lock with emergency combo and disconnect auto-unlock (e.g., keyboard cleaning) |
+| `ztools-win-helper/` | Windows | Multi-purpose Windows helper (per-device audio control, file-lock query, hotkey conflict probing, DDC/CI display control, selection gesture detection, icon extraction, target window inspection, screen capture, and mouse tracking) |
 | `ZToolsPathAccess/` | Windows, macOS | Scoped file access when plugins read/write user-selected files |
-| `ZToolsMacClipboard/`, `ZToolsMacVision/`, `ZToolsMacAudio/`, `ZToolsMacInputLock/`, `ZToolsMacDns/` | macOS | Clipboard I/O, Vision OCR & system font glyph rendering, per-device audio input/output control, timed keyboard-cleaning input lock, and DNS configuration under system configuration locks |
+| `ZToolsMacClipboard/`, `ZToolsMacVision/`, `ZToolsMacAudio/` | macOS | Clipboard I/O, Vision OCR & system font glyph rendering, and per-device audio input/output control |
+| `ZToolsMacDisplay/`, `ZToolsMacInputLock/`, `ZToolsMacHotkeys/` | macOS | Built-in and external display brightness control (including DDC/CI), timed keyboard-cleaning input lock, and system shortcut / global hotkey conflict probing under the active keyboard layout |
+| `ZToolsMacDns/`, `ZToolsMacHosts/`, `ZToolsMacNetwork/`, `ZToolsMacStartup/` | macOS | DNS configuration under system configuration locks, safe `/etc/hosts` updates with file locking and atomic swap backup/recovery, per-interface LAN neighbor table lookup (requires Network Topology Observation entitlement on macOS 27+), and LaunchAgents / LaunchDaemons startup item toggling and backup/recovery |
 | `ZToolsMacNative/` | macOS | Interface and policy for macOS native plugin host (not yet enabled) |
 
 All native helpers run as separate processes communicating with the main process over pipes, so a helper crash never takes down the main process. If native helpers are not built, dependent features report unavailable while the rest of the client runs normally.

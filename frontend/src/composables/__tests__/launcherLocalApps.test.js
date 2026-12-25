@@ -447,4 +447,104 @@ describe('悬浮条本地程序列表：程序随按键当场出结果，文件�
       'data:image/png;base64,cmVjb3ZlcmVk'
     )
   })
+
+  it('[性能] 图标到达只换掉对应的条目，不重新排序；其余条目与高亮片段沿用原来的引用', async () => {
+    const icons = new Map()
+    getFileIcon.mockImplementation((path) => new Promise((resolve) => icons.set(path, resolve)))
+    fileResponses.set('工具', [fileRecord('工具甲.exe', '/Tools'), fileRecord('工具乙.lnk', '/Tools'), fileRecord('工具清单.csv', '/Docs')])
+    const state = create()
+    await settle()
+    state.search('工具')
+    await flushFiles()
+
+    const before = state.filteredItems.value
+    const partsBefore = before.map(state.highlightParts)
+    const rankedCommands = state.matchedPlugins.value
+    icons.get('/Tools/工具甲.exe')('data:image/png;base64,Z2Vlaw==')
+    // 另一个返回空载荷，不能影响已取到的那个
+    icons.get('/Tools/工具乙.lnk')('data:image/png;base64,')
+    await settle()
+
+    const after = state.filteredItems.value
+    expect(after.map((item) => item.path)).toEqual(before.map((item) => item.path))
+    after.forEach((item, index) => {
+      if (item.path === '/Tools/工具甲.exe') {
+        expect(item).toEqual({ ...before[index], icon: 'data:image/png;base64,Z2Vlaw==' })
+      } else {
+        expect(item).toBe(before[index])
+      }
+      expect(state.highlightParts(item)).toBe(partsBefore[index])
+    })
+    expect(state.matchedPlugins.value).toBe(rankedCommands)
+    expect(state.fileResults.value.map((item) => Boolean(item.icon))).toEqual([true, false, false])
+
+    // 同一个词再搜一次，主进程返回全新的条目，图标直接贴上，不再请求
+    getFileIcon.mockClear()
+    state.search('工具')
+    await flushFiles()
+    expect(state.filteredItems.value.find((item) => item.path === '/Tools/工具甲.exe')).toEqual(after.find((item) => item.path === '/Tools/工具甲.exe'))
+    expect(getFileIcon).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['空载荷', 'data:image/png;base64,'],
+    ['不是图片', 'data:text/plain;base64,aWNvbg=='],
+    ['空值', null],
+    ['对象', { icon: 'x' }]
+  ])('图标数据无效（%s）时结果列表原样不动，也不会反复请求', async (_label, invalid) => {
+    let resolveIcon
+    getFileIcon.mockImplementation(() => new Promise((resolve) => { resolveIcon = resolve }))
+    const state = create()
+    await settle()
+    state.search('wechat')
+    await settle()
+    const before = state.filteredItems.value
+    resolveIcon(invalid)
+    await settle()
+    expect(state.filteredItems.value).toBe(before)
+    expect(before[0]).toMatchObject({ path: '/Applications/WeChat.app', icon: '' })
+    expect(getFileIcon).toHaveBeenCalledTimes(1)
+  })
+
+  it('高亮片段随搜索词变化；换回原来的词时结果不变，缓存写满后仍然正确', async () => {
+    const state = create()
+    await settle()
+    const hits = () => state.highlightParts(state.filteredItems.value.find((item) => item.path === '/Applications/WeChat.app'))
+    state.search('微')
+    expect(hits()).toEqual([{ text: '微', hit: true }, { text: '信', hit: false }])
+    state.search('wx')
+    expect(hits()).toEqual([{ text: '微信', hit: true }])
+    for (let i = 0; i < 600; i++) state.highlightParts({ name: `填充 ${i}` })
+    expect(hits()).toEqual([{ text: '微信', hit: true }])
+    state.search('微')
+    expect(hits()).toEqual([{ text: '微', hit: true }, { text: '信', hit: false }])
+    expect(state.highlightParts(null)).toEqual([{ text: '', hit: false }])
+  })
+
+  it('固定磁贴：固定时存下的图标优先，没有的贴现取的原生图标且不影响其他磁贴；失效后不再贴', async () => {
+    const saved = 'data:image/png;base64,c2F2ZWQ='
+    const native = 'data:image/png;base64,bmF0aXZl'
+    const pin = (path, extra = {}) => ({ pinKey: `file:${path}`, entry: { kind: 'file', path, name: path.split('/').pop(), isDir: false, isApplication: true }, available: true, ...extra })
+    const panel = { items: [], pinnedEntries: [pin('/Applications/WeChat.app', { iconUrl: saved }), pin('/Applications/System Settings.app')] }
+    window.__ztoolsLauncher.getPanelData = vi.fn(async () => panel)
+    let resolveIcon
+    getFileIcon.mockImplementation(() => new Promise((resolve) => { resolveIcon = resolve }))
+    const state = create()
+    await settle()
+    const icons = () => state.pinnedItems.value.map((item) => item.icon)
+    expect(icons()).toEqual([saved, ''])
+    expect(getFileIcon.mock.calls).toEqual([['/Applications/System Settings.app']])
+
+    const [firstTile] = state.pinnedItems.value
+    resolveIcon(native)
+    await settle()
+    expect(icons()).toEqual([saved, native])
+    expect(state.pinnedItems.value[0]).toBe(firstTile)
+
+    panel.pinnedEntries = [panel.pinnedEntries[0], pin('/Applications/System Settings.app', { available: false })]
+    await state.refreshPanelData()
+    await settle()
+    expect(state.pinnedItems.value[1].available).toBe(false)
+    expect(icons()).toEqual([saved, ''])
+  })
 })

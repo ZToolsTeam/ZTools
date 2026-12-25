@@ -5,18 +5,19 @@ import { useRouter } from 'vue-router'
 import ShortcutKeys from '@/components/base/ShortcutKeys.vue'
 import { useUIStore } from '@/stores/ui'
 import { usePluginsStore } from '@/stores/plugins'
-import { useCommandSearch, canPinItem } from '@/composables/useCommandSearch'
+import { useCommandSearch, canPinItem, createPointerTracker } from '@/composables/useCommandSearch'
 import { usePluginInstall } from '@/composables/usePluginInstall'
 import { useToast } from '@/composables/useToast'
 import { useKeymap, KEYMAP_SCOPES } from '@/utils/keymap'
 import { matchesShellShortcut } from '@/utils/shellShortcuts'
 import { switchWindowMode, WINDOW_MODES } from '@/utils/windowMode'
-import { routeUtils } from '@/router/routes'
+import { ROUTES, routeUtils } from '@/router/routes'
 import { isBundledPlugin } from '@/utils/bundledPlugins'
 import { RcButton } from '@/components/base'
 import SearchResultRow from '@/components/SearchResultRow.vue'
 import { currentGlobalWakeHotkey } from '@/utils/globalWakeHotkey'
-import { executeDeclarativeNoViewCommand } from '@/utils/declarativePluginLoader'
+import { executeNoViewCommandOnce, isNoViewCommandRunning } from '@/utils/noViewCommand'
+import { isMacOS } from '@/utils/platform'
 import { auth, track } from '@edition'
 import { useAppI18n } from '@/i18n'
 import { resolveErrorMessage, resolveResponseMessage } from '@/utils/errorMessage'
@@ -33,7 +34,7 @@ const router = useRouter()
 const uiStore = useUIStore()
 const pluginsStore = usePluginsStore()
 const { installWithFeedback } = usePluginInstall()
-const { success: toastSuccess, error: toastError } = useToast()
+const { success: toastSuccess, error: toastError, loading: toastLoading } = useToast()
 
 const localValue = ref(props.modelValue || '')
 const inputRef = ref(null)
@@ -42,6 +43,8 @@ const hintDismissed = ref(false)
 const isDropdownOpen = ref(false)
 const activeIndex = ref(0)
 let blurCloseTimer = null
+// 从这个搜索框触发、还没执行完的无界面命令数
+let pendingNoViewCount = 0
 
 const commandSearch = useCommandSearch({ enableFileSearch: true })
 const {
@@ -110,27 +113,31 @@ const displayHighlightParts = computed(() =>
   candidateCommands.value.map((item) => highlightParts(item))
 )
 
+// 滚动时从列表里按下标取行。不给每行绑 :ref 函数：过渡组件里的内容每次整体比对，函数一换整列行都要跟着更新
+const listRef = ref(null)
+
+/** 键盘选择或换词时选中一行并滚进可见区域 */
+function moveActiveTo(index) {
+  activeIndex.value = index
+  nextTick(() => listRef.value?.children[index]?.scrollIntoView?.({ block: 'nearest' }))
+}
+
+// 鼠标悬停只选中不滚动：露出一半的行一滚就从光标下移走了
+const rowPointer = createPointerTracker()
+function handleRowPointerMove(event, index) {
+  if (rowPointer.hasMoved(event)) activeIndex.value = index
+}
+
 // 候选变少时（文件结果到达）选中项不能落到列表外
 watch(() => candidateCommands.value.length, (length) => {
-  if (activeIndex.value >= length) activeIndex.value = Math.max(0, length - 1)
-})
-
-// 键盘上下选择时把选中行滚进可见区域
-const rowElements = new Map()
-function registerRowEl(index, el) {
-  const node = el?.$el ?? el
-  if (node) rowElements.set(index, node)
-  else rowElements.delete(index)
-}
-watch(activeIndex, (index) => {
-  nextTick(() => rowElements.get(index)?.scrollIntoView?.({ block: 'nearest' }))
+  if (activeIndex.value >= length) moveActiveTo(Math.max(0, length - 1))
 })
 
 // 输入只更新下拉候选；跳到插件市场要按 Enter 或选「在插件市场搜索」（插件市场页里的实时筛选由 Header 负责）
 watch(localValue, (newVal) => {
   emit('update:modelValue', newVal)
   search(newVal)
-  activeIndex.value = 0
+  moveActiveTo(0)
 
   if (isFocused.value && newVal && newVal.trim()) {
     isDropdownOpen.value = true
@@ -168,13 +175,17 @@ const handleEnter = () => {
   emit('search', localValue.value)
 }
 
-const onFocus = () => {
+const onFocus = (event) => {
   clearBlurCloseTimer()
   isFocused.value = true
   uiStore.setSearchInputActive(true)
   uiStore.focusSearch()
   void pluginsStore.warmCatalogForSearch?.()
-  if (localValue.value && localValue.value.trim()) {
+  // 取消动作面板时焦点会自动还回来，用户并没有要重新搜索，不弹下拉
+  const isBackFromActionPanel = Boolean(event?.relatedTarget?.closest?.('.action-panel'))
+  if (!isBackFromActionPanel && localValue.value && localValue.value.trim()) {
+    // 从插件页返回会重新创建搜索框，旧词还在但没有搜过；等真要展开下拉时再搜，不必每次返回都白查一遍文件
+    if (searchQuery.value !== localValue.value) search(localValue.value)
     isDropdownOpen.value = true
   }
 }
@@ -212,6 +223,8 @@ const dismissHint = () => {
 const focusInput = () => {
   inputRef.value?.focus?.()
   inputRef.value?.input?.focus?.()
+  // 选中旧词，直接打字就能替换
+  inputRef.value?.select?.()
   uiStore.focusSearch()
 }
 
@@ -229,6 +242,27 @@ async function handleToggleCandidatePin(item) {
   } else if (res?.error) {
     toastError?.(resolveErrorMessage(res, 'launcher.pinnedErrors.togglePinFailed'))
   }
+}
+
+/** 执行无界面命令。提示是全局的，执行期间离开当前页面也照常显示结果 */
+async function runNoViewCandidate(item) {
+  const name = item.name || item.title
+  pendingNoViewCount++
+  try {
+    const res = await executeNoViewCommandOnce(item, {
+      query: searchQuery.value,
+      markRecent: pluginsStore.markRecent,
+      onRunning: () => toastLoading?.(t('launcher.commandRunning', { name }))
+    })
+    if (res) toastSuccess?.(resolveResponseMessage(res, 'launcher.commandExecuted', { name }))
+  } finally {
+    pendingNoViewCount--
+  }
+}
+
+/** 只认鼠标主键；macOS 上按住 Ctrl 单击等同右键 */
+function isPrimaryPress(event) {
+  return event.button === 0 && !(event.ctrlKey && isMacOS())
 }
 
 async function executeCandidate(item) {
@@ -261,6 +295,11 @@ async function executeCandidate(item) {
       return
     }
     await router.push(routeUtils.toPluginDetails(pid))
+    return
+  }
+  // 同一条命令没结束时不重复执行，也不多记使用次数
+  if (isNoViewCommandRunning(item)) {
+    isDropdownOpen.value = false
     return
   }
   if (!item.omitFromFrecencyTracking) {
@@ -309,9 +348,7 @@ async function executeCandidate(item) {
       }
     } else if (item.mode === 'no-view' && item.pluginId) {
       // 无界面命令直接执行并提示结果；打开页面视图只会得到一个空白的“未识别视图”页
-      await pluginsStore.markRecent?.(item.pluginId)
-      const res = await executeDeclarativeNoViewCommand(item.pluginId, { featureCode: item.featureCode || '', query: searchQuery.value })
-      toastSuccess?.(resolveResponseMessage(res, 'launcher.commandExecuted', { name: item.name || item.title }))
+      await runNoViewCandidate(item)
     } else if (item.pluginId) {
       const result = await pluginsStore.openPlugin(item.pluginId, { featureCode: item.featureCode })
       if (result?.cancelled) return
@@ -341,7 +378,7 @@ useKeymap(KEYMAP_SCOPES.SEARCH, {
   'ArrowDown': () => {
     if (!isFocused.value) return false
     if (isDropdownOpen.value && candidateCommands.value.length > 0) {
-      activeIndex.value = (activeIndex.value + 1) % candidateCommands.value.length
+      moveActiveTo((activeIndex.value + 1) % candidateCommands.value.length)
       return true
     }
     // 下拉未展开时按 ↓ 将唯一焦点光环顺畅移交给下方卡片网格
@@ -353,17 +390,17 @@ useKeymap(KEYMAP_SCOPES.SEARCH, {
   },
   'ArrowUp': () => {
     if (!isFocused.value || !isDropdownOpen.value || candidateCommands.value.length === 0) return false
-    activeIndex.value = (activeIndex.value - 1 + candidateCommands.value.length) % candidateCommands.value.length
+    moveActiveTo((activeIndex.value - 1 + candidateCommands.value.length) % candidateCommands.value.length)
     return true
   },
   'Home': () => {
     if (!isFocused.value || !isDropdownOpen.value || candidateCommands.value.length === 0) return false
-    activeIndex.value = 0
+    moveActiveTo(0)
     return true
   },
   'End': () => {
     if (!isFocused.value || !isDropdownOpen.value || candidateCommands.value.length === 0) return false
-    activeIndex.value = candidateCommands.value.length - 1
+    moveActiveTo(candidateCommands.value.length - 1)
     return true
   },
   'Ctrl+P': () => {
@@ -397,24 +434,22 @@ useKeymap(KEYMAP_SCOPES.SEARCH, {
       executeCandidate(candidateCommands.value[activeIndex.value])
       return true
     }
+    // 执行命令会收起下拉；命令没结束时再按回车是连按，不能变成去插件市场搜索
+    if (pendingNoViewCount > 0) return true
     // 下拉未展开但搜索框聚焦时拦截 Enter 执行市场搜索，防止穿透到 PAGE 误打开底层卡片
     handleEnter()
     return true
   },
   'Escape': () => {
     if (!isFocused.value) return false
-    if (isDropdownOpen.value && candidateCommands.value.length > 0) {
-      isDropdownOpen.value = false
-      blurInput()
-      uiStore.focusGrid()
-      return true
-    }
-    if (localValue.value) {
-      localValue.value = ''
-      isDropdownOpen.value = false
-      return true
-    }
+    // 市场页里这个框同时是列表的筛选条件，下拉又正好盖住列表：先只收起下拉，把键盘交给筛选后的列表，不能连筛选一起清掉
+    const isFilteringMarket = isDropdownOpen.value && router.currentRoute?.value?.name === ROUTES.LIST.name
     isDropdownOpen.value = false
+    // 其他页面有字时先清空并留住焦点，接着就能输入新词；没有字了再按一次才离开搜索框
+    if (localValue.value && !isFilteringMarket) {
+      localValue.value = ''
+      return true
+    }
     blurInput()
     uiStore.focusGrid()
     return true
@@ -441,7 +476,7 @@ defineExpose({ focusInput, closeDropdown })
       @blur="onBlur"
       class="rc-search-input"
       style="
-        height: 34px;
+        height: 32px;
         border-radius: var(--rc-radius-md);
         font-size: var(--rc-fs-body);
       "
@@ -460,16 +495,15 @@ defineExpose({ focusInput, closeDropdown })
           <span>{{ t('search.dropdownHint') }}</span>
         </div>
 
-        <div class="search-dropdown-list custom-scrollbar">
+        <div ref="listRef" class="search-dropdown-list custom-scrollbar">
           <SearchResultRow
             v-for="(item, idx) in candidateCommands"
             :key="item.key || item.pluginId || idx"
-            :ref="el => registerRowEl(idx, el)"
             :item="item"
             :active="activeIndex === idx"
             :parts="displayHighlightParts[idx]"
-            @mousedown.prevent="executeCandidate(item)"
-            @mouseenter="activeIndex = idx"
+            @mousedown.prevent="isPrimaryPress($event) && executeCandidate(item)"
+            @mousemove="handleRowPointerMove($event, idx)"
           />
         </div>
       </div>
@@ -485,10 +519,10 @@ defineExpose({ focusInput, closeDropdown })
           {{ t('search.wakeHintBefore') }} <ShortcutKeys :combo="currentGlobalWakeHotkey" /> {{ t('search.wakeHintAfter') }}
         </span>
         <div class="flex items-center gap-1 flex-shrink-0">
-          <RcButton variant="primary" size="xs" class="search-hint-btn" @mousedown.prevent="tryGeekLauncher">
+          <RcButton variant="primary" size="xs" class="search-hint-btn" @mousedown.prevent="isPrimaryPress($event) && tryGeekLauncher()">
             {{ t('search.tryIt') }}
           </RcButton>
-          <button type="button" class="search-hint-close" :title="t('search.closeHint')" :aria-label="t('search.closeHint')" @mousedown.prevent="dismissHint">
+          <button type="button" class="search-hint-close" :title="t('search.closeHint')" :aria-label="t('search.closeHint')" @mousedown.prevent="isPrimaryPress($event) && dismissHint()">
             <XIcon class="w-3 h-3" aria-hidden="true" />
           </button>
         </div>
@@ -555,9 +589,13 @@ defineExpose({ focusInput, closeDropdown })
 }
 
 .search-dropdown-list {
-  max-height: min(440px, 62vh);
+  /* 行高 46px 加间隔 1px，首尾留白合计 11px；最多 9 行（8 条候选加「在插件市场搜索」）。
+     112px 是列表上方占用的高度加下方留白，窗口放不下 9 行时按整行减少，末行不会被切掉一半 */
+  max-height: calc(round(down, min(9 * 47px, 100vh - 112px), 47px) + 11px);
   overflow-y: auto;
   padding: 6px 8px;
+  /* 键盘滚动后上下仍留出内边距，正好停在整行 */
+  scroll-padding-block: 6px;
   display: flex;
   flex-direction: column;
   gap: 1px;

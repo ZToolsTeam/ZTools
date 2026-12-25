@@ -328,6 +328,41 @@ describe('useThemeStore', () => {
       expect(runInitWith(undefined)).toBe('solid')
     })
 
+    it('theme-init.js 跟随系统时首帧即按系统深浅色渲染；明确选过浅色/深色时不看系统；没有 matchMedia 时按浅色且不影响其余初始化', () => {
+      const initScriptPath = path.resolve(process.cwd(), 'public/theme-init.js')
+      const scriptCode = readFileSync(initScriptPath, 'utf8')
+
+      const firstFrame = (storedTheme, systemDark) => {
+        const classes = new Set()
+        const docEl = {
+          classList: { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)) },
+          dataset: {},
+          lang: ''
+        }
+        const matchMedia = vi.fn((query) => ({ matches: query === '(prefers-color-scheme: dark)' && systemDark }))
+        const sandbox = {
+          window: systemDark === undefined ? {} : { matchMedia },
+          document: { documentElement: docEl, title: '' },
+          navigator: { language: 'zh-CN' },
+          localStorage: { getItem: (k) => (k === 'ztools_theme' && storedTheme !== undefined ? storedTheme : null) }
+        }
+        vm.runInNewContext(scriptCode, sandbox, { timeout: 2000, filename: initScriptPath })
+        return { dark: classes.has('dark'), scheme: docEl.dataset.scheme, lang: docEl.lang }
+      }
+
+      // 默认（从未存过）与存了 'system' 都跟随系统
+      expect(firstFrame(undefined, true).dark).toBe(true)
+      expect(firstFrame('system', true).dark).toBe(true)
+      expect(firstFrame('system', false).dark).toBe(false)
+      // 明确选过的不受系统影响
+      expect(firstFrame('light', true).dark).toBe(false)
+      expect(firstFrame('dark', false).dark).toBe(true)
+      // 存了无效值按跟随系统处理
+      expect(firstFrame('invalid', true).dark).toBe(true)
+      // 没有 matchMedia 的环境：按浅色，方案与语言照常初始化
+      expect(firstFrame(undefined, undefined)).toEqual({ dark: false, scheme: 'solid', lang: 'zh-CN' })
+    })
+
     it('init 从宿主读取 ui.scheme 并迁移仅存在于 localStorage 的旧方案缓存', async () => {
       global.window.ztools = {
         config: {

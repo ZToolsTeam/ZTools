@@ -1,8 +1,17 @@
 // 首屏同步主题、UI 方案、强调色与语言初始化脚本（从 index.html 抽离以配合严格 CSP 策略，禁止内联脚本）
 ;(function () {
   try {
-    var isDark = localStorage.getItem('ztools_theme') === 'dark'
-    document.documentElement.classList.toggle('dark', !!isDark)
+    // 只有明确选过浅色/深色才直接采用；跟随系统（默认，未存值或存 'system'）时按系统当前深浅色出首帧，
+    // 否则深色系统下每次开窗都会先按浅色画一帧，等主题配置异步读完才变深
+    var storedTheme = localStorage.getItem('ztools_theme')
+    var isDark = storedTheme === 'dark'
+    if (storedTheme !== 'dark' && storedTheme !== 'light') {
+      var darkMedia = typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null
+      isDark = !!(darkMedia && darkMedia.matches)
+    }
+    document.documentElement.classList.toggle('dark', isDark)
     var scheme = localStorage.getItem('ztools_scheme')
     var validSchemes = ['solid', 'high-contrast']
     document.documentElement.dataset.scheme = validSchemes.indexOf(scheme) !== -1 ? scheme : 'solid'

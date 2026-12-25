@@ -1,6 +1,6 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
-import { nextTick } from 'vue'
+import { h, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 
@@ -268,6 +268,56 @@ describe('外框导航与通用控件键盘方向键一致性及模态隔离测�
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
     await nextTick()
 
+    wrapper.unmount()
+  })
+
+  it('6. RcMenu：用键盘打开的菜单，关闭或选中后焦点回到按钮；点别处关闭、用鼠标打开时不动焦点', async () => {
+    const wrapper = mount(RcMenu, {
+      attachTo: document.body,
+      props: { items: [{ key: 'open', label: '打开' }, { key: 'del', label: '卸载' }] },
+      slots: { default: ({ open }) => h('button', { class: 'trigger-btn', 'aria-expanded': String(open) }, '菜单') }
+    })
+    const trigger = wrapper.find('.trigger-btn')
+    const items = () => [...document.body.querySelectorAll('.rc-menu-item')]
+    // 菜单浮层要过一两帧才显示。浏览器聚焦不了隐藏的元素，测试环境却可以，这里按浏览器的规则来
+    const focus = HTMLElement.prototype.focus
+    const focusSpy = vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (options) {
+      for (let el = this; el; el = el.parentElement) if (el.style.display === 'none') return
+      focus.call(this, options)
+    })
+    onTestFinished(() => focusSpy.mockRestore())
+    // 测试环境把模拟的 click 一律当成鼠标点击，焦点是不是来自键盘由这里指定
+    let byKeyboard = true
+    trigger.element.matches = (selector) => selector === ':focus-visible' && byKeyboard
+    const openMenu = async () => {
+      trigger.element.focus()
+      await trigger.trigger('click')
+      await vi.waitFor(() => expect(document.activeElement).toBe(items()[0]))
+    }
+
+    await openMenu()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await nextTick()
+    expect(document.activeElement).toBe(trigger.element)
+
+    await openMenu()
+    items()[1].click()
+    await nextTick()
+    expect(wrapper.emitted('select')).toEqual([['del']])
+    expect(document.activeElement).toBe(trigger.element)
+
+    await openMenu()
+    const outside = document.body.appendChild(document.createElement('input'))
+    outside.focus()
+    outside.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    await vi.waitFor(() => expect(trigger.attributes('aria-expanded')).toBe('false'))
+    expect(document.activeElement).toBe(outside)
+
+    byKeyboard = false
+    await openMenu()
+    items()[0].click()
+    await nextTick()
+    expect(document.activeElement).not.toBe(trigger.element)
     wrapper.unmount()
   })
 })

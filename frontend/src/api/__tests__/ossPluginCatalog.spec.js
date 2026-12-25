@@ -158,7 +158,7 @@ describe('开源版插件市场：只读 CDN 静态插件目录', () => {
     setHost('macos', [{ pluginId: 'local-only', name: '本地插件' }])
     const { plugins } = await loadApis()
 
-    expect(await plugins.getPluginDetails('local-only')).toMatchObject({ id: 'local-only', name: '本地插件' })
+    expect(await plugins.getPluginDetails('local-only')).toMatchObject({ id: 'local-only', name: '本地插件', notInCatalog: true })
     await expect(plugins.getPluginDetails('missing')).rejects.toMatchObject({ code: 'PLUGIN_NOT_IN_CATALOG' })
     await expect(plugins.getDownloadSign('missing')).rejects.toMatchObject({ code: 'PLUGIN_NOT_IN_CATALOG' })
   })
@@ -177,7 +177,10 @@ describe('开源版插件市场：只读 CDN 静态插件目录', () => {
       const { plugins } = await loadApis()
 
       await expect(plugins.getMarketPlugins({ page: 3 })).rejects.toMatchObject({ code: 'PLUGIN_CATALOG_UNAVAILABLE' })
-      expect(await plugins.getPluginDetails('local-a')).toMatchObject({ id: 'local-a' })
+      const detail = await plugins.getPluginDetails('local-a')
+      expect(detail).toMatchObject({ id: 'local-a' })
+      // 目录没读到不等于目录里没有
+      expect(detail.notInCatalog).toBeUndefined()
       await expect(plugins.getDownloadSign('local-a')).rejects.toMatchObject({ code: 'PLUGIN_CATALOG_UNAVAILABLE' })
     })
 

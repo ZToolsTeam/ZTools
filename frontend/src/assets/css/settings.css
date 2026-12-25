@@ -130,12 +130,12 @@
   line-height: 1.4;
 }
 
-/* 开关：与设计稿一致的圆角方形开关 */
-.settings-page .ant-switch {
+/* 开关：全站统一为圆角方形 */
+.ant-switch {
   border-radius: var(--rc-radius-sm);
 }
 
-.settings-page .ant-switch .ant-switch-handle::before {
+.ant-switch .ant-switch-handle::before {
   border-radius: var(--rc-radius-xs);
 }
 

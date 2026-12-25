@@ -1,6 +1,6 @@
 /**
  * 纯色方案（Solid）：抽离自 ZTools 原有「雾白 / 墨黑 + 6 款固定主题色」极简设计体系。
- * 规则：品牌色只用于标志、选中标记、主按钮与搜索框聚焦光晕；大面积保持克制中性灰阶。
+ * 规则：品牌色只用于标志、选中标记、主按钮与聚焦环；大面积保持克制中性灰阶。
  * 支持全局 :root / .dark 以及局部预览容器 [data-scheme='solid'][data-theme='light|dark']。
  */
 
@@ -32,8 +32,8 @@
   /* 3. 文字灰阶 */
   --rc-text-primary: #18181b;
   --rc-text-secondary: #3a3a40;
-  --rc-text-muted: #6b6b72;
-  --rc-text-faint: #77777e;
+  --rc-text-muted: #5f5f66;
+  --rc-text-faint: #6b6b72;
   --rc-text-inverse: #f2f2f0;
   --rc-text-on-color: #ffffff;
 
@@ -43,10 +43,13 @@
   --rc-accent-hover: #f25a2b;
   --rc-accent-text: #b3390b;
   --rc-accent-subtle: rgba(255, 107, 61, 0.1);
-  --rc-accent-fill: #f0582a;
-  --rc-accent-fill-hover: #dc4a1e;
+  --rc-accent-fill: #d84006;
+  --rc-accent-fill-hover: #be3604;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 1px rgba(255, 107, 61, 0.6), 0 0 14px rgba(255, 107, 61, 0.14);
+  --rc-focus-ring-color: var(--rc-accent-fill);
+  --rc-focus-glow: 0 0 14px color-mix(in srgb, var(--rc-accent) 16%, transparent);
+  --rc-focus-ring: 0 0 0 2px var(--rc-focus-ring-color), var(--rc-focus-glow);
+  --rc-current-ring: 0 0 0 1px var(--rc-focus-ring-color), var(--rc-focus-glow);
 
   /* 标志（积木 Z）：亮色淡光晕 */
   --rc-mark-ink: #18181b;
@@ -95,7 +98,7 @@
   /* 9. 语义交互三态 Token（纯色方案严格保持既有柔和灰阶体验） */
   --rc-state-hover-bg: var(--rc-surface-hover);
   --rc-state-hover-border: transparent;
-  --rc-state-selected-bg: var(--rc-surface-active);
+  --rc-state-selected-bg: color-mix(in srgb, var(--rc-text-primary) 9%, transparent);
   --rc-state-selected-border: transparent;
   --rc-state-selected-text: var(--rc-text-primary);
   --rc-state-selected-shadow: none;
@@ -125,7 +128,7 @@
   --rc-btn-secondary-shadow: none;
 
   --rc-btn-ghost-bg: var(--rc-surface-subtle);
-  --rc-btn-ghost-bg-hover: var(--rc-surface-hover);
+  --rc-btn-ghost-bg-hover: color-mix(in srgb, var(--rc-text-primary) 9%, var(--rc-surface-subtle));
   --rc-btn-ghost-text: var(--rc-text-primary);
   --rc-btn-ghost-border: var(--rc-border);
   --rc-btn-ghost-border-hover: var(--rc-border-highlight);
@@ -171,8 +174,8 @@
 
   --rc-text-primary: #f2f2f0;
   --rc-text-secondary: #c9c9ce;
-  --rc-text-muted: #8a8a92;
-  --rc-text-faint: #76767e;
+  --rc-text-muted: #8e8e96;
+  --rc-text-faint: #82828a;
   --rc-text-inverse: #18181b;
 
   --rc-accent: #ff6b3d;
@@ -180,10 +183,13 @@
   --rc-accent-hover: #ff8a63;
   --rc-accent-text: #ff8a63;
   --rc-accent-subtle: rgba(255, 107, 61, 0.14);
-  --rc-accent-fill: #ec5a2d;
-  --rc-accent-fill-hover: #f46a3e;
+  --rc-accent-fill: #d84006;
+  --rc-accent-fill-hover: #be3604;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 1px rgba(255, 107, 61, 0.55), 0 0 18px rgba(255, 107, 61, 0.18);
+  --rc-focus-ring-color: var(--rc-accent);
+  --rc-focus-glow: 0 0 18px color-mix(in srgb, var(--rc-accent) 20%, transparent);
+  --rc-focus-ring: 0 0 0 2px var(--rc-focus-ring-color), var(--rc-focus-glow);
+  --rc-current-ring: 0 0 0 1px var(--rc-focus-ring-color), var(--rc-focus-glow);
 
   --rc-mark-ink: #f2f2f0;
   --rc-mark-glow-soft: 0.7;
@@ -227,7 +233,7 @@
 
   --rc-state-hover-bg: var(--rc-surface-hover);
   --rc-state-hover-border: transparent;
-  --rc-state-selected-bg: var(--rc-surface-active);
+  --rc-state-selected-bg: color-mix(in srgb, var(--rc-text-primary) 9%, transparent);
   --rc-state-selected-border: transparent;
   --rc-state-selected-text: var(--rc-text-primary);
   --rc-state-selected-shadow: none;
@@ -256,7 +262,7 @@
   --rc-btn-secondary-shadow: none;
 
   --rc-btn-ghost-bg: var(--rc-surface-subtle);
-  --rc-btn-ghost-bg-hover: var(--rc-surface-hover);
+  --rc-btn-ghost-bg-hover: color-mix(in srgb, var(--rc-text-primary) 9%, var(--rc-surface-subtle));
   --rc-btn-ghost-text: var(--rc-text-primary);
   --rc-btn-ghost-border: var(--rc-border);
   --rc-btn-ghost-border-hover: var(--rc-border-highlight);
@@ -299,8 +305,8 @@
   --rc-border-highlight: #cbd5e1;
   --rc-text-primary: #0f172a;
   --rc-text-secondary: #334155;
-  --rc-text-muted: #64748b;
-  --rc-text-faint: #768599;
+  --rc-text-muted: #526177;
+  --rc-text-faint: #5f6d81;
   --rc-accent: #2563eb;
   --rc-accent-rgb: 37, 99, 235;
   --rc-accent-hover: #1d4ed8;
@@ -309,7 +315,6 @@
   --rc-accent-fill: #2563eb;
   --rc-accent-fill-hover: #1d4ed8;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 1px rgba(37, 99, 235, 0.55), 0 0 14px rgba(37, 99, 235, 0.15);
   --rc-mark-ink: #0f172a;
   --rc-marker-glow: 0 0 6px rgba(37, 99, 235, 0.35);
   --rc-kbd-bg: #edf2f7;
@@ -334,17 +339,16 @@
   --rc-border-highlight: #2a3646;
   --rc-text-primary: #f1f5f9;
   --rc-text-secondary: #cbd5e1;
-  --rc-text-muted: #8494a9;
-  --rc-text-faint: #708096;
+  --rc-text-muted: #8595aa;
+  --rc-text-faint: #79899f;
   --rc-accent: #3b82f6;
   --rc-accent-rgb: 59, 130, 246;
   --rc-accent-hover: #60a5fa;
   --rc-accent-text: #60a5fa;
   --rc-accent-subtle: rgba(59, 130, 246, 0.16);
   --rc-accent-fill: #2563eb;
-  --rc-accent-fill-hover: #3b82f6;
+  --rc-accent-fill-hover: #1d4ed8;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 1px rgba(59, 130, 246, 0.6), 0 0 18px rgba(59, 130, 246, 0.22);
   --rc-mark-ink: #f1f5f9;
   --rc-marker-glow: 0 0 10px rgba(59, 130, 246, 0.75);
   --rc-kbd-bg: #1e2734;
@@ -369,17 +373,16 @@
   --rc-border-highlight: #cad8d0;
   --rc-text-primary: #111c17;
   --rc-text-secondary: #33443c;
-  --rc-text-muted: #61746b;
-  --rc-text-faint: #73867d;
+  --rc-text-muted: #52645c;
+  --rc-text-faint: #5e7068;
   --rc-accent: #059669;
   --rc-accent-rgb: 5, 150, 105;
   --rc-accent-hover: #047857;
   --rc-accent-text: #047857;
   --rc-accent-subtle: rgba(5, 150, 105, 0.1);
-  --rc-accent-fill: #059669;
+  --rc-accent-fill: #09875f;
   --rc-accent-fill-hover: #047857;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 1px rgba(5, 150, 105, 0.55), 0 0 14px rgba(5, 150, 105, 0.14);
   --rc-mark-ink: #111c17;
   --rc-marker-glow: 0 0 6px rgba(5, 150, 105, 0.35);
   --rc-kbd-bg: #ebf2ee;
@@ -404,17 +407,16 @@
   --rc-border-highlight: #283b32;
   --rc-text-primary: #eef5f1;
   --rc-text-secondary: #c4d4cc;
-  --rc-text-muted: #80948a;
-  --rc-text-faint: #6e8278;
+  --rc-text-muted: #84988e;
+  --rc-text-faint: #778c81;
   --rc-accent: #10b981;
   --rc-accent-rgb: 16, 185, 129;
   --rc-accent-hover: #34d399;
   --rc-accent-text: #34d399;
   --rc-accent-subtle: rgba(16, 185, 129, 0.15);
-  --rc-accent-fill: #059669;
-  --rc-accent-fill-hover: #10b981;
+  --rc-accent-fill: #09875f;
+  --rc-accent-fill-hover: #047857;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 1px rgba(16, 185, 129, 0.55), 0 0 18px rgba(16, 185, 129, 0.2);
   --rc-mark-ink: #eef5f1;
   --rc-marker-glow: 0 0 10px rgba(16, 185, 129, 0.72);
   --rc-kbd-bg: #1b2822;
@@ -439,8 +441,8 @@
   --rc-border-highlight: #d2cde0;
   --rc-text-primary: #171426;
   --rc-text-secondary: #3c3752;
-  --rc-text-muted: #6c6684;
-  --rc-text-faint: #7d7796;
+  --rc-text-muted: #605a78;
+  --rc-text-faint: #6c6684;
   --rc-accent: #7c3aed;
   --rc-accent-rgb: 124, 58, 237;
   --rc-accent-hover: #6d28d9;
@@ -449,7 +451,6 @@
   --rc-accent-fill: #6d28d9;
   --rc-accent-fill-hover: #5b21b6;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 1px rgba(124, 58, 237, 0.55), 0 0 14px rgba(124, 58, 237, 0.15);
   --rc-mark-ink: #171426;
   --rc-marker-glow: 0 0 6px rgba(124, 58, 237, 0.35);
   --rc-kbd-bg: #efedf6;
@@ -474,17 +475,16 @@
   --rc-border-highlight: #302b46;
   --rc-text-primary: #f3f1f9;
   --rc-text-secondary: #ccc7dc;
-  --rc-text-muted: #8c85a2;
-  --rc-text-faint: #78718f;
+  --rc-text-muted: #928ba8;
+  --rc-text-faint: #867f9d;
   --rc-accent: #8b5cf6;
   --rc-accent-rgb: 139, 92, 246;
   --rc-accent-hover: #a78bfa;
   --rc-accent-text: #a78bfa;
   --rc-accent-subtle: rgba(139, 92, 246, 0.16);
   --rc-accent-fill: #7c3aed;
-  --rc-accent-fill-hover: #8b5cf6;
+  --rc-accent-fill-hover: #6d28d9;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 1px rgba(139, 92, 246, 0.58), 0 0 18px rgba(139, 92, 246, 0.22);
   --rc-mark-ink: #f3f1f9;
   --rc-marker-glow: 0 0 10px rgba(139, 92, 246, 0.72);
   --rc-kbd-bg: #211d30;
@@ -509,8 +509,8 @@
   --rc-border-highlight: #d8d0d4;
   --rc-text-primary: #191517;
   --rc-text-secondary: #3f383b;
-  --rc-text-muted: #70676b;
-  --rc-text-faint: #82787c;
+  --rc-text-muted: #665d61;
+  --rc-text-faint: #73696d;
   --rc-accent: #e11d48;
   --rc-accent-rgb: 225, 29, 72;
   --rc-accent-hover: #be123c;
@@ -519,7 +519,6 @@
   --rc-accent-fill: #be123c;
   --rc-accent-fill-hover: #9f1239;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 1px rgba(225, 29, 72, 0.55), 0 0 14px rgba(225, 29, 72, 0.14);
   --rc-mark-ink: #191517;
   --rc-marker-glow: 0 0 6px rgba(225, 29, 72, 0.35);
   --rc-kbd-bg: #f2eef0;
@@ -544,17 +543,16 @@
   --rc-border-highlight: #342b2f;
   --rc-text-primary: #f5f1f3;
   --rc-text-secondary: #d1c9cc;
-  --rc-text-muted: #91878b;
-  --rc-text-faint: #7d7377;
+  --rc-text-muted: #968c90;
+  --rc-text-faint: #8a8084;
   --rc-accent: #f43f5e;
   --rc-accent-rgb: 244, 63, 94;
   --rc-accent-hover: #fb7185;
   --rc-accent-text: #fb7185;
   --rc-accent-subtle: rgba(244, 63, 94, 0.16);
   --rc-accent-fill: #e11d48;
-  --rc-accent-fill-hover: #f43f5e;
+  --rc-accent-fill-hover: #be123c;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 1px rgba(244, 63, 94, 0.58), 0 0 18px rgba(244, 63, 94, 0.22);
   --rc-mark-ink: #f5f1f3;
   --rc-marker-glow: 0 0 10px rgba(244, 63, 94, 0.72);
   --rc-kbd-bg: #241d20;
@@ -579,8 +577,8 @@
   --rc-border-highlight: #d4d4d8;
   --rc-text-primary: #09090b;
   --rc-text-secondary: #3f3f46;
-  --rc-text-muted: #71717a;
-  --rc-text-faint: #82828c;
+  --rc-text-muted: #5d5d66;
+  --rc-text-faint: #6a6a74;
   --rc-accent: #18181b;
   --rc-accent-rgb: 24, 24, 27;
   --rc-accent-hover: #27272a;
@@ -589,7 +587,6 @@
   --rc-accent-fill: #18181b;
   --rc-accent-fill-hover: #27272a;
   --rc-accent-contrast: #ffffff;
-  --rc-focus-ring: 0 0 0 1px rgba(24, 24, 27, 0.55), 0 0 12px rgba(24, 24, 27, 0.1);
   --rc-mark-ink: #52525b;
   --rc-mark-glow-soft: 0.18;
   --rc-mark-glow-core: 0.25;
@@ -616,8 +613,8 @@
   --rc-border-highlight: #2e2e34;
   --rc-text-primary: #fafafa;
   --rc-text-secondary: #d4d4d8;
-  --rc-text-muted: #8e8e96;
-  --rc-text-faint: #787880;
+  --rc-text-muted: #8f8f97;
+  --rc-text-faint: #82828a;
   --rc-accent: #f4f4f5;
   --rc-accent-rgb: 244, 244, 245;
   --rc-accent-hover: #ffffff;
@@ -626,7 +623,6 @@
   --rc-accent-fill: #f4f4f5;
   --rc-accent-fill-hover: #e4e4e7;
   --rc-accent-contrast: #09090b;
-  --rc-focus-ring: 0 0 0 1px rgba(244, 244, 245, 0.55), 0 0 16px rgba(244, 244, 245, 0.16);
   --rc-mark-ink: #71717a;
   --rc-mark-glow-soft: 0.55;
   --rc-mark-glow-core: 0.72;

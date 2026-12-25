@@ -9,7 +9,7 @@ import { validateThemeScheme } from '../types'
 export const SOLID_ANTD_TOKENS = Object.freeze({
   ember: {
     light: {
-      colorPrimary: '#f0582a',
+      colorPrimary: '#d84006',
       colorLink: '#c2410c',
       colorTextLightSolid: '#ffffff',
       colorBgBase: '#f4f3f0',
@@ -24,7 +24,7 @@ export const SOLID_ANTD_TOKENS = Object.freeze({
       colorInfo: '#38556f'
     },
     dark: {
-      colorPrimary: '#ec5a2d',
+      colorPrimary: '#d84006',
       colorLink: '#ff8a63',
       colorTextLightSolid: '#ffffff',
       colorBgBase: '#0b0b0c',
@@ -73,7 +73,7 @@ export const SOLID_ANTD_TOKENS = Object.freeze({
   },
   jade: {
     light: {
-      colorPrimary: '#059669',
+      colorPrimary: '#09875f',
       colorLink: '#047857',
       colorTextLightSolid: '#ffffff',
       colorBgBase: '#f1f5f3',
@@ -88,7 +88,7 @@ export const SOLID_ANTD_TOKENS = Object.freeze({
       colorInfo: '#38556f'
     },
     dark: {
-      colorPrimary: '#059669',
+      colorPrimary: '#09875f',
       colorLink: '#34d399',
       colorTextLightSolid: '#ffffff',
       colorBgBase: '#090e0c',

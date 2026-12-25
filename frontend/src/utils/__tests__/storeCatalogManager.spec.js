@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { StoreCatalogManager } from '@/utils/storeCatalogManager'
 import { isPluginSupportedOnCurrentPlatform } from '@/utils/platform'
 import { getCurrentLocale, setI18nLocale } from '@/i18n'
@@ -433,5 +433,270 @@ describe('StoreCatalogManager 本地快照零延迟预热与并发保护', () =>
     const snapRes = await snapPromise
     expect(snapRes.loaded).toBe(false)
     expect(manager._catalog.map((p) => p.pluginId)).toEqual(['remote-win'])
+  })
+})
+
+describe('StoreCatalogManager 展示用目录：有数据先显示，过期在后台补上', () => {
+  const TTL_MS = 60_000
+  const FALLBACK_MS = 15_000
+  const TIMEOUT_MS = 8_000
+  const OLD = [
+    { id: 'old-system', name: '旧系统工具', author: 'alice', source_type: 'community', category: '系统工具', downloads: 9 },
+    { id: 'old-revoked', name: '旧下架插件', author: 'bob', source_type: 'community', category: '系统工具', revoked: true, revoked_reason: '有安全问题' }
+  ]
+  const NEW = [{ id: 'new-dev', name: '新开发工具', author: 'carol', source_type: 'community', category: '开发工具', downloads: 3 }]
+  const never = () => new Promise(() => {})
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  const createDisplayManager = (options = {}) =>
+    new StoreCatalogManager({
+      getOfficialList: () => [builtinCalculator],
+      ttlMs: TTL_MS,
+      fallbackTtlMs: FALLBACK_MS,
+      remoteTimeoutMs: TIMEOUT_MS,
+      ...options
+    })
+
+  /** 先同步一份旧目录并让它过期，之后的远程请求由 next 决定 */
+  const createExpiredManager = async (next, options = {}) => {
+    const fetchRemote = vi.fn().mockResolvedValueOnce({ plugins: OLD }).mockImplementation(next)
+    const manager = createDisplayManager({ fetchRemote, ...options })
+    await manager.ensureCatalog()
+    vi.advanceTimersByTime(TTL_MS + 1)
+    expect(manager.hasFreshCatalog()).toBe(false)
+    return { manager, fetchRemote }
+  }
+
+  /** 不推进时间，只看 Promise 是否已有结果 */
+  const isSettled = async (promise) => {
+    let settled = false
+    const mark = () => { settled = true }
+    promise.then(mark, mark)
+    await vi.advanceTimersByTimeAsync(0)
+    return settled
+  }
+
+  const ids = (list) => list.map((p) => p.pluginId)
+
+  it('目录过期且远程一直不返回时，列表、来源统计和分类概览都直接用已有目录，也不会自己发请求', async () => {
+    const { manager, fetchRemote } = await createExpiredManager(never)
+
+    const page = await manager.query({ category: '系统工具' })
+    expect(ids(page.list)).toEqual(['old-system'])
+    expect(await manager.countBySource({ category: '系统工具' })).toEqual({ all: 1, official: 0, community: 1 })
+    const overview = await manager.queryCategoryOverview([{ id: 'system', name: '系统工具' }], 8)
+    expect(ids(overview.groups[0].plugins)).toEqual(['old-system'])
+    expect(fetchRemote).toHaveBeenCalledTimes(1)
+  })
+
+  it('ensureCatalog 不受影响：目录过期后仍要等到最新目录才返回', async () => {
+    let resolveRemote
+    const { manager, fetchRemote } = await createExpiredManager(() => new Promise((resolve) => { resolveRemote = resolve }))
+    expect(manager.hasDisplayableCatalog()).toBe(true)
+
+    const pending = manager.ensureCatalog()
+    expect(await isSettled(pending)).toBe(false)
+    resolveRemote({ plugins: NEW })
+    const result = await pending
+    expect(result.source).toBe('remote')
+    expect(ids(result.catalog)).toContain('new-dev')
+    expect(fetchRemote).toHaveBeenCalledTimes(2)
+  })
+
+  it('冷启动有本地快照时先用快照，不等远程', async () => {
+    const fetchRemote = vi.fn(never)
+    const manager = createDisplayManager({ fetchRemote, getLocalSnapshot: async () => OLD })
+    const page = await manager.query({ category: '系统工具' })
+    expect(ids(page.list)).toEqual(['old-system'])
+    expect(fetchRemote).not.toHaveBeenCalled()
+  })
+
+  it('冷启动没有快照时不拿内置清单充数，等到远程返回；远程超时才回退内置清单', async () => {
+    let resolveRemote
+    const manager = createDisplayManager({ fetchRemote: () => new Promise((resolve) => { resolveRemote = resolve }) })
+    const pending = manager.query({})
+    expect(await isSettled(pending)).toBe(false)
+    expect(manager.hasDisplayableCatalog()).toBe(false)
+    resolveRemote({ plugins: NEW })
+    expect(ids((await pending).list)).toEqual(['calculator', 'new-dev'])
+
+    const offline = createDisplayManager({ fetchRemote: never })
+    const offlinePage = offline.query({})
+    expect(await isSettled(offlinePage)).toBe(false)
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS)
+    expect(ids((await offlinePage).list)).toEqual(['calculator'])
+  })
+
+  it('isBuiltinPreload 只在「预热放入内置清单、同步还没有结论」时为真', async () => {
+    let settle
+    const remote = () => new Promise((resolve, reject) => { settle = { resolve, reject } })
+    const start = async () => {
+      const manager = createDisplayManager({ fetchRemote: remote })
+      expect(manager.isBuiltinPreload()).toBe(false)
+      await manager.ensureLocalSnapshotLoaded()
+      const syncing = manager.ensureCatalog()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(manager.isBuiltinPreload()).toBe(true)
+      return { manager, syncing }
+    }
+
+    const online = await start()
+    settle.resolve({ plugins: NEW })
+    await online.syncing
+    expect(online.manager.isBuiltinPreload()).toBe(false)
+
+    // 同步失败后仍是内置清单，但这时它就是离线用户真正能用的全部内容
+    const offline = await start()
+    settle.reject(new Error('离线'))
+    await offline.syncing
+    expect(offline.manager.lastSource).toBe('official_builtin')
+    expect(offline.manager.isBuiltinPreload()).toBe(false)
+
+    const withSnapshot = createDisplayManager({ fetchRemote: never, getLocalSnapshot: async () => OLD })
+    await withSnapshot.ensureLocalSnapshotLoaded()
+    expect(withSnapshot.isBuiltinPreload()).toBe(false)
+  })
+
+  it('isCatalogUnavailable 只在同步已经失败、手里只有内置清单时为真；重试成功后恢复', async () => {
+    let settle
+    const manager = createDisplayManager({ fetchRemote: () => new Promise((resolve, reject) => { settle = { resolve, reject } }) })
+    expect(manager.isCatalogUnavailable()).toBe(false)
+    await manager.ensureLocalSnapshotLoaded()
+    let syncing = manager.ensureCatalog()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(manager.isCatalogUnavailable()).toBe(false)
+    settle.reject(new Error('离线'))
+    await syncing
+    expect(manager.isCatalogUnavailable()).toBe(true)
+
+    syncing = manager.ensureCatalog(true)
+    await vi.advanceTimersByTimeAsync(0)
+    settle.resolve({ plugins: NEW })
+    await syncing
+    expect(manager.isCatalogUnavailable()).toBe(false)
+
+    const withSnapshot = createDisplayManager({ fetchRemote: async () => { throw new Error('离线') }, getLocalSnapshot: async () => OLD })
+    await withSnapshot.ensureCatalog()
+    expect(withSnapshot.lastSource).toBe('local_snapshot')
+    expect(withSnapshot.isCatalogUnavailable()).toBe(false)
+  })
+
+  it('过滤模式切换后不展示按旧模式过滤的目录，按新模式重新取', async () => {
+    let devMode = false
+    const fetchRemote = vi.fn(async () => ({ plugins: [...NEW, { id: 'win-only', name: '仅 Windows', platforms: ['windows'] }] }))
+    const manager = createDisplayManager({
+      fetchRemote,
+      getOfficialList: () => [],
+      getFilterMode: () => devMode,
+      isPlatformSupported: (item, includeAll) => includeAll || !item.platforms
+    })
+    expect(ids((await manager.query({})).list)).toEqual(['new-dev'])
+
+    devMode = true
+    expect(manager.hasDisplayableCatalog()).toBe(false)
+    expect(ids((await manager.query({})).list).sort()).toEqual(['new-dev', 'win-only'])
+    expect(fetchRemote).toHaveBeenCalledTimes(2)
+  })
+
+  it('后台刷新成功后换成新目录', async () => {
+    const { manager } = await createExpiredManager(async () => ({ plugins: NEW }))
+    expect(await manager.refreshInBackground()).toBe(true)
+    expect(ids(manager._catalog)).toContain('new-dev')
+    expect(manager.getById('old-system')).toBeNull()
+    expect(manager.hasFreshCatalog()).toBe(true)
+  })
+
+  it('[故障] 后台刷新失败时目录、索引和下架记录都保持原样，冷却期内不再请求，过后可以恢复', async () => {
+    let online = false
+    const { manager, fetchRemote } = await createExpiredManager(
+      async () => {
+        if (!online) throw new Error('离线')
+        return { plugins: NEW }
+      },
+      // 磁盘快照比内存里的更旧：失败时不能换成它
+      { getLocalSnapshot: async () => [{ id: 'older-snapshot', name: '更旧的快照' }] }
+    )
+    const before = manager._catalog
+
+    expect(await manager.refreshInBackground()).toBe(false)
+    expect(manager._catalog).toBe(before)
+    expect(manager.lastSource).toBe('remote')
+    expect(manager.getById('old-system')).toMatchObject({ pluginId: 'old-system' })
+    expect(manager.getById('older-snapshot')).toBeNull()
+    expect(manager.isRevoked('old-revoked')).toMatchObject({ revoked: true, reason: '有安全问题' })
+
+    // 冷却期内再刷新不发请求
+    expect(fetchRemote).toHaveBeenCalledTimes(2)
+    await manager.refreshInBackground()
+    expect(fetchRemote).toHaveBeenCalledTimes(2)
+
+    online = true
+    vi.advanceTimersByTime(FALLBACK_MS + 1)
+    expect(await manager.refreshInBackground()).toBe(true)
+    expect(fetchRemote).toHaveBeenCalledTimes(3)
+    expect(ids(manager._catalog)).toContain('new-dev')
+  })
+
+  it('[故障] 后台刷新一直不返回时按超时处理，期间和之后都能正常查询', async () => {
+    const { manager } = await createExpiredManager(never)
+    const refresh = manager.refreshInBackground()
+    expect(ids((await manager.query({ category: '系统工具' })).list)).toEqual(['old-system'])
+    await vi.advanceTimersByTimeAsync(TIMEOUT_MS)
+    expect(await refresh).toBe(false)
+    expect(ids((await manager.query({ category: '系统工具' })).list)).toEqual(['old-system'])
+  })
+
+  it('[并发] 同时触发多次后台刷新只发一次请求，失败后仍是原目录', async () => {
+    let rejectRemote
+    const { manager, fetchRemote } = await createExpiredManager(() => new Promise((_, reject) => { rejectRemote = reject }))
+    const before = manager._catalog
+    const refreshes = [manager.refreshInBackground(), manager.refreshInBackground(), manager.refreshInBackground()]
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchRemote).toHaveBeenCalledTimes(2)
+    rejectRemote(new Error('离线'))
+    expect(await Promise.all(refreshes)).toEqual([false, false, false])
+    expect(manager._catalog).toBe(before)
+  })
+
+  it('[并发] 刷新期间切换过滤模式且失败时，不把旧模式的目录放回来', async () => {
+    let devMode = false
+    let rejectRemote
+    const { manager } = await createExpiredManager(
+      () => new Promise((_, reject) => { rejectRemote = reject }),
+      { getFilterMode: () => devMode }
+    )
+    const before = manager._catalog
+    const refresh = manager.refreshInBackground()
+    await vi.advanceTimersByTimeAsync(0)
+    devMode = true
+    rejectRemote(new Error('离线'))
+    await vi.advanceTimersByTimeAsync(0)
+    rejectRemote(new Error('离线'))
+    expect(await refresh).toBe(false)
+    expect(manager._catalog).not.toBe(before)
+    expect(manager._builtFilterMode).toBe(true)
+  })
+
+  it('[故障] 目录内容异常导致同步中断时保留原目录，并进入冷却，不会每次操作都重新请求', async () => {
+    const { manager, fetchRemote } = await createExpiredManager(async () => ({ plugins: [null] }))
+    const before = manager._catalog
+    await expect(manager.refreshInBackground()).rejects.toThrow()
+    expect(manager._catalog).toBe(before)
+    expect(ids((await manager.query({ category: '系统工具' })).list)).toEqual(['old-system'])
+
+    await manager.refreshInBackground()
+    expect(fetchRemote).toHaveBeenCalledTimes(2)
+    vi.advanceTimersByTime(FALLBACK_MS + 1)
+    await expect(manager.refreshInBackground()).rejects.toThrow()
+    expect(fetchRemote).toHaveBeenCalledTimes(3)
   })
 })

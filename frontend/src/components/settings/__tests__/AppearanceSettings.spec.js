@@ -91,7 +91,7 @@ describe('AppearanceSettings × ThemeProvider × useThemeStore 多主题色集�
       '余烬橙', '冰川蓝', '松石翠', '星云紫', '绯樱红', '钛金灰'
     ])
     expect(wrapper.find('input[type="color"]').exists()).toBe(false)
-    expect(capturedAntdTheme?.token?.colorPrimary).toBe('#f0582a')
+    expect(capturedAntdTheme?.token?.colorPrimary).toBe('#d84006')
 
     // 重复点击当前已选中的余烬橙，不触发冗余 IPC 写入
     await wrapper.find('[data-testid="accent-option-ember"]').trigger('click')
@@ -189,17 +189,17 @@ describe('AppearanceSettings × ThemeProvider × useThemeStore 多主题色集�
     // 明暗预览卡实时同步当前方案
     expect(wrapper.find('.theme-preview').attributes('data-scheme')).toBe('high-contrast')
     await vi.waitFor(() => {
-      expect(capturedAntdTheme?.token?.colorPrimary).toBe('#e34c1c')
+      expect(capturedAntdTheme?.token?.colorPrimary).toBe('#d84006')
       expect(capturedAntdTheme?.token?.colorBgBase).toBe('#f1ece6')
       expect(capturedAntdTheme?.token?.colorBorder).toBe('#b7a898')
-      expect(capturedAntdTheme?.token?.colorSuccess).toBe('#047857')
+      expect(capturedAntdTheme?.token?.colorSuccess).toBe('#065f46')
     })
 
     // 再切到深色模式，验证高对比度深色 Antd Token 同步生效
     await wrapper.findAll('.theme-btn').find((b) => b.text() === '深色').trigger('click')
     await flushPromises()
     await vi.waitFor(() => {
-      expect(capturedAntdTheme?.token?.colorPrimary).toBe('#ff5d2a')
+      expect(capturedAntdTheme?.token?.colorPrimary).toBe('#d84006')
       expect(capturedAntdTheme?.token?.colorBgBase).toBe('#141210')
       expect(capturedAntdTheme?.token?.colorSuccess).toBe('#22c55e')
     })

@@ -8,7 +8,7 @@ const filteredCandidates = ref(null)
 const topCandidates = ref(null)
 const marketCandidates = ref([])
 const localCandidates = ref(null)
-const mocks = vi.hoisted(() => ({ load: vi.fn(), noView: vi.fn(), error: vi.fn(), warning: vi.fn(), success: vi.fn(), setItemPinned: vi.fn(), ensureCanInstall: vi.fn().mockResolvedValue(true), highlightParts: vi.fn(item => [{ text: item?.name || '', hit: false }]), keys: {} }))
+const mocks = vi.hoisted(() => ({ load: vi.fn(), noView: vi.fn(), error: vi.fn(), warning: vi.fn(), success: vi.fn(), loading: vi.fn(), recordUsage: vi.fn(), setItemPinned: vi.fn(), ensureCanInstall: vi.fn().mockResolvedValue(true), highlightParts: vi.fn(item => [{ text: item?.name || '', hit: false }]), keys: {} }))
 vi.mock('@/composables/useCommandSearch', async (importOriginal) => ({
   ...(await importOriginal()),
   useCommandSearch: () => ({
@@ -20,7 +20,7 @@ vi.mock('@/composables/useCommandSearch', async (importOriginal) => ({
     filteredItems: filteredCandidates,
     search: vi.fn(),
     clearSearch: vi.fn(),
-    recordUsage: vi.fn(),
+    recordUsage: (...args) => mocks.recordUsage(...args),
     setItemPinned: (...args) => mocks.setItemPinned(...args),
     highlightParts: item => mocks.highlightParts(item)
   })
@@ -32,7 +32,7 @@ vi.mock('@/utils/keymap', async (importOriginal) => {
     return actual.useKeymap(scope, handlers)
   } }
 })
-vi.mock('@/composables/useToast', () => ({ useToast: () => ({ error: mocks.error, warning: mocks.warning, success: mocks.success, toastError: mocks.error, toastWarning: mocks.warning, toastSuccess: mocks.success }) }))
+vi.mock('@/composables/useToast', () => ({ useToast: () => ({ error: mocks.error, warning: mocks.warning, success: mocks.success, loading: mocks.loading, toastError: mocks.error, toastWarning: mocks.warning, toastSuccess: mocks.success }) }))
 vi.mock('@/utils/declarativePluginLoader', async (importOriginal) => ({
   ...(await importOriginal()),
   clearDeclarativePluginCache: vi.fn(),
@@ -51,6 +51,7 @@ vi.mock('@/router', async () => {
   const { createRouter, createMemoryHistory } = await import('vue-router')
   return { default: createRouter({ history: createMemoryHistory(), routes: [
     { path: '/', name: 'my', component: { template: '<div />' } },
+    { path: '/list/:category?', name: 'list', component: { template: '<div />' } },
     { path: '/details/:pluginId', name: 'details', component: { template: '<div />' } },
     { path: '/declarative/:pluginId', name: 'declarative', component: { template: '<div />' } }
   ] }) }
@@ -68,6 +69,7 @@ vi.mock('@edition', async (importOriginal) => {
 })
 import router from '@/router'
 import { usePluginsStore } from '@/stores/plugins'
+import { useUIStore } from '@/stores/ui'
 import SearchBar from '../SearchBar.vue'
 import { registerKeyHandler, dispatchKeyEvent, KEYMAP_SCOPES, _resetKeymapForTesting } from '@/utils/keymap'
 import {
@@ -97,7 +99,7 @@ describe('工作台搜索子命令到宿主加载链路', () => {
     setActivePinia(createPinia())
     mocks.load.mockReset().mockResolvedValue({})
     mocks.noView.mockReset()
-    mocks.error.mockReset(); mocks.success.mockReset()
+    mocks.error.mockReset(); mocks.success.mockReset(); mocks.loading.mockReset(); mocks.recordUsage.mockReset()
     mocks.setItemPinned.mockReset().mockResolvedValue({ success: true, pinned: true })
     store = usePluginsStore()
     topCandidates.value = null
@@ -146,6 +148,132 @@ describe('工作台搜索子命令到宿主加载链路', () => {
     await flushPromises()
     expect(mocks.error).toHaveBeenCalledWith('此设备不支持软件静音')
     expect(router.currentRoute.value.name).toBe('my')
+  })
+
+  describe('无界面命令的执行反馈', () => {
+    const mute = { key: 'audio-device:audio-mute-toggle', pluginId: 'audio-device', name: '静音', featureCode: 'audio-mute-toggle', mode: 'no-view', isDeclarative: true, type: 'plugin-feature' }
+    let hide
+    let finish
+    let fail
+
+    beforeEach(() => {
+      hide = vi.fn()
+      mocks.loading.mockImplementation(() => hide)
+      mocks.noView.mockImplementation(() => new Promise((resolve, reject) => { finish = resolve; fail = reject }))
+    })
+
+    it('超过 150ms 才提示正在执行，结束后收起并换成结果', async () => {
+      await prepare(mute)
+      mocks.keys.search.Enter()
+      await vi.advanceTimersByTimeAsync(149)
+      expect(mocks.loading).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(mocks.loading).toHaveBeenCalledExactlyOnceWith('正在执行「静音」…')
+      expect(hide).not.toHaveBeenCalled()
+
+      finish({ success: true, message: '默认输出设备已静音' })
+      await flushPromises()
+      expect(hide).toHaveBeenCalledOnce()
+      expect(mocks.success).toHaveBeenCalledExactlyOnceWith('默认输出设备已静音')
+    })
+
+    it('很快完成的命令只提示结果，不闪一下「正在执行」', async () => {
+      await prepare(mute)
+      mocks.keys.search.Enter()
+      await vi.advanceTimersByTimeAsync(100)
+      finish({ success: true, message: '默认输出设备已静音' })
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(mocks.success).toHaveBeenCalledOnce()
+      expect(mocks.loading).not.toHaveBeenCalled()
+    })
+
+    it('执行期间连按回车、再次选中同一条都不重复触发，也不会跳去插件市场；结束后可以再执行', async () => {
+      await prepare(mute)
+      for (let i = 0; i < 3; i++) expect(mocks.keys.search.Enter()).toBe(true)
+      await flushPromises()
+      // 下拉已收起，重新输入后又选中同一条
+      await wrapper.find('input').setValue('静音')
+      expect(wrapper.find('.search-dropdown').exists()).toBe(true)
+      expect(mocks.keys.search.Enter()).toBe(true)
+      await flushPromises()
+      expect(wrapper.find('.search-dropdown').exists()).toBe(false)
+      expect(mocks.noView).toHaveBeenCalledOnce()
+      expect(mocks.recordUsage).toHaveBeenCalledOnce()
+      expect(wrapper.emitted('search')).toBeUndefined()
+
+      finish({ success: true, message: '默认输出设备已静音' })
+      await flushPromises()
+      await wrapper.find('input').setValue('静')
+      expect(mocks.keys.search.Enter()).toBe(true)
+      expect(mocks.noView).toHaveBeenCalledTimes(2)
+      finish({ success: true })
+      await flushPromises()
+    })
+
+    it('执行失败：收起进行中并提示原因，之后可以重试', async () => {
+      await prepare(mute)
+      mocks.keys.search.Enter()
+      await vi.advanceTimersByTimeAsync(200)
+      fail(new Error('此设备不支持软件静音'))
+      await flushPromises()
+      expect(hide).toHaveBeenCalledOnce()
+      expect(mocks.error).toHaveBeenCalledExactlyOnceWith('此设备不支持软件静音')
+      expect(mocks.success).not.toHaveBeenCalled()
+
+      await wrapper.find('input').setValue('静音')
+      mocks.keys.search.Enter()
+      expect(mocks.noView).toHaveBeenCalledTimes(2)
+      finish({ success: true })
+      await flushPromises()
+    })
+
+    it('离开页面后命令才返回：进行中提示照样收起、结果照样提示；新搜索框在此之前也不重复触发', async () => {
+      await prepare(mute)
+      mocks.keys.search.Enter()
+      await vi.advanceTimersByTimeAsync(200)
+      expect(mocks.loading).toHaveBeenCalledOnce()
+      wrapper.unmount()
+
+      await prepare(mute)
+      mocks.keys.search.Enter()
+      await flushPromises()
+      expect(mocks.noView).toHaveBeenCalledOnce()
+
+      finish({ success: true, message: '默认输出设备已静音' })
+      await flushPromises()
+      expect(hide).toHaveBeenCalledOnce()
+      expect(mocks.success).toHaveBeenCalledExactlyOnceWith('默认输出设备已静音')
+    })
+  })
+
+  describe('下拉行只响应鼠标主键', () => {
+    afterEach(() => { delete globalThis.__ZTOOLS_PLATFORM_OVERRIDE__ })
+    const press = (init) => wrapper.find('.launcher-row').trigger('mousedown', init)
+
+    it.each([
+      ['右键', 'win32', { button: 2 }],
+      ['中键', 'win32', { button: 1 }],
+      ['macOS 的 Ctrl+单击', 'darwin', { button: 0, ctrlKey: true }]
+    ])('%s 不执行，也不让搜索框失焦、下拉收起', async (_, platform, init) => {
+      globalThis.__ZTOOLS_PLATFORM_OVERRIDE__ = platform
+      await prepare()
+      const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true, ...init })
+      wrapper.find('.launcher-row').element.dispatchEvent(event)
+      await flushPromises()
+      expect(event.defaultPrevented).toBe(true)
+      expect(mocks.load).not.toHaveBeenCalled()
+      expect(mocks.recordUsage).not.toHaveBeenCalled()
+      expect(router.currentRoute.value.name).toBe('my')
+      expect(wrapper.find('.search-dropdown').exists()).toBe(true)
+    })
+
+    it.each([['win32', { ctrlKey: true }], ['darwin', {}]])('主键单击照常执行（%s，%j）', async (platform, init) => {
+      globalThis.__ZTOOLS_PLATFORM_OVERRIDE__ = platform
+      await prepare()
+      await press({ button: 0, ...init })
+      await flushPromises()
+      expect(router.currentRoute.value.query).toEqual({ feature: 'cron-explainer' })
+    })
   })
 
   it('搜索候选打开时，后挂载的市场页面不能抢走 Enter', async () => {
@@ -404,6 +532,28 @@ describe('工作台搜索子命令到宿主加载链路', () => {
     expect(mocks.setItemPinned).not.toHaveBeenCalled()
   })
 
+  it('市场页的搜索框同时是筛选条件：Esc 只收起下拉、把键盘交给列表，筛选词留着；其他页面 Esc 先清空', async () => {
+    const uiStore = useUIStore()
+    await router.push({ name: 'list' })
+    await prepare()
+    expect(wrapper.find('.search-dropdown').exists()).toBe(true)
+    expect(mocks.keys.search.Escape()).toBe(true)
+    await flushPromises()
+    expect(wrapper.find('input').element.value).toBe('cron')
+    expect(wrapper.find('.search-dropdown').exists()).toBe(false)
+    expect(uiStore.isSearchInputActive).toBe(false)
+    expect(uiStore.isGridFocused).toBe(true)
+
+    // 换到其他页面，同样的操作先清空并留住焦点
+    wrapper.unmount()
+    await router.push({ name: 'my' })
+    await prepare()
+    expect(mocks.keys.search.Escape()).toBe(true)
+    await flushPromises()
+    expect(wrapper.find('input').element.value).toBe('')
+    expect(uiStore.isSearchInputActive).toBe(true)
+  })
+
   it('当前选中项为 inline-* / ephemeral / market-search 时，Ctrl+P 不触发固定', async () => {
     // 1. market-search
     candidates.value = []
@@ -571,5 +721,115 @@ describe('工作台搜索子命令到宿主加载链路', () => {
     expect(mocks.keys.search.Enter()).toBe(true)
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/details/ocr-1')
+  })
+
+  describe('下拉结果行的键盘与鼠标选择', () => {
+    const rows = (count) => Array.from({ length: count }, (_, i) => ({ key: `file:/${i}`, type: 'file', name: `报告${i}.txt`, path: `/${i}` }))
+    const activeRow = () => wrapper.findAll('.launcher-row').findIndex((row) => row.classes().includes('is-active'))
+    const move = (index, screenX, screenY) => wrapper.findAll('.launcher-row')[index].trigger('mousemove', { screenX, screenY })
+    let updates = 0
+    let scrolls = []
+    const scrolledTo = () => scrolls.map(([element, options]) => [wrapper.findAll('.launcher-row').findIndex((row) => row.element === element), options])
+
+    async function openWith(count) {
+      filteredCandidates.value = rows(count)
+      wrapper = mount(SearchBar, {
+        attachTo: document.body,
+        global: {
+          plugins: [router],
+          mixins: [{ updated() { if (this.$options.__name === 'SearchResultRow') updates++ } }],
+          stubs: {
+            RcSquircle: true, ShortcutKeys: true,
+            // 与真实输入框一样把原生聚焦事件传出来
+            'a-input': { props: ['value'], emits: ['update:value', 'focus', 'blur'], template: '<input :value="value" @input="$emit(\'update:value\', $event.target.value)" @focus="$emit(\'focus\', $event)" @blur="$emit(\'blur\', $event)" />' }
+          }
+        }
+      })
+      wrapper.find('input').element.focus()
+      await wrapper.find('input').setValue('报告')
+      await flushPromises()
+      scrolls = []
+      wrapper.findAll('.launcher-row').forEach(({ element }) => {
+        element.scrollIntoView = (options) => scrolls.push([element, options])
+      })
+      updates = 0
+    }
+
+    it('方向键与 Home/End 换行时直接滚到位，只更新变化的两行', async () => {
+      await openWith(8)
+      for (const [key, expected] of [['ArrowDown', 1], ['End', 8], ['ArrowDown', 0], ['ArrowUp', 8], ['Home', 0]]) {
+        updates = 0
+        scrolls = []
+        expect(mocks.keys.search[key]()).toBe(true)
+        await flushPromises()
+        expect(activeRow()).toBe(expected)
+        expect(updates).toBe(2)
+        expect(scrolledTo()).toEqual([[expected, { block: 'nearest' }]])
+      }
+    })
+
+    it('停着不动的鼠标不抢键盘选中的行；移动鼠标只选中不滚动，露出一半的行不会从光标下移走', async () => {
+      await openWith(8)
+      expect(mocks.keys.search.ArrowDown()).toBe(true)
+      await flushPromises()
+      scrolls = []
+      await move(5, 100, 100)
+      await move(6, 100, 100)
+      expect(activeRow()).toBe(1)
+
+      updates = 0
+      await move(6, 100, 101)
+      expect(activeRow()).toBe(6)
+      expect(updates).toBe(2)
+      expect(scrolls).toEqual([])
+    })
+
+    it('候选变少时选中项收回到最后一行；换词后回到第一行并滚回顶部', async () => {
+      await openWith(8)
+      expect(mocks.keys.search.End()).toBe(true)
+      await flushPromises()
+      scrolls = []
+      filteredCandidates.value = rows(3)
+      await flushPromises()
+      expect(activeRow()).toBe(3)
+      expect(scrolledTo()).toEqual([[3, { block: 'nearest' }]])
+
+      scrolls = []
+      await wrapper.find('input').setValue('报告1')
+      await flushPromises()
+      expect(activeRow()).toBe(0)
+      expect(scrolledTo()).toEqual([[0, { block: 'nearest' }]])
+    })
+
+    it('取消动作面板后焦点还给搜索框时不弹出下拉；从别处点进搜索框照常弹出', async () => {
+      await openWith(2)
+      const input = wrapper.find('input').element
+      const panel = document.createElement('div')
+      panel.className = 'action-panel'
+      const outside = document.createElement('button')
+      panel.append(document.createElement('input'))
+      document.body.append(panel, outside)
+      try {
+        panel.firstElementChild.focus()
+        await vi.advanceTimersByTimeAsync(300)
+        expect(wrapper.find('.search-dropdown').exists()).toBe(false)
+        input.focus()
+        await flushPromises()
+        expect(wrapper.find('.search-dropdown').exists()).toBe(false)
+        // 焦点确实回来了，接着打字立即出结果
+        await wrapper.find('input').setValue('报告2')
+        expect(wrapper.find('.search-dropdown').exists()).toBe(true)
+
+        outside.focus()
+        await vi.advanceTimersByTimeAsync(300)
+        expect(wrapper.find('.search-dropdown').exists()).toBe(false)
+        input.focus()
+        await flushPromises()
+        expect(wrapper.find('.search-dropdown').exists()).toBe(true)
+      } finally {
+        panel.remove()
+        outside.remove()
+      }
+    })
   })
 })

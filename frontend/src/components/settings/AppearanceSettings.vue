@@ -446,13 +446,8 @@ const onAccentKeydown = (event) => {
   box-shadow: var(--rc-state-selected-shadow);
 }
 
-.scheme-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--rc-focus-ring);
-}
-
 .scheme-btn:disabled {
-  opacity: 0.65;
+  opacity: var(--rc-disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -652,11 +647,6 @@ const onAccentKeydown = (event) => {
   border-color: var(--rc-accent);
 }
 
-.theme-btn:focus-visible {
-  outline: 2px solid var(--rc-accent);
-  outline-offset: 2px;
-}
-
 .theme-preview-row {
   display: flex;
 }
@@ -770,13 +760,8 @@ const onAccentKeydown = (event) => {
   font-weight: 600;
 }
 
-.accent-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--rc-focus-ring);
-}
-
 .accent-btn:disabled {
-  opacity: 0.6;
+  opacity: var(--rc-disabled-opacity);
   cursor: not-allowed;
 }
 

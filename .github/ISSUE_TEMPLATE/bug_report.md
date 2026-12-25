@@ -9,7 +9,7 @@ assignees: ""
 ## Environment / 环境信息
 
 - **OS & Architecture / 系统与架构**: <!-- e.g., Windows 11 x64 / macOS 15 Apple Silicon -->
-- **ZTools Version / 客户端版本**: <!-- e.g., 1.1.9.0, or commit SHA if built from source -->
+- **ZTools Version / 客户端版本**: <!-- e.g., 1.3.3.4, or commit SHA if built from source -->
 - **Install Type / 安装方式**: <!-- Official Installer / Portable / Built from Source -->
 
 ## Description / 问题描述

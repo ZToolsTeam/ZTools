@@ -58,11 +58,17 @@
     box-shadow: var(--rc-shadow-lg) !important;
   }
 
-  .rc-confirm-wrap .rc-confirm-icon {
+  /* 确认框没有滚动区，放开 .ant-modal-body 的裁切，否则贴着右下角的按钮焦点环缺两条边 */
+  .rc-confirm-wrap .ant-modal-body {
+    overflow: visible;
+  }
+
+  /* 选择器带上 .ant-modal-confirm-body 才压得过 antd：它给确认框图标一律上警告色 */
+  .rc-confirm-wrap .ant-modal-confirm-body > .rc-confirm-icon {
     color: var(--rc-text-muted);
   }
 
-  .rc-confirm-wrap .rc-confirm-icon.is-danger {
+  .rc-confirm-wrap .ant-modal-confirm-body > .rc-confirm-icon.is-danger {
     color: var(--rc-error);
   }
 
@@ -225,9 +231,55 @@ a:hover {
   color: var(--rc-accent-hover);
 }
 
+/*
+ * 键盘焦点环：全站共用这一条，颜色由主题的 --rc-focus-ring-color 决定。
+ * - :where() 把优先级降到 0，组件自己写过 outline（包括 outline: none）就以组件为准，不会叠出两层；
+ * - 用 outline 不用 box-shadow：不挤掉组件自己的阴影，位置又和 --rc-focus-ring 重合，两者都写了也只看到一条；
+ * - 只收可操作的元素：文本输入框有自己的聚焦样式，tabindex="-1" 的容器只是程序落焦点用的；
+ * - 粗细与颜色在静止态就备好，聚焦时只切换线型：否则写了 transition: all 的按钮会从文字色渐变过来，先闪一圈深色；
+ * - scroll-margin 让 Tab 滚进视野的元素离滚动容器边缘留一点距离，环不会被切掉一边。
+ */
+:where(a[href], button, summary, input:is([type='checkbox'], [type='radio'], [type='range']), [tabindex]:not([tabindex='-1'])) {
+  outline: 2px none var(--rc-focus-ring-color);
+  scroll-margin: 6px;
+}
+
+:where(a[href], button, summary, input:is([type='checkbox'], [type='radio'], [type='range']), [tabindex]:not([tabindex='-1'])):where(:focus-visible) {
+  outline-style: solid;
+}
+
+/* 系统开启「减少动态效果」时，动画与过渡直接到终点；转圈是唯一的加载反馈，保留但放慢。
+ * 要盖过各组件和 antd 自己写的动画时长，只能用 !important */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+
+  .animate-spin,
+  .anticon-spin,
+  .zt-loading::after {
+    animation-duration: 1.6s !important;
+    animation-iteration-count: infinite !important;
+  }
+}
+
 /* 修复 Ant Design 按钮图标对齐 */
 .ant-btn > span {
   display: inline-flex !important;
+}
+
+/* 默认按钮（确认框的「取消」）悬停沿用次按钮的样式：antd 拿实心填充色当文字色，在深色底上看不清 */
+.ant-btn-default:not(:disabled):not(.ant-btn-dangerous):hover {
+  border-color: var(--rc-btn-secondary-border-hover);
+  background: var(--rc-btn-secondary-bg-hover);
+  color: var(--rc-btn-secondary-text);
 }
 
 /* Ant Design Modal 滚动 */
@@ -240,29 +292,30 @@ a:hover {
    Ant Design 组件样式覆盖 - 使用 CSS 变量
    ============================================ */
 
-/* Input 输入框 */
+/* Input 输入框：悬停加深边框、聚焦换成焦点环，与 RcSelect 一致 */
 .ant-input,
-.ant-input-affix-wrapper {
-  background-color: var(--rc-surface) !important;
-  border-color: var(--rc-border) !important;
-  color: var(--rc-text-primary) !important;
+.ant-input-affix-wrapper,
+.ant-input-number {
+  background-color: var(--rc-surface);
+  border-color: var(--rc-border);
+  color: var(--rc-text-primary);
 }
 
-.ant-input::placeholder,
-.ant-input-affix-wrapper input::placeholder {
-  color: var(--rc-text-secondary) !important;
-  opacity: 0.6;
+.ant-input::placeholder {
+  color: var(--rc-text-faint);
 }
 
 .ant-input:hover,
-.ant-input-affix-wrapper:hover {
-  border-color: var(--rc-accent) !important;
+.ant-input-affix-wrapper:not(.ant-input-affix-wrapper-disabled):hover,
+.ant-input-number:not(.ant-input-number-disabled):hover {
+  border-color: var(--rc-border-highlight);
 }
 
 .ant-input:focus,
-.ant-input-affix-wrapper-focused {
-  border-color: var(--rc-accent) !important;
-  box-shadow: 0 0 0 2px var(--zt-primary-bg) !important;
+.ant-input-affix-wrapper:not(.ant-input-affix-wrapper-disabled).ant-input-affix-wrapper-focused,
+.ant-input-number:not(.ant-input-number-disabled).ant-input-number-focused {
+  border-color: transparent;
+  box-shadow: var(--rc-focus-ring);
 }
 
 /* Input 前缀/后缀图标 */
@@ -307,39 +360,38 @@ a:hover {
 
 /* Select 选择器：统一由 components/base/RcSelect.vue 定义外观 */
 
-/* Dropdown 下拉菜单 */
-.ant-dropdown {
-  background-color: var(--rc-surface) !important;
-  border: none !important;
-  box-shadow: var(--shadow-lg, 0 8px 24px rgba(0, 0, 0, 0.08)) !important;
-  border-radius: var(--radius-lg, 16px) !important;
-  padding: 4px !important;
+/* Dropdown 下拉菜单：外框只画在菜单本体上，尺寸与 RcMenu 相同；外层 .ant-dropdown 只负责定位，再给它底色和阴影就成了两层框 */
+.ant-dropdown .ant-dropdown-menu {
+  padding: 4px;
+  border: 1px solid var(--rc-border-highlight);
+  border-radius: var(--rc-radius-md);
+  background-color: var(--rc-surface);
+  box-shadow: var(--rc-shadow-lg);
 }
 
-.ant-dropdown-menu {
-  background-color: transparent !important;
-  border: none !important;
-  box-shadow: none !important;
-  padding: 0 !important;
+.ant-dropdown .ant-dropdown-menu .ant-dropdown-menu-item {
+  padding: 5px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--rc-radius-sm);
+  color: var(--rc-text-primary);
+  line-height: 20px;
 }
 
-.ant-dropdown-menu-item {
-  border: 1px solid transparent !important;
-  color: var(--rc-text-primary) !important;
-  border-radius: var(--radius-md, 12px) !important;
+.ant-dropdown .ant-dropdown-menu .ant-dropdown-menu-item:hover {
+  background-color: var(--rc-state-hover-bg);
+  border-color: var(--rc-state-hover-border);
 }
 
-.ant-dropdown-menu-item:hover {
-  background-color: var(--rc-state-hover-bg) !important;
-  border-color: var(--rc-state-hover-border) !important;
+.ant-dropdown .ant-dropdown-menu .ant-dropdown-menu-item-disabled {
+  opacity: var(--rc-disabled-opacity);
 }
 
-.ant-dropdown-menu-item-selected,
-.ant-dropdown-menu-item-selected:hover {
-  background-color: var(--rc-state-selected-bg) !important;
-  border-color: var(--rc-state-selected-border) !important;
-  color: var(--rc-state-selected-text) !important;
-  box-shadow: var(--rc-state-selected-shadow) !important;
+.ant-dropdown .ant-dropdown-menu .ant-dropdown-menu-item-selected,
+.ant-dropdown .ant-dropdown-menu .ant-dropdown-menu-item-selected:hover {
+  background-color: var(--rc-state-selected-bg);
+  border-color: var(--rc-state-selected-border);
+  color: var(--rc-state-selected-text);
+  box-shadow: var(--rc-state-selected-shadow);
 }
 
 /* Menu 菜单 */

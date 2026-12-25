@@ -7,7 +7,7 @@ import {
   RotateCwIcon,
   SettingsIcon
 } from '@lucide/vue'
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import { useNavStore } from '@/stores/nav'
@@ -81,6 +81,13 @@ const categoryItems = computed(() =>
   })
 )
 
+// 请求期间已有分类就直接显示分类；只有一个都没有时才用骨架占位
+const showCategorySkeleton = computed(
+  () =>
+    categoryItems.value.length === 0 &&
+    (categoriesStore.loading || (!categoriesStore.loaded && !categoriesStore.error))
+)
+
 const isFeedbackActive = computed(() => {
   const name = feedbackEntry.routeName
   if (!name || nav.isInCategoryMode) return false
@@ -110,8 +117,19 @@ watch(
   }
 )
 
-const retryCategories = () => {
-  categoriesStore.fetchCategories(true)
+// 重试期间错误已经清空，靠它让「重试分类」留在原位显示加载，不会点一下就消失、失败了又冒出来
+const retryingCategories = ref(false)
+
+const retryCategories = async () => {
+  if (retryingCategories.value) return
+  retryingCategories.value = true
+  try {
+    await categoriesStore.fetchCategories(true)
+    // 市场目录和分类是一起失败的，网络恢复后一并补上
+    if (!categoriesStore.error && pluginsStore.catalogUnavailable) void pluginsStore.retryCatalog()
+  } finally {
+    retryingCategories.value = false
+  }
 }
 
 const goMyPage = () => {
@@ -161,6 +179,9 @@ const goAbout = () => {
   router.push(ROUTES.ABOUT)
 }
 
+// 方向键能走到的条目；版本附加的入口（账户）不是 .sidebar-item，用 data-sidebar-nav 标记
+const NAV_ITEM_SELECTOR = '.sidebar-item[tabindex="0"], [data-sidebar-nav]'
+
 // 侧边栏键盘导航：上下方向键与 Home/End 在可见导航项间循环聚焦，右方向键切入主内容网格
 const handleSidebarKeydown = (event) => {
   const navEl = event.currentTarget
@@ -174,8 +195,8 @@ const handleSidebarKeydown = (event) => {
       ? document.activeElement
       : null
   const currentItem =
-    targetEl?.closest?.('.sidebar-item[tabindex="0"]') ||
-    activeEl?.closest?.('.sidebar-item[tabindex="0"]')
+    targetEl?.closest?.(NAV_ITEM_SELECTOR) ||
+    activeEl?.closest?.(NAV_ITEM_SELECTOR)
   if (!currentItem || !navEl.contains(currentItem)) return
 
   if (event.key === 'ArrowRight') {
@@ -188,7 +209,7 @@ const handleSidebarKeydown = (event) => {
     return
   }
 
-  const items = Array.from(navEl.querySelectorAll('.sidebar-item[tabindex="0"]')).filter((el) => {
+  const items = Array.from(navEl.querySelectorAll(NAV_ITEM_SELECTOR)).filter((el) => {
     if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') return false
     if (typeof getComputedStyle === 'function') {
       const style = getComputedStyle(el)
@@ -264,7 +285,7 @@ const handleSidebarKeydown = (event) => {
         <!-- 插件市场下的分类列表 -->
         <div class="sidebar-category-list flex flex-col" style="gap: 2px">
           <!-- 加载中骨架 -->
-          <template v-if="categoriesStore.loading || (!categoriesStore.loaded && !categoriesStore.error)">
+          <template v-if="showCategorySkeleton">
             <div
               v-for="i in 4"
               :key="'skeleton-' + i"
@@ -278,21 +299,6 @@ const handleSidebarKeydown = (event) => {
                 class="h-3 rounded bg-[var(--rc-text-muted)] opacity-30"
                 :style="{ width: (40 + i * 12) + 'px' }"
               ></div>
-            </div>
-          </template>
-          <template v-else-if="categoriesStore.error">
-            <div
-              class="sidebar-item"
-              role="button"
-              tabindex="0"
-              :aria-current="undefined"
-              :title="isCollapsed ? t('nav.retryCategories') : undefined"
-              @click="retryCategories"
-              @keydown.enter.prevent="retryCategories"
-              @keydown.space.prevent="retryCategories"
-            >
-              <RotateCwIcon class="w-4 h-4" />
-              <span v-if="!isCollapsed" class="sidebar-label truncate">{{ t('nav.retryCategories') }}</span>
             </div>
           </template>
           <template v-else>
@@ -311,6 +317,21 @@ const handleSidebarKeydown = (event) => {
             >
               <BrandGlyph :kind="getCategoryGlyph(resolveCategoryKey(c))" :size="16" />
               <span v-if="!isCollapsed" class="sidebar-label truncate">{{ getLocalizedCategoryName(resolveCategoryKey(c)) }}</span>
+            </div>
+            <!-- 请求失败时已有分类照常可用，重试接在最后 -->
+            <div
+              v-if="categoriesStore.error || retryingCategories"
+              class="sidebar-item is-quiet"
+              role="button"
+              tabindex="0"
+              :aria-busy="retryingCategories ? 'true' : undefined"
+              :title="isCollapsed ? t('nav.retryCategories') : undefined"
+              @click="retryCategories"
+              @keydown.enter.prevent="retryCategories"
+              @keydown.space.prevent="retryCategories"
+            >
+              <RotateCwIcon class="w-4 h-4" :class="{ 'animate-spin': retryingCategories }" />
+              <span v-if="!isCollapsed" class="sidebar-label truncate">{{ t('nav.retryCategories') }}</span>
             </div>
           </template>
         </div>
@@ -441,9 +462,9 @@ const handleSidebarKeydown = (event) => {
   gap: 8px;
 }
 
+/* 侧栏内容区会裁切溢出，焦点环收到条目内侧 */
 .sidebar-item:focus-visible {
-  outline: none;
-  box-shadow: inset 0 0 0 1.5px var(--rc-accent);
+  outline-offset: -2px;
 }
 
 .sidebar-root.is-collapsed .sidebar-item {

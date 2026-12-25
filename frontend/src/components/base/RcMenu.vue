@@ -1,7 +1,7 @@
 <script setup>
 import { Dropdown } from 'ant-design-vue'
-import { nextTick, onUnmounted, ref, watch } from 'vue'
-import { registerKeyHandler, KEYMAP_SCOPES } from '@/utils/keymap'
+import { onUnmounted, ref, watch } from 'vue'
+import { getKeyboardFocusedElement, registerKeyHandler, KEYMAP_SCOPES } from '@/utils/keymap'
 import ShortcutKeys from './ShortcutKeys.vue'
 
 /**
@@ -17,6 +17,8 @@ const props = defineProps({
 const emit = defineEmits(['select'])
 const open = ref(false)
 const menuRef = ref(null)
+// 用键盘打开菜单的那个按钮
+let opener = null
 
 const choose = (item) => {
   if (item.disabled) return
@@ -97,18 +99,19 @@ watch(
   async (isOpen) => {
     if (!isOpen) {
       unregisterKeymap.deactivate()
+      // 焦点还在菜单里（按 Esc、选了一项）才还回去；点别处关闭时焦点已经在那边，不抢
+      if (menuRef.value?.contains(document.activeElement)) opener?.focus()
+      opener = null
       return
     }
+    opener = getKeyboardFocusedElement()
     unregisterKeymap.activate()
-    await nextTick()
-    if (!open.value) return
-    let items = getEnabledMenuItems()
-    if (!items.length && typeof requestAnimationFrame === 'function') {
+    // 浮层要过一两帧才显示，隐藏时聚焦不生效：逐帧重试，直到焦点进了菜单
+    for (let frame = 0; open.value && frame < 30; frame++) {
+      if (menuRef.value?.contains(document.activeElement)) return
+      getEnabledMenuItems()[0]?.focus()
       await new Promise((resolve) => requestAnimationFrame(resolve))
-      if (!open.value) return
-      items = getEnabledMenuItems()
     }
-    items[0]?.focus?.()
   },
   { immediate: true, flush: 'sync' }
 )
@@ -187,7 +190,7 @@ onUnmounted(() => {
 }
 
 :global(.rc-menu-item:disabled) {
-  opacity: 0.45;
+  opacity: var(--rc-disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -219,6 +222,11 @@ onUnmounted(() => {
   color: var(--rc-text-faint);
   font-size: var(--rc-fs-small);
   font-variant-numeric: tabular-nums;
+}
+
+:global(.rc-menu-item:hover:not(:disabled) .rc-menu-hint),
+:global(.rc-menu-item:focus-visible .rc-menu-hint) {
+  color: var(--rc-text-secondary);
 }
 
 :global(.rc-menu-separator) {

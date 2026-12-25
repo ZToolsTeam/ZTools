@@ -37,6 +37,7 @@ export interface SuperPanelControllerOptions {
   revealPath?: (fullPath: string) => void | Promise<void>
   readMacosApplicationIcon?: (appPath: string) => Promise<string>
   onChanged?: () => void
+  onPinRemoved?: (pinKey: string) => void | Promise<void>
 }
 
 /**
@@ -63,7 +64,8 @@ export class SuperPanelController {
               refreshStalePinnedIcons: (targets: readonly string[]) => triggerWindowsTierRefresh('pinned', targets)
             }
           : {}),
-        ...(options.onChanged ? { onChanged: options.onChanged } : {})
+        ...(options.onChanged ? { onChanged: options.onChanged } : {}),
+        ...(options.onPinRemoved ? { onPinRemoved: options.onPinRemoved } : {})
       },
       process.platform === 'win32'
         ? (target) => readWindowsIconCached(target, { tier: 'pinned' })
@@ -85,6 +87,16 @@ export class SuperPanelController {
   reorderPins(order: unknown): ReturnType<SuperPanelDataService['reorderPins']> {
     if (this.#stopping) return Promise.reject(new Error(t('superPanel.error.appStopping')))
     return this.#data.reorderPins(order)
+  }
+
+  pinLocalPaths(rawPaths: readonly string[]): ReturnType<SuperPanelDataService['pinLocalPaths']> {
+    if (this.#stopping) return Promise.reject(new Error(t('superPanel.error.appStopping')))
+    return this.#data.pinLocalPaths(rawPaths)
+  }
+
+  getPinnedEntryLabel(pinKey: string): string | null {
+    if (this.#stopping) return null
+    return this.#data.getPinnedEntryLabel(pinKey)
   }
 
   async togglePin(id: string, itemType: string): Promise<{ success: true; pinned: boolean }> {

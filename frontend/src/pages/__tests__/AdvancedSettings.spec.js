@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
-import { defineComponent, reactive } from 'vue'
+import { defineComponent, KeepAlive, reactive, ref } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { createRouter, createMemoryHistory } from 'vue-router'
 
@@ -14,8 +14,12 @@ const mocks = vi.hoisted(() => ({
   isMac: false,
   routeQuery: null,
   routerReplace: vi.fn(),
+  routerBack: vi.fn(),
   pluginHotkeyShow: vi.fn(),
-  pluginFeatureHotkeyShow: vi.fn()
+  pluginHotkeyHide: vi.fn(),
+  pluginFeatureHotkeyShow: vi.fn(),
+  customQuickLaunchHotkeyShow: vi.fn(),
+  customQuickLaunchHotkeyHide: vi.fn()
 }))
 
 vi.mock('@/utils/platform', async (importOriginal) => {
@@ -25,7 +29,7 @@ vi.mock('@/utils/platform', async (importOriginal) => {
 
 vi.mock('vue-router', async (importOriginal) => ({
   ...(await importOriginal()),
-  useRouter: () => ({ push: vi.fn(), replace: mocks.routerReplace }),
+  useRouter: () => ({ push: vi.fn(), replace: mocks.routerReplace, back: mocks.routerBack }),
   useRoute: () => ({ query: mocks.routeQuery, name: 'advanced-settings' })
 }))
 vi.mock('@/composables/useToast', () => ({
@@ -70,7 +74,7 @@ beforeEach(() => {
 const PluginHotkeyModalStub = defineComponent({
   name: 'PluginHotkeyModal',
   setup(_, { expose }) {
-    expose({ show: mocks.pluginHotkeyShow, updateMap: vi.fn() })
+    expose({ show: mocks.pluginHotkeyShow, hide: mocks.pluginHotkeyHide, updateMap: vi.fn() })
     return () => null
   }
 })
@@ -83,14 +87,23 @@ const PluginFeatureHotkeyModalStub = defineComponent({
   }
 })
 
+const CustomQuickLaunchHotkeyModalStub = defineComponent({
+  name: 'CustomQuickLaunchHotkeyModal',
+  setup(_, { expose }) {
+    expose({ show: mocks.customQuickLaunchHotkeyShow, hide: mocks.customQuickLaunchHotkeyHide })
+    return () => null
+  }
+})
+
 function mountPage(options = {}) {
-  return mount(AdvancedSettings, {
+  return mount(options.component || AdvancedSettings, {
     attachTo: options.attachTo,
     global: {
       stubs: {
         ScreenPermissionPanel: { template: '<div class="settings-card" data-testid="screen-permission-panel"><h2 class="card-title">隐私与权限</h2></div>' },
         PluginHotkeyModal: PluginHotkeyModalStub,
         PluginFeatureHotkeyModal: PluginFeatureHotkeyModalStub,
+        CustomQuickLaunchHotkeyModal: CustomQuickLaunchHotkeyModalStub,
         'a-switch': true,
         'a-select': true,
         'a-select-option': true,
@@ -311,21 +324,123 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
     wrapper.unmount()
   })
 
-  it('两个快捷键入口可用键盘聚焦，关闭对应弹窗后焦点回到触发按钮', async () => {
+  it('三个快捷键入口可用键盘聚焦，关闭对应弹窗后焦点回到触发按钮', async () => {
     const wrapper = mountPage({ attachTo: document.body })
     await flushPromises()
     await switchTab(wrapper, '快捷键')
     const rows = wrapper.findAll('button[aria-haspopup="dialog"]')
-    expect(rows.map(row => row.get('.setting-label').text())).toEqual(['启动快捷键', '功能快捷键'])
-    for (const [index, modal] of [PluginHotkeyModalStub, PluginFeatureHotkeyModalStub].entries()) {
+    expect(rows.map(row => row.get('.setting-label').text())).toEqual([
+      '启动快捷键',
+      '功能快捷键',
+      '自定义程序 / 文件 / 文件夹快捷键'
+    ])
+    const modals = [PluginHotkeyModalStub, PluginFeatureHotkeyModalStub, CustomQuickLaunchHotkeyModalStub]
+    const showMocks = [mocks.pluginHotkeyShow, mocks.pluginFeatureHotkeyShow, mocks.customQuickLaunchHotkeyShow]
+    for (const [index, modal] of modals.entries()) {
       const row = rows[index]
       expect(row.element.tabIndex).toBe(0)
       await row.trigger('click')
-      expect([mocks.pluginHotkeyShow, mocks.pluginFeatureHotkeyShow][index]).toHaveBeenCalled()
+      expect(showMocks[index]).toHaveBeenCalled()
       wrapper.findComponent(modal).vm.$emit('closed')
       expect(document.activeElement).toBe(row.element)
     }
     wrapper.unmount()
+  })
+
+  it('路由携带 openCustomQuickLaunchHotkey=true 与 pinKey 时自动切到快捷键 Tab、清理 query 并定位弹窗', async () => {
+    mocks.customQuickLaunchHotkeyShow.mockClear()
+    mocks.routerReplace.mockClear()
+    mocks.routeQuery = reactive({
+      tab: 'shortcuts',
+      openCustomQuickLaunchHotkey: 'true',
+      pinKey: 'file:c:\\apps\\code.exe'
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+
+    expect(mocks.customQuickLaunchHotkeyShow).toHaveBeenCalledWith({ pinKey: 'file:c:\\apps\\code.exe' })
+    expect(mocks.routerReplace).toHaveBeenCalledWith({
+      query: expect.objectContaining({
+        openCustomQuickLaunchHotkey: undefined,
+        pinKey: undefined
+      })
+    })
+    wrapper.unmount()
+  })
+
+  describe('从插件详情页进来设置快捷键', () => {
+    const fromDetails = { openPluginHotkey: 'true', pluginId: 'demo-plugin' }
+    const closeModal = (wrapper) => wrapper.findComponent(PluginHotkeyModalStub).vm.$emit('closed')
+    const launchButton = (wrapper) => wrapper.find('button[aria-haspopup="dialog"]')
+
+    it('关闭弹窗后回到详情，只回一次；之后在设置页里自己打开的弹窗关闭后留在设置页', async () => {
+      mocks.routeQuery = reactive({ ...fromDetails })
+      const wrapper = mountPage({ attachTo: document.body })
+      await flushPromises()
+      expect(mocks.pluginHotkeyShow).toHaveBeenCalledWith({ pluginId: 'demo-plugin' })
+      expect(mocks.routerBack).not.toHaveBeenCalled()
+
+      closeModal(wrapper)
+      expect(mocks.routerBack).toHaveBeenCalledTimes(1)
+      expect(document.activeElement).not.toBe(launchButton(wrapper).element)
+      // 返回还没完成时重复收到关闭通知，不能一次退两页
+      closeModal(wrapper)
+      expect(mocks.routerBack).toHaveBeenCalledTimes(1)
+
+      await launchButton(wrapper).trigger('click')
+      expect(mocks.pluginHotkeyShow).toHaveBeenLastCalledWith(undefined)
+      closeModal(wrapper)
+      expect(mocks.routerBack).toHaveBeenCalledTimes(1)
+      expect(document.activeElement).toBe(launchButton(wrapper).element)
+      wrapper.unmount()
+    })
+
+    it.each([
+      ['冲突弹窗跳来（不带插件）', { openPluginHotkey: 'true' }],
+      ['插件参数为空白', { openPluginHotkey: 'true', pluginId: '  ' }]
+    ])('%s：关闭后留在设置页，焦点回到入口按钮', async (_name, query) => {
+      mocks.routeQuery = reactive({ ...query })
+      const wrapper = mountPage({ attachTo: document.body })
+      await flushPromises()
+      expect(mocks.pluginHotkeyShow).toHaveBeenCalledWith(undefined)
+      closeModal(wrapper)
+      expect(mocks.routerBack).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(launchButton(wrapper).element)
+      wrapper.unmount()
+    })
+
+    it('[竞态] 弹窗还开着就切去别的页面：之后关闭弹窗或再回到设置页，都不会被拉回详情', async () => {
+      mocks.routeQuery = reactive({ ...fromDetails })
+      const active = ref(true)
+      const Host = defineComponent({
+        components: { KeepAlive, AdvancedSettings },
+        setup: () => ({ active }),
+        template: '<KeepAlive><AdvancedSettings v-if="active" /></KeepAlive>'
+      })
+      const wrapper = mountPage({ component: Host })
+      await flushPromises()
+      const modal = wrapper.findComponent(PluginHotkeyModalStub)
+      mocks.pluginHotkeyHide.mockClear()
+
+      active.value = false
+      await flushPromises()
+      // 弹窗挂在页面外层，离开时不关掉（或数据没读完才弹出来）会盖住别的页面
+      expect(mocks.pluginHotkeyHide).toHaveBeenCalledOnce()
+      modal.vm.$emit('closed')
+      expect(mocks.routerBack).not.toHaveBeenCalled()
+
+      active.value = true
+      await flushPromises()
+      closeModal(wrapper)
+      expect(mocks.routerBack).not.toHaveBeenCalled()
+
+      // 再次从详情页进来时仍然生效
+      Object.assign(mocks.routeQuery, fromDetails)
+      await flushPromises()
+      closeModal(wrapper)
+      expect(mocks.routerBack).toHaveBeenCalledTimes(1)
+      wrapper.unmount()
+    })
   })
 
   it('常用快捷键表与 MainLayout 的全局绑定一致，每项逐键显示键帽', async () => {
@@ -452,23 +567,59 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
       wrapper.unmount()
     })
 
-    it('macOS 开发版禁用开机自启开关并说明原因，不读取也不写入；正式版照常读取', async () => {
-      mocks.isMac = true
-      window.ztools.sys = { isDev: vi.fn().mockResolvedValue(true) }
-      api.getAutostart.mockClear()
-      const dev = mountPage()
-      await flushPromises()
-      expect(dev.find('[data-testid="autostart-status"]').text()).toContain('开发版不支持开机启动')
-      expect(dev.findComponent('[data-testid="autostart-switch"]').attributes('disabled')).toBe('true')
-      expect(api.getAutostart).not.toHaveBeenCalled()
-      dev.unmount()
+    it('macOS 与 Windows 开发版均禁用开机自启开关并说明原因，不读取也不写入；正式版照常读取', async () => {
+      for (const isMac of [true, false]) {
+        mocks.isMac = isMac
+        window.ztools.sys = { isDev: vi.fn().mockResolvedValue(true) }
+        api.getAutostart.mockClear()
+        const dev = mountPage()
+        await flushPromises()
+        expect(dev.find('[data-testid="autostart-status"]').text()).toContain('开发版不支持开机启动')
+        expect(dev.findComponent('[data-testid="autostart-switch"]').attributes('disabled')).toBe('true')
+        expect(api.getAutostart).not.toHaveBeenCalled()
+        dev.unmount()
 
-      window.ztools.sys.isDev.mockResolvedValue(false)
-      const packaged = mountPage()
+        window.ztools.sys.isDev.mockResolvedValue(false)
+        const packaged = mountPage()
+        await flushPromises()
+        expect(api.getAutostart).toHaveBeenCalled()
+        expect(packaged.findComponent('[data-testid="autostart-switch"]').attributes('disabled')).toBe('false')
+        packaged.unmount()
+      }
+      mocks.isMac = false
+    })
+
+    it('[破坏性] Windows 自启动被系统禁用时展示提示；关闭后回读仍为开启时弹出失败提示而非假成功', async () => {
+      mocks.isMac = false
+      window.ztools.sys = { isDev: vi.fn().mockResolvedValue(false) }
+      api.getAutostart.mockResolvedValue(false)
+      config.get.mockImplementation((key) =>
+        key === 'system.autostartStatus' ? Promise.resolve('disabled-by-system') : Promise.resolve(null)
+      )
+
+      const disabledWrapper = mountPage()
       await flushPromises()
-      expect(api.getAutostart).toHaveBeenCalled()
-      expect(packaged.findComponent('[data-testid="autostart-switch"]').attributes('disabled')).toBe('false')
-      packaged.unmount()
+      expect(disabledWrapper.find('[data-testid="autostart-status"]').text()).toContain('已在 Windows 启动项设置中被系统禁用')
+      disabledWrapper.unmount()
+
+      // 模拟底层返回 true 但回读仍处于开启态：必须弹 error 且开关恢复为开启态，不能弹 success
+      mocks.success.mockClear()
+      mocks.error.mockClear()
+      api.getAutostart.mockResolvedValue(true)
+      api.setAutostart.mockResolvedValue(true)
+      config.get.mockImplementation((key) =>
+        key === 'system.autostartStatus' ? Promise.resolve('enabled') : Promise.resolve(null)
+      )
+
+      const stuckWrapper = mountPage()
+      await flushPromises()
+      await stuckWrapper.findComponent('[data-testid="autostart-switch"]').vm.$emit('change', false)
+      await flushPromises()
+
+      expect(api.setAutostart).toHaveBeenCalledWith(false)
+      expect(mocks.success).not.toHaveBeenCalled()
+      expect(mocks.error).toHaveBeenCalledWith('登录启动设置未保存，请检查当前系统状态')
+      stuckWrapper.unmount()
     })
 
     it('快捷键录入框：录入 Alt+Space 时阻止事件冒泡，且切换 Tab 时自动中止未完成的快捷键录入', async () => {
@@ -887,6 +1038,7 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
             ScreenPermissionPanel: true,
             PluginHotkeyModal: PluginHotkeyModalStub,
             PluginFeatureHotkeyModal: PluginFeatureHotkeyModalStub,
+            CustomQuickLaunchHotkeyModal: CustomQuickLaunchHotkeyModalStub,
             'a-switch': true,
             'a-select': true,
             'a-slider': true
@@ -996,6 +1148,45 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
       } finally {
         wrapper.unmount()
         _resetShellShortcutsForTesting()
+      }
+    })
+
+    it('单次 trigger.list() 同步计算自定义快捷项已配置数量并在弹窗更新后同步', async () => {
+      window.ztools = {
+        config: { get: vi.fn().mockResolvedValue(null), set: vi.fn().mockResolvedValue(true) },
+        sys: { getInfo: vi.fn().mockResolvedValue({ platform: 'windows' }) },
+        trigger: {
+          list: vi.fn().mockResolvedValue([
+            {
+              id: 'custom_pin:1111222233334444',
+              pluginId: 'system',
+              type: 'hotkey',
+              enabled: true,
+              effectiveEnabled: true,
+              config: { key: 'Ctrl+Alt+V' },
+              action: {
+                mode: 'builtin',
+                target: 'open_pinned_custom',
+                params: { pinKey: 'file:c:\\code.exe', label: 'VS Code' }
+              }
+            }
+          ])
+        }
+      }
+      const wrapper = mountPage()
+      try {
+        await flushPromises()
+        await switchTab(wrapper, '快捷键')
+        const customBtn = wrapper.find('[data-testid="custom-quick-launch-shortcut-btn"]')
+        expect(customBtn.exists()).toBe(true)
+        expect(customBtn.text()).toContain('已配置 1 个快捷键')
+        expect(window.ztools.trigger.list).toHaveBeenCalledTimes(1)
+
+        wrapper.findComponent(CustomQuickLaunchHotkeyModalStub).vm.$emit('update:count', 3)
+        await flushPromises()
+        expect(customBtn.text()).toContain('已配置 3 个快捷键')
+      } finally {
+        wrapper.unmount()
       }
     })
   })

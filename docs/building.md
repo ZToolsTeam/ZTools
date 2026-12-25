@@ -44,7 +44,7 @@ npm run start:rebuild  # 忽略已有产物，强制重新构建后启动
 npm --prefix electron-client run build
 ```
 
-这一步编译主进程、界面层与预加载脚本。macOS 已安装 Xcode 命令行工具时，还会自动构建音频、图像文字识别与字体绘制、受控文件访问辅助进程；源码未变时复用已有产物。产物在 `electron-client/out/`，界面资源在 `electron-client/out/assets/web/`。
+这一步编译主进程、界面层与预加载脚本。macOS 已安装 Xcode 命令行工具时，还会自动构建剪贴板、音频、显示器亮度、输入锁定、DNS、Hosts、启动项、局域网邻接、热键探测、图像文字识别与字体绘制、受控文件访问等原生辅助进程（完整列表见 [架构概览](architecture.md#原生组件)）；源码未变时复用已有产物。产物在 `electron-client/out/`，界面资源在 `electron-client/out/assets/web/`。
 
 ## 版本号与构建期注入
 
@@ -52,19 +52,19 @@ npm --prefix electron-client run build
 
 ```json
 {
-  "windows": "1.3.0.3",
-  "macos": "1.3.0.3"
+  "windows": "1.3.3.4",
+  "macos": "1.3.3.4"
 }
 ```
 
 - 默认构建与打包脚本会优先读取 `release-versions.json` 中当前平台对应的版本号，无需手动修改各模块的 `package.json`；
-- 本地测试需要临时覆写版本号时，可通过环境变量 `ZTOOLS_RELEASE_VERSION=<X.Y.Z.W>` 或对应打包脚本的 `--version` / `--app-version` 参数注入（例如 `ZTOOLS_RELEASE_VERSION=1.3.1.0 npm --prefix electron-client run build`）。
+- 本地测试需要临时覆写版本号时，可通过环境变量 `ZTOOLS_RELEASE_VERSION=<X.Y.Z.W>` 或对应打包脚本的 `--version` / `--app-version` 参数注入（例如 `ZTOOLS_RELEASE_VERSION=1.3.3.4 npm --prefix electron-client run build`）。
 
 Windows 原生组件需要单独编译：
 
 ```bash
 npm --prefix electron-client run build:native-host32     # 32 位 DLL 插件宿主
-npm --prefix electron-client run build:native:sidecars   # 文件索引等辅助进程
+npm --prefix electron-client run build:native:sidecars   # 文件索引、系统综合辅助、输入锁定、跨权限取词等辅助进程
 ```
 
 Windows 的文字识别优先使用本机 PP-OCRv5 模型（约 21 MB，在独立子进程中用 ONNX Runtime 运行，不联网）。模型不随源码提交，需要先下载一次（按固定校验值核对）：
@@ -83,9 +83,9 @@ npm --prefix electron-client run fetch:ocr-models   # 下载到 electron-client/
 npm --prefix electron-client run package:app:darwin:universal -- \
   --app-bundle-id com.example.ztools \
   --minimum-os 13.0 \
-  --short-version 1.3.0 \
-  --build-version 1.3.3 \
-  --app-version 1.3.0.3
+  --short-version 1.3.3 \
+  --build-version 1.3.3004 \
+  --app-version 1.3.3.4
 ```
 
 - `--app-bundle-id`、`--minimum-os`、`--short-version`（三段数字）、`--build-version`（一到三段数字）为必填参数；本地测试时 Bundle ID 用自己的反向域名即可。

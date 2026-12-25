@@ -7,7 +7,7 @@ import About from '../About.vue'
 vi.mock('@edition', () => ({ EDITION: 'commercial', isOnline: true }))
 
 describe('关于页热更新能力', () => {
-  const checkbox = 'input[type="checkbox"]'
+  const toggle = '[role="switch"]'
   const status = { success: true, version: '1.3.3.2', isBundled: true }
   const app = { version: '1.3.3.3' }
   let wrapper
@@ -35,7 +35,7 @@ describe('关于页热更新能力', () => {
     call.mockResolvedValueOnce(response).mockResolvedValueOnce({ success: true, app, web: null })
     wrapper = mount(About)
     await flushPromises()
-    expect(wrapper.find(checkbox).exists()).toBe(false)
+    expect(wrapper.find(toggle).exists()).toBe(false)
     await wrapper.findAll('button').find(button => button.text() === '检查更新').trigger('click')
     await flushPromises()
     expect(call).toHaveBeenCalledWith('update_check', { source: 'manual' })
@@ -45,10 +45,22 @@ describe('关于页热更新能力', () => {
   it('仅在主进程确认可用后显示开关，用户可以关闭自动热更新', async () => {
     call.mockResolvedValueOnce({ ...status, enabled: true })
     wrapper = mount(About)
-    expect(wrapper.find(checkbox).exists()).toBe(false)
+    expect(wrapper.find(toggle).exists()).toBe(false)
     await flushPromises()
-    expect(wrapper.get(checkbox).element.checked).toBe(true)
-    await wrapper.get(checkbox).setValue(false)
+    expect(wrapper.get(toggle).attributes('aria-checked')).toBe('true')
+    expect(wrapper.get(toggle).attributes('aria-label')).toBe('界面自动热更新')
+    await wrapper.get(toggle).trigger('click')
+    expect(wrapper.get(toggle).attributes('aria-checked')).toBe('false')
+    expect(wrapper.text()).toContain('已关闭（仅手动）')
+    expect(localStorage.getItem(AUTO_WEB_OTA_STORAGE_KEY)).toBe('false')
+  })
+
+  it('点开关旁边的状态文字也只切换一次', async () => {
+    call.mockResolvedValueOnce({ ...status, enabled: true })
+    wrapper = mount(About, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('label').trigger('click')
+    expect(wrapper.get(toggle).attributes('aria-checked')).toBe('false')
     expect(localStorage.getItem(AUTO_WEB_OTA_STORAGE_KEY)).toBe('false')
   })
 
@@ -73,11 +85,11 @@ describe('关于页热更新能力', () => {
       .mockRejectedValueOnce(error)
     wrapper = mount(About)
     await flushPromises()
-    expect(wrapper.find(checkbox).exists()).toBe(true)
+    expect(wrapper.find(toggle).exists()).toBe(true)
     await wrapper.findAll('button').find(button => button.text() === '重置内置版').trigger('click')
     await flushPromises()
     expect(warning).toHaveBeenCalledWith(expect.any(String), error)
-    expect(wrapper.find(checkbox).exists()).toBe(false)
+    expect(wrapper.find(toggle).exists()).toBe(false)
   })
 
   it('恢复被拒绝时提示失败，保留恢复入口', async () => {

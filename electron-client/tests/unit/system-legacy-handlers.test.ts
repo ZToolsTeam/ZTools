@@ -811,3 +811,156 @@ test('软件管理去 150 截断、合并 UWP/MSIX 应用与 installPathExists �
     assert.match(wx.scripts[0]!, /HKCU:\\Software\\Tencent\\WeChat/)
   })
 })
+
+test('SystemActionsPlugin.getToggleStates：Windows 读取三个开关注册表值（缺失走默认值、单值错误返 null），非 Windows 拒绝', async () => {
+  await asWindows(async () => {
+    // listActions 包含 getToggleStates
+    const listed = await new SystemRegistryHostPluginHandler(ctx, fakeSystem({}).deps).handleSystemActions('listActions', {}) as Result & { actions: string[] }
+    assert.equal(listed.success, true)
+    assert.ok(listed.actions.includes('getToggleStates'))
+
+    // 正常返回三项布尔值，且脚本覆盖缺失默认值与异常返 null 语义
+    const sys = fakeSystem({}, [psOut(JSON.stringify({ darkMode: true, showHiddenFiles: false, showExtensions: true }))])
+    const res = await new SystemRegistryHostPluginHandler(ctx, sys.deps).handleSystemActions('getToggleStates', {}) as Result
+    assert.deepEqual(res, {
+      ok: true,
+      success: true,
+      darkMode: true,
+      showHiddenFiles: false,
+      showExtensions: true
+    })
+    assert.match(sys.scripts[0]!, /AppsUseLightTheme/)
+    assert.match(sys.scripts[0]!, /Hidden/)
+    assert.match(sys.scripts[0]!, /HideFileExt/)
+    assert.match(sys.scripts[0]!, /\$rTheme\.status -eq 'missing'/)
+
+    // 单项读取出错返 null，其余项正常保留
+    const partial = await new SystemRegistryHostPluginHandler(
+      ctx,
+      fakeSystem({}, [psOut(JSON.stringify({ darkMode: null, showHiddenFiles: true, showExtensions: false }))]).deps
+    ).handleSystemActions('getToggleStates', {}) as Result
+    assert.deepEqual(partial, {
+      ok: true,
+      success: true,
+      darkMode: null,
+      showHiddenFiles: true,
+      showExtensions: false
+    })
+
+    // PowerShell 失败 / 超时 / 非法 JSON 如实返回失败并携带 null 状态
+    for (const [broken, expectedCode] of [
+      [psFail(1, '读取注册表异常'), 'READ_FAILED'],
+      [psFail(124), 'READ_TIMEOUT'],
+      [psOut('not-json'), 'READ_FAILED'],
+      [psOut('[]'), 'READ_FAILED']
+    ] as const) {
+      const failed = await new SystemRegistryHostPluginHandler(ctx, fakeSystem({}, [broken]).deps).handleSystemActions('getToggleStates', {}) as Result
+      assert.equal(failed.ok, false)
+      assert.equal(failed.success, false)
+      assert.equal(failed.errorCode, expectedCode)
+      assert.equal(typeof failed.error, 'string')
+      assert.equal(failed.darkMode, null)
+      assert.equal(failed.showHiddenFiles, null)
+      assert.equal(failed.showExtensions, null)
+    }
+  })
+
+  // 非 Windows 返回 PLATFORM_NOT_SUPPORTED
+  await asPlatform('darwin', async () => {
+    const res = await new SystemRegistryHostPluginHandler(ctx, fakeSystem({}).deps).handleSystemActions('getToggleStates', {}) as Result
+    assert.equal(res.ok, false)
+    assert.equal(res.success, false)
+    assert.equal(res.errorCode, 'PLATFORM_NOT_SUPPORTED')
+    assert.equal(typeof res.error, 'string')
+  })
+})
+
+test('SystemActionsPlugin.toggleDarkMode：双键值写入并广播 WM_SETTINGCHANGE，写入失败返回明确 errorCode 与 error', async () => {
+  await asWindows(async () => {
+    const toDark = fakeSystem({}, [psOut('OK:DARK')])
+    const rDark = await new SystemRegistryHostPluginHandler(ctx, toDark.deps).handleSystemActions('toggleDarkMode', {}) as Result
+    assert.deepEqual(rDark, { ok: true, success: true, action: 'toggleDarkMode', darkMode: true })
+    assert.match(toDark.scripts[0]!, /SetValue\('AppsUseLightTheme'/)
+    assert.match(toDark.scripts[0]!, /SetValue\('SystemUsesLightTheme'/)
+    assert.match(toDark.scripts[0]!, /SendMessageTimeout/)
+    assert.match(toDark.scripts[0]!, /0x001A/)
+    assert.match(toDark.scripts[0]!, /ImmersiveColorSet/)
+
+    const toLight = fakeSystem({}, [psOut('OK:LIGHT')])
+    const rLight = await new SystemRegistryHostPluginHandler(ctx, toLight.deps).handleSystemActions('toggleTheme', {}) as Result
+    assert.deepEqual(rLight, { ok: true, success: true, action: 'toggleTheme', darkMode: false })
+
+    // 写入失败（权限拒绝 / 校验不通过 / PS 报错 / 超时 / 空输出）均返回结构化失败与可读原因
+    for (const [out, expectedCode] of [
+      [psOut('ACCESS_DENIED'), 'PERMISSION_DENIED'],
+      [psOut('VERIFY_FAILED'), 'VERIFY_FAILED'],
+      [psOut(''), 'TOGGLE_FAILED'],
+      [psFail(1, '注册表写锁'), 'TOGGLE_FAILED'],
+      [psFail(124), 'TOGGLE_TIMEOUT']
+    ] as const) {
+      const failed = await new SystemRegistryHostPluginHandler(ctx, fakeSystem({}, [out]).deps).handleSystemActions('toggleDarkMode', {}) as Result
+      assert.equal(failed.ok, false)
+      assert.equal(failed.success, false)
+      assert.equal(failed.errorCode, expectedCode)
+      assert.ok(typeof failed.error === 'string' && failed.error.length > 0)
+    }
+  })
+
+  await asPlatform('darwin', async () => {
+    const res = await new SystemRegistryHostPluginHandler(ctx, fakeSystem({}).deps).handleSystemActions('toggleDarkMode', {}) as Result
+    assert.equal(res.ok, false)
+    assert.equal(res.errorCode, 'PLATFORM_NOT_SUPPORTED')
+  })
+})
+
+test('SystemActionsPlugin.toggleHiddenFiles 与 toggleFileExtensions：调用 SHChangeNotify + Shell.Application 刷新并返回 refreshed，写入失败必报原因', async () => {
+  await asWindows(async () => {
+    const hiddenOk = fakeSystem({}, [psOut('OK:1:1')])
+    const rHidden = await new SystemRegistryHostPluginHandler(ctx, hiddenOk.deps).handleSystemActions('toggleHiddenFiles', {}) as Result
+    assert.deepEqual(rHidden, { ok: true, success: true, action: 'toggleHiddenFiles', showHiddenFiles: true, refreshed: true })
+    assert.match(hiddenOk.scripts[0]!, /SetValue\('Hidden'/)
+    assert.match(hiddenOk.scripts[0]!, /SHChangeNotify\(0x08000000,\s*0x0000/)
+    assert.match(hiddenOk.scripts[0]!, /New-Object -ComObject Shell\.Application/)
+    assert.match(hiddenOk.scripts[0]!, /\$win\.Refresh\(\)/)
+
+    // 刷新失败不影响切换成功，但如实返回 refreshed: false
+    const hiddenNoRefresh = fakeSystem({}, [psOut('OK:0:0')])
+    const rHiddenNoRefresh = await new SystemRegistryHostPluginHandler(ctx, hiddenNoRefresh.deps).handleSystemActions('toggleHiddenFiles', {}) as Result
+    assert.deepEqual(rHiddenNoRefresh, { ok: true, success: true, action: 'toggleHiddenFiles', showHiddenFiles: false, refreshed: false })
+
+    const extOk = fakeSystem({}, [psOut('OK:1:1')])
+    const rExt = await new SystemRegistryHostPluginHandler(ctx, extOk.deps).handleSystemActions('toggleFileExtensions', {}) as Result
+    assert.deepEqual(rExt, { ok: true, success: true, action: 'toggleFileExtensions', showExtensions: true, refreshed: true })
+    assert.match(extOk.scripts[0]!, /SetValue\('HideFileExt'/)
+    assert.match(extOk.scripts[0]!, /SHChangeNotify\(0x08000000,\s*0x0000/)
+
+    const extNoRefresh = fakeSystem({}, [psOut('OK:0:0')])
+    const rExtNoRefresh = await new SystemRegistryHostPluginHandler(ctx, extNoRefresh.deps).handleSystemActions('toggleFileExtensions', {}) as Result
+    assert.deepEqual(rExtNoRefresh, { ok: true, success: true, action: 'toggleFileExtensions', showExtensions: false, refreshed: false })
+
+    // 写入失败均返回 errorCode 与非空 error
+    for (const action of ['toggleHiddenFiles', 'toggleFileExtensions'] as const) {
+      for (const [out, expectedCode] of [
+        [psOut('ACCESS_DENIED'), 'PERMISSION_DENIED'],
+        [psOut('VERIFY_FAILED'), 'VERIFY_FAILED'],
+        [psOut('UNEXPECTED'), 'TOGGLE_FAILED'],
+        [psFail(1, '写入受阻'), 'TOGGLE_FAILED'],
+        [psFail(124), 'TOGGLE_TIMEOUT']
+      ] as const) {
+        const failed = await new SystemRegistryHostPluginHandler(ctx, fakeSystem({}, [out]).deps).handleSystemActions(action, {}) as Result
+        assert.equal(failed.ok, false)
+        assert.equal(failed.success, false)
+        assert.equal(failed.errorCode, expectedCode)
+        assert.ok(typeof failed.error === 'string' && failed.error.length > 0)
+      }
+    }
+  })
+
+  await asPlatform('darwin', async () => {
+    for (const action of ['toggleHiddenFiles', 'toggleFileExtensions'] as const) {
+      const res = await new SystemRegistryHostPluginHandler(ctx, fakeSystem({}).deps).handleSystemActions(action, {}) as Result
+      assert.equal(res.ok, false)
+      assert.equal(res.errorCode, 'PLATFORM_NOT_SUPPORTED')
+    }
+  })
+})

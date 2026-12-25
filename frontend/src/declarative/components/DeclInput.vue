@@ -121,7 +121,7 @@ function onInput(e) {
 }
 
 .decl-input:focus {
-  border-color: var(--rc-accent);
+  border-color: transparent;
   box-shadow: var(--rc-focus-ring);
 }
 
@@ -144,7 +144,7 @@ function onInput(e) {
 }
 
 .decl-input.is-error:focus {
-  box-shadow: 0 0 0 2px var(--rc-error-subtle);
+  box-shadow: 0 0 0 1px var(--rc-error);
 }
 
 .decl-input-trailing {

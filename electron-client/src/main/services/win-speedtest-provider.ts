@@ -5,7 +5,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { execFile } from 'node:child_process'
+import { runCommand as runDecodedCommand } from './host-plugins/shared-utils.js'
 import {
   parseProbeTarget,
   type NetworkBandwidth,
@@ -71,27 +71,16 @@ async function runWinNetworkCmd(
   timeoutMs = 5_000
 ): Promise<string> {
   signal.throwIfAborted()
-  return new Promise<string>((resolve, reject) => {
-    // 由 execFile 回调统一收口，避免与 child.once('close') 产生竞态
-    execFile(
-      file,
-      args,
-      { encoding: 'utf8', timeout: timeoutMs, signal, windowsHide: true, maxBuffer: 1024 * 1024 },
-      (error, stdout, stderr) => {
-        if (signal.aborted) {
-          reject(signal.reason ?? new Error('Network command aborted'))
-          return
-        }
-        const output = stdout ?? ''
-        if (error) {
-          const detail = (stderr || output).trim().slice(0, 600)
-          reject(new Error(detail ? `${error.message}: ${detail}` : error.message))
-          return
-        }
-        resolve(output)
-      }
-    )
-  })
+  const res = await runDecodedCommand(file, args, timeoutMs, signal)
+  if (signal.aborted) {
+    throw signal.reason ?? new Error('Network command aborted')
+  }
+  if (res.exitCode !== 0) {
+    const detail = (res.stderr || res.stdout).trim().slice(0, 600)
+    const base = `Command failed (exit code ${res.exitCode}): ${path.basename(file)}`
+    throw new Error(detail ? `${base}: ${detail}` : base)
+  }
+  return res.stdout
 }
 
 /** 解析 Windows `route print 0.0.0.0` 输出获取默认网关与本地接口 IP */

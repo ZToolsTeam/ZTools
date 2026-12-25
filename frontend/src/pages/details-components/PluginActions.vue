@@ -127,17 +127,15 @@ const onMoreSelect = (key) => {
       {{ t('common.open') }}
     </RcButton>
 
-    <!-- 已安装且有更新：更新 -->
-    <RcButton
-      v-else-if="isInstalled && hasUpdate"
-      variant="primary"
-      size="md"
-      :icon="ArrowUpIcon"
-      :loading="downloading"
-      @click="$emit('update')"
-    >
-      {{ downloading ? progressText(t('common.update')) : t('common.update') }}
-    </RcButton>
+    <!-- 已安装且有更新：更新为主，不想更新时也能直接打开；更新会替换插件文件，进行中不让打开 -->
+    <template v-else-if="isInstalled && hasUpdate">
+      <RcButton variant="primary" size="md" :icon="ArrowUpIcon" :loading="downloading" @click="$emit('update')">
+        {{ downloading ? progressText(t('common.update')) : t('common.update') }}
+      </RcButton>
+      <RcButton variant="secondary" size="md" :icon="CirclePlayIcon" :disabled="downloading" @click="$emit('open')">
+        {{ t('common.open') }}
+      </RcButton>
+    </template>
 
     <!-- 未安装且安装失败：展示重试及原因提示 -->
     <a-tooltip v-else-if="!isInstalled && installFailed && !downloading" :title="installError || t('market.card.installFailedRetry')">
@@ -195,9 +193,9 @@ const onMoreSelect = (key) => {
   color: var(--rc-text-muted);
 }
 
-/* 只有图标的按钮：正方形 */
+/* 只有图标的按钮：正方形，边长与 md 按钮的 32px 高度一致 */
 .icon-only {
-  width: 36px;
+  width: 32px;
   padding: 0;
 }
 </style>

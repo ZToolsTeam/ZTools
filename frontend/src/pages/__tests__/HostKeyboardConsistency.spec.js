@@ -288,15 +288,17 @@ describe('宿主工作台与悬浮条键盘方向键视觉一致性端到端集�
     expect(delEv.defaultPrevented).toBe(false)
     expect(uninstallSpy).not.toHaveBeenCalled()
 
-    // 先按 Escape 收起非空词展开的下拉候选（或清空后按 ArrowDown），验证两种路径均可顺畅移交网格
+    // 有字时第一次 Escape 只清空并留住焦点，第二次才移交网格；没有字时按 ArrowDown 也能移交
+    pressKey(searchInput, 'Escape')
+    await nextTick()
+    expect(searchText.value).toBe('')
+    expect(uiStore.isSearchInputActive).toBe(true)
     pressKey(searchInput, 'Escape')
     await nextTick()
     expect(uiStore.isGridFocused).toBe(true)
     expect(uiStore.isSearchInputActive).toBe(false)
 
-    // 再次聚焦并清空搜索词（下拉未展开态），按 ArrowDown 直接将焦点移交至下方网格
-    searchText.value = ''
-    await nextTick()
+    // 再次聚焦（没有搜索词、下拉未展开），按 ArrowDown 直接将焦点移交至下方网格
     searchInput.focus()
     await nextTick()
     pressKey(searchInput, 'ArrowDown')

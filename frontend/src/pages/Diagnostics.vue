@@ -1751,6 +1751,7 @@ onBeforeUnmount(() => {
 
 .diag-log-line:hover {
   background: var(--rc-surface-hover);
+  --rc-text-faint: var(--rc-text-muted);
 }
 
 .diag-log-dot {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { ensureDist, needsBuild, findTsc } from '../scripts/ensure-dist.mjs'
+import { ensureDist, findStaleDistFiles, needsBuild, findTsc } from '../scripts/ensure-dist.mjs'
 
 function fixture({ withDist = false, withTsc = true } = {}) {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-ensure-dist-'))
@@ -95,6 +95,34 @@ test('[破坏性] 编译失败与「成功但无产物」都明确报错', () =>
       () => ensureDist({ root: f.root, repo: f.repo, run: empty.run, log: () => {} }),
       /dist\/index\.js is missing/
     )
+  } finally { f.cleanup() }
+})
+
+test('dist 含无源码对应的残留产物时触发重建并清空旧产物', () => {
+  const f = fixture({ withDist: true })
+  try {
+    const staleFile = path.join(f.root, 'dist', 'examples', 'legacy.js')
+    fs.mkdirSync(path.dirname(staleFile), { recursive: true })
+    fs.writeFileSync(staleFile, 'export const old = 1\n')
+    assert.deepEqual(findStaleDistFiles(f.root), ['examples/legacy.js'])
+    const decision = needsBuild(f.root)
+    assert.equal(decision.build, true)
+    assert.equal(decision.reason, 'dist contains stale files without matching source')
+    const tsc = fakeTsc(f.root)
+    const result = ensureDist({ root: f.root, repo: f.repo, run: tsc.run, log: () => {} })
+    assert.equal(result.built, true)
+    assert.equal(fs.existsSync(staleFile), false, '重建前必须清空旧 dist 残留')
+    assert.equal(needsBuild(f.root).build, false)
+  } finally { f.cleanup() }
+})
+
+test('force 模式即使 dist 最新也会清空并强制重建', () => {
+  const f = fixture({ withDist: true })
+  try {
+    const tsc = fakeTsc(f.root)
+    const result = ensureDist({ root: f.root, repo: f.repo, run: tsc.run, log: () => {}, force: true })
+    assert.equal(result.built, true)
+    assert.equal(tsc.calls.length, 1)
   } finally { f.cleanup() }
 })
 

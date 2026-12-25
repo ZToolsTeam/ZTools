@@ -1,6 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount } from '@vue/test-utils'
-import { nextTick } from 'vue'
+import { h, nextTick, reactive } from 'vue'
 import ActionPanelModal from '../components/ActionPanelModal.vue'
 import { setI18nLocale } from '@/i18n'
 
@@ -394,6 +394,188 @@ describe('ActionPanelModal 动作面板', () => {
       expect(shiftTabEv.defaultPrevented).toBe(true)
       expect(panel.element.contains(document.activeElement)).toBe(true)
       wrapper.unmount()
+    })
+  })
+
+  describe('取消后焦点回到打开前的位置', () => {
+    let host
+    let state
+
+    /** 宿主：一个输入框加面板。keepAlive 为 true 时只切 visible（插件视图、市场页），否则用 v-if 卸载（悬浮条） */
+    async function mountHost({ keepAlive = false, onTrigger } = {}) {
+      state = reactive({ open: false, anchor: null, hasOrigin: true })
+      host = mount({
+        render: () => h('div', { id: 'shell', tabindex: -1 }, [
+          state.hasOrigin ? h('input', { id: 'origin' }) : null,
+          h('input', { id: 'elsewhere' }),
+          h('button', { id: 'opener', onClick: () => { state.open = true } }, '动作'),
+          state.open || keepAlive
+            ? h(ActionPanelModal, {
+              visible: state.open,
+              actions: fileActions(),
+              anchor: state.anchor,
+              onClose: () => { state.open = false },
+              onTrigger
+            })
+            : null
+        ])
+      }, { attachTo: document.body })
+      byId('origin').focus()
+      await open()
+    }
+    const byId = (id) => document.getElementById(id)
+    const panelInput = () => document.querySelector('.action-panel-input')
+    const flush = async () => { await nextTick(); await nextTick() }
+    async function open() {
+      state.open = true
+      await flush()
+      expect(document.activeElement).toBe(panelInput())
+    }
+    const press = async (init) => {
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }))
+      await flush()
+    }
+
+    afterEach(() => host?.unmount())
+
+    describe.each([['面板随关闭卸载', false], ['面板常驻只切换显示', true]])('%s', (_name, keepAlive) => {
+      it('按 Esc、再按一次 Ctrl+K、点遮罩关闭，都回到原来的输入框', async () => {
+        await mountHost({ keepAlive })
+        await press({ key: 'Escape' })
+        expect(state.open).toBe(false)
+        expect(document.activeElement).toBe(byId('origin'))
+
+        await open()
+        await press({ key: 'k', code: 'KeyK', ctrlKey: true })
+        expect(state.open).toBe(false)
+        expect(document.activeElement).toBe(byId('origin'))
+
+        await open()
+        // 真实浏览器里点遮罩会先把焦点交给包着它的可聚焦容器
+        byId('shell').focus()
+        document.querySelector('.action-panel-scrim').click()
+        await flush()
+        expect(state.open).toBe(false)
+        expect(document.activeElement).toBe(byId('origin'))
+      })
+
+      it('在遮罩上按下鼠标时焦点留在面板里：先丢到 body 的话，输入框认不出焦点是从面板还回来的，会当成重新搜索弹出下拉', async () => {
+        await mountHost({ keepAlive })
+        const mouseDown = (el) => {
+          const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+          el.dispatchEvent(event)
+          return event.defaultPrevented
+        }
+        expect(mouseDown(document.querySelector('.action-panel-scrim'))).toBe(true)
+        // 面板里照常：点搜索框要能移动光标
+        expect(mouseDown(panelInput())).toBe(false)
+
+        const from = []
+        byId('origin').addEventListener('focus', (event) => from.push(event.relatedTarget))
+        const input = panelInput()
+        document.querySelector('.action-panel-scrim').click()
+        await flush()
+        expect(from).toEqual([input])
+      })
+
+      it('执行动作后不归还：动作把焦点交给了别处就留在别处，没交给谁则由宿主处理', async () => {
+        const onTrigger = vi.fn(() => byId('elsewhere').focus())
+        await mountHost({ keepAlive, onTrigger })
+        await press({ key: 'Enter' })
+        expect(onTrigger).toHaveBeenCalledOnce()
+        expect(state.open).toBe(false)
+        expect(document.activeElement).toBe(byId('elsewhere'))
+
+        onTrigger.mockImplementation(() => {})
+        byId('origin').focus()
+        await open()
+        await press({ key: 'Enter' })
+        expect(document.activeElement).toBe(document.body)
+      })
+
+      it('[异常] 原来的输入框在面板打开期间被移除：不报错，焦点留给宿主处理', async () => {
+        await mountHost({ keepAlive })
+        state.hasOrigin = false
+        await flush()
+        await press({ key: 'Escape' })
+        expect(state.open).toBe(false)
+        expect(document.activeElement).toBe(document.body)
+      })
+
+      it('[时序] 关闭途中又被打开、关闭后立刻再开，最后取消仍回到最初的输入框', async () => {
+        await mountHost({ keepAlive })
+        state.open = false
+        state.open = true
+        await flush()
+        expect(document.querySelector('.action-panel')).not.toBeNull()
+        await press({ key: 'Escape' })
+        expect(document.activeElement).toBe(byId('origin'))
+
+        state.open = true
+        await nextTick()
+        state.open = false
+        await nextTick()
+        state.open = true
+        await flush()
+        expect(document.activeElement).toBe(panelInput())
+        await press({ key: 'Escape' })
+        expect(document.activeElement).toBe(byId('origin'))
+      })
+    })
+
+    it('面板关闭前焦点已被移到面板外的输入框，不抢回来', async () => {
+      await mountHost({ keepAlive: true })
+      byId('elsewhere').focus()
+      state.open = false
+      await flush()
+      expect(document.activeElement).toBe(byId('elsewhere'))
+    })
+
+    it('面板开着换锚点（在另一行上右键）时，仍记着最初的输入框', async () => {
+      await mountHost({ keepAlive: true })
+      state.anchor = { x: 10, y: 10 }
+      await flush()
+      state.anchor = { x: 40, y: 40 }
+      await flush()
+      await press({ key: 'Escape' })
+      expect(document.activeElement).toBe(byId('origin'))
+    })
+
+    it('鼠标点按钮打开的不把焦点还给按钮；键盘操作按钮打开的要还', async () => {
+      await mountHost()
+      await press({ key: 'Escape' })
+      const opener = byId('opener')
+      const focusVisible = vi.spyOn(opener, 'matches').mockReturnValue(false)
+      opener.focus()
+      opener.click()
+      await flush()
+      expect(document.activeElement).toBe(panelInput())
+      await press({ key: 'Escape' })
+      expect(document.activeElement).toBe(document.body)
+
+      focusVisible.mockReturnValue(true)
+      opener.focus()
+      opener.click()
+      await flush()
+      await press({ key: 'Escape' })
+      expect(document.activeElement).toBe(opener)
+
+      // 浏览器不认识这个选择器时宁可归还，不能让焦点丢失
+      focusVisible.mockImplementation(() => { throw new SyntaxError('unknown pseudo-class') })
+      opener.click()
+      await flush()
+      await press({ key: 'Escape' })
+      expect(document.activeElement).toBe(opener)
+    })
+
+    it('打开前没有任何元素聚焦时，关闭不报错也不乱抢焦点', async () => {
+      await mountHost()
+      await press({ key: 'Escape' })
+      byId('origin').blur()
+      state.open = true
+      await flush()
+      await press({ key: 'Escape' })
+      expect(document.activeElement).toBe(document.body)
     })
   })
 })

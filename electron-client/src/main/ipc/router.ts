@@ -44,7 +44,7 @@ import type { FormulaOcrRequest } from '../../contracts/formula-ocr.js'
 import type { ScreenRectangle } from '../services/screen-service.js'
 import { ScreenRecorderService } from '../services/screen-recorder-service.js'
 import { DesktopWindowPicker } from '../platform/window-picker.js'
-import { resolveHostSystemCommands } from '../services/host-plugins/shared-utils.js'
+import { resolveHostSystemCommands, runCommand as runDecodedCommand } from '../services/host-plugins/shared-utils.js'
 import { MacRegionSelection } from '../platform/macos/region-selection.js'
 import { CrossPlatformScreenColorPicker } from '../platform/screen-color-picker.js'
 import { InteractiveScreenCapture, type AnnotationToolId } from '../platform/screen-capture-overlay.js'
@@ -319,6 +319,7 @@ import { RuntimeCapabilityPromptService } from '../services/runtime-capability-p
 import { RuntimeCapabilityRequestCancellationService } from '../services/runtime-capability-request-cancellation-service.js'
 import { LoginItemConfigService } from '../services/login-item-config-service.js'
 import type { MacosLoginItemAdapter } from '../platform/macos/login-item.js'
+import { createWindowsLoginItemAdapter, type WindowsLoginItemAdapter } from '../platform/windows/login-item.js'
 import { SystemService } from '../services/system-service.js'
 import { RecycleBinService } from '../services/recycle-bin-service.js'
 import {
@@ -848,6 +849,10 @@ export interface IpcRouterOptions {
     pluginRoot: string
   }
   toggleMainWindow(): void
+  /** 通过 SuperPanelController 单一安全咽喉打开栏 1 自定义快捷项 */
+  openPinnedCustom?: (pinKey: string) => Promise<void>
+  /** 按 pinKey 解析栏 1 自定义快捷项展示名称，用于快捷键冲突提示回显 */
+  resolvePinnedCustomLabel?: (pinKey: string) => string | null
   /** 悬浮条窗口控制器适配：供全屏取色/框选/OCR 按帧同步状态机隐窗与恢复 */
   launcherWindow?: OverlayLauncherWindowAdapter
   forwardHotkeyToRecorder?(accelerator: string): Promise<boolean> | boolean
@@ -860,6 +865,7 @@ export interface IpcRouterOptions {
   pathSemanticsAdapter?: PathSemanticsAdapter
   runtimeCapabilityProviders?: RuntimeCapabilityProviders
   loginItems?: MacosLoginItemAdapter
+  windowsLoginItems?: WindowsLoginItemAdapter
   reloadMainWindow?: () => Promise<void>
   pluginState?: PluginStateService
   onDarkModeChanged?: (enabled: boolean) => void
@@ -1443,6 +1449,11 @@ export class IpcRouter {
     return this.#triggers.isRecorderCaptureActive()
   }
 
+  unregisterTriggersByPinKey(pinKey: string): Promise<{ removedIds: string[] }> {
+    if (this.#stopping) return Promise.resolve({ removedIds: [] })
+    return this.#triggers.unregisterByPinKey(pinKey)
+  }
+
   static async create(
     registry: WindowRegistry,
     services: CoreServices,
@@ -1472,10 +1483,10 @@ export class IpcRouter {
       try {
         const loginItems = options.loginItems
         await initializeDefaultAutostart(services.dataRoot, services.config, {
-          getEnabled: () => loginItems ? loginItems.get().openAtLogin : router.#autostart.get().enabled,
-          setEnabled: (enabled) => {
+          getEnabled: async () => loginItems ? loginItems.get().openAtLogin : (await router.#autostart.get()).enabled,
+          setEnabled: async (enabled) => {
             if (loginItems) loginItems.setEnabled(enabled)
-            else router.#autostart.set(enabled)
+            else await router.#autostart.set(enabled)
           }
         })
       } catch (error) {
@@ -2012,6 +2023,8 @@ export class IpcRouter {
         ...(mousePort ? { mouse: mousePort } : {}),
         ...(options.initialWakeHotkey !== undefined ? { initialWakeHotkey: options.initialWakeHotkey } : {}),
         toggleMainWindow: options.toggleMainWindow,
+        ...(options.openPinnedCustom ? { openPinnedCustom: options.openPinnedCustom } : {}),
+        ...(options.resolvePinnedCustomLabel ? { resolvePinnedCustomLabel: options.resolvePinnedCustomLabel } : {}),
         ...(options.forwardHotkeyToRecorder ? { forwardHotkeyToRecorder: options.forwardHotkeyToRecorder } : {})
       }),
       (triggers) => triggers.stop()
@@ -2448,18 +2461,13 @@ export class IpcRouter {
     const config = new LoginItemConfigService(services.config, options.loginItems)
     this.#autostart = new AutostartService({
       executablePath: mainApp.getPath('exe'),
-      adapter: {
-        getLoginItemSettings: (settings) => app.getLoginItemSettings({
-          path: settings.path,
-          args: [...settings.args]
-        }),
-        setLoginItemSettings: (settings) => app.setLoginItemSettings({
-          openAtLogin: settings.openAtLogin,
-          openAsHidden: settings.openAsHidden,
-          path: settings.path,
-          args: [...settings.args]
-        })
-      }
+      platform: process.platform,
+      isPackaged: mainApp.isPackaged,
+      windowsLoginItems: options.windowsLoginItems ?? createWindowsLoginItemAdapter({
+        executablePath: mainApp.getPath('exe'),
+        platform: process.platform,
+        isPackaged: mainApp.isPackaged
+      })
     })
     const autostart = this.#autostart
     const capabilityAuthorization = this.#capabilityAuthorization
@@ -2534,6 +2542,15 @@ export class IpcRouter {
       },
       async config_get(params) {
         const input = params as ConfigGetParams
+        if (
+          process.platform === 'win32' &&
+          mainApp.isPackaged &&
+          input.file === 'user_settings.json' &&
+          input.path === 'system.autostartStatus'
+        ) {
+          const state = await autostart.get()
+          return { success: true, value: state.status }
+        }
         const value = await config.get(input.file, input.path, input.default)
         return { success: true, value }
       },
@@ -2963,7 +2980,25 @@ export class IpcRouter {
         return autostart.get()
       },
       async system_set_autostart(params) {
-        return autostart.set((params as SystemAutostartParams).enabled)
+        const requested = (params as SystemAutostartParams).enabled
+        const previous = await autostart.get()
+        const applied = await autostart.set(requested)
+        try {
+          await services.config.set('user_settings.json', 'system.autostart', String(applied.enabled), true)
+        } catch (configError) {
+          if (previous.enabled !== applied.enabled) {
+            try {
+              await autostart.set(previous.enabled)
+            } catch {
+              throw new ZToolsError(
+                errorCodes.fileWriteOutcomeUnknown,
+                'Windows autostart state is inconsistent with user_settings.json: config write failed and OS rollback could not be confirmed'
+              )
+            }
+          }
+          throw configError
+        }
+        return applied
       },
       async system_get_path(params, caller) {
         const input = params as SystemPathParams
@@ -3115,13 +3150,20 @@ export class IpcRouter {
       async system_cancel_shutdown(_params, caller) {
         await requirePluginPermission(caller, 'system', plugins)
         if (process.platform === 'win32') {
-          try {
-            await execFileAsync('shutdown.exe', ['/a'], { windowsHide: true })
-            return { success: true, ok: true }
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err)
-            throw new ZToolsError(errorCodes.internalError, t('system.error.cancelShutdownFailed', { detail }))
+          const shutdownExe = path.win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'shutdown.exe')
+          const res = await runDecodedCommand(shutdownExe, ['/a'], 10_000)
+          if (res.exitCode === 0) {
+            return { success: true, ok: true, noPendingShutdown: false }
           }
+          const detail = res.stderr || res.stdout
+          // Windows shutdown.exe /a 在当前无待执行关机计划时固定返回 1116（ERROR_NO_SHUTDOWN_IN_PROGRESS）
+          if (res.exitCode === 1116 || /\(\s*1116\s*\)/.test(detail)) {
+            return { success: true, ok: true, noPendingShutdown: true }
+          }
+          throw new ZToolsError(
+            errorCodes.internalError,
+            t('system.error.cancelShutdownFailed', { detail: detail || `exit code ${res.exitCode}` })
+          )
         }
         throw new ZToolsError(errorCodes.notSupported, t('system.error.cancelShutdownUnsupported'))
       },
@@ -3163,7 +3205,10 @@ export class IpcRouter {
         return system.setPreventSleep(params as SystemPreventSleepParams, caller)
       },
       async system_power_session(params, caller) {
-        return system.managePowerSession(params as SystemPowerSessionParams, caller)
+        const input = params as SystemPowerSessionParams
+        // 全局共享的防止熄屏会影响所有调用方，必须由声明了 system 权限的插件发起
+        if (input.scope === 'global') await requirePluginPermission(caller, 'system', plugins)
+        return system.managePowerSession(input, caller)
       },
       async system_power_schedule(params, caller) {
         await requirePluginPermission(caller, 'system', plugins)
@@ -5061,7 +5106,9 @@ export class IpcRouter {
         const input = params as { word: string }
         return services.dictionary.speakWord(input?.word)
       },
-      async system_execute_action(params) {
+      async system_execute_action(params, caller) {
+        // 插件代码（含失效会话与未归属的插件窗口）调用系统动作必须声明 system 权限；宿主自身不受影响
+        if (!isHostCaller(caller)) await requirePluginPermission(caller, 'system', plugins)
         const input = (params || {}) as { actionKey?: string; action?: string; params?: Record<string, unknown> } & Record<string, unknown>
         const key = input?.actionKey ?? input?.action ?? ''
         return system.executeSystemAction(key, input?.params ?? input)

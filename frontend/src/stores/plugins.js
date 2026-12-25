@@ -461,6 +461,7 @@ export const usePluginsStore = defineStore('plugins', {
     installedPlugins: [], // 已安装插件的完整信息列表
     installedListLoaded: false, // 宿主安装列表和内置插件可见性均已读到，才允许同步完整快照
     _installedRequestId: 0,
+    _installedRequest: null, // 最近一次发起的安装列表读取
     _installedRevision: 0,
     hiddenBundledSet: new Set(), // 在主页和搜索中隐藏的内置插件 ID（小写）
     _hiddenBundledLoaded: false, // 是否已从本地配置加载过 hiddenBundledSet
@@ -493,9 +494,13 @@ export const usePluginsStore = defineStore('plugins', {
     categoryCounts: null,
     // 市场全量目录版本号（浅信号，避免将大数组放入深度响应式 Proxy）
     catalogRevision: 0,
+    // 目录没有加载成功，当前只有随包内置插件（断网且没有本地快照）；加载途中不置位
+    catalogUnavailable: false,
     // 初始化状态（防重入）
     _initPromise: null,
     _catalogWarmPromise: null,
+    // 进行中的后台目录刷新；必须在这里声明：临时挂在 store 上的 null 会让 storeToRefs 抛错，用到它的设置页整页打不开
+    _staleCatalogRefresh: null,
     // 插件列表内存缓存
     _listCache: {},           // { [cacheKey]: { data, timestamp } }
     _listCacheTTL: 2 * 60 * 1000  // 2分钟 TTL
@@ -667,37 +672,18 @@ export const usePluginsStore = defineStore('plugins', {
      */
     async _doInit() {
       try {
-        // 从本地获取收藏和最近使用（始终使用本地存储）
+        // 从本地获取收藏和最近使用（始终使用本地存储）；四项互不依赖，一起读取
         if (window.ztools && window.ztools.config) {
-          let favStr = await window.ztools.config.get(
-            'favorite_plugins',
-            '',
-            'user_settings.json'
-          )
-          if (!favStr || favStr === '[]') {
-            favStr = await window.ztools.config.get(
-              'plugins.favorites',
-              '[]',
-              'user_settings.json'
-            )
-          }
-          const favAtStr = await window.ztools.config.get(
-            'plugins.favorites_at',
-            '{}',
-            'user_settings.json'
-          )
-
-          const recStr = await window.ztools.config.get(
-            'plugins.recents',
-            '[]',
-            'user_settings.json'
-          )
-
-          const recAtStr = await window.ztools.config.get(
-            'plugins.recents_at',
-            '{}',
-            'user_settings.json'
-          )
+          const readSetting = async (key, fallback) =>
+            window.ztools.config.get(key, fallback, 'user_settings.json')
+          const [favStr, favAtStr, recStr, recAtStr] = await Promise.all([
+            readSetting('favorite_plugins', '').then((value) =>
+              !value || value === '[]' ? readSetting('plugins.favorites', '[]') : value
+            ),
+            readSetting('plugins.favorites_at', '{}'),
+            readSetting('plugins.recents', '[]'),
+            readSetting('plugins.recents_at', '{}')
+          ])
 
           const parsedFavorites = parseConfigList(favStr)
           const parsedRecents = parseConfigList(recStr)
@@ -888,6 +874,63 @@ export const usePluginsStore = defineStore('plugins', {
       return Boolean(this._catalogManager?.hasFreshCatalog?.())
     },
 
+    /** 内存目录能否直接展示（可能已过期，过期由后台刷新补上） */
+    hasDisplayableCatalog() {
+      return Boolean(this._catalogManager?.hasDisplayableCatalog?.())
+    },
+
+    /** 从内存目录取单个插件，没有就返回 null；只读内存，不触发请求 */
+    getCatalogEntry(pluginId) {
+      if (!this.hasDisplayableCatalog()) return null
+      return this._catalogManager.getById(normalizePluginId(pluginId))
+    },
+
+    /** 内存里还没有目录时读取本地快照；只读本机磁盘，不等待也不触发远程同步 */
+    async ensureLocalCatalog() {
+      await this._ensureHostDevBuildChecked()
+      const { catalog } = await this._getCatalogManager().ensureLocalSnapshotLoaded()
+      this._syncCatalogDerivedState(catalog)
+    },
+
+    /**
+     * 目录过期时后台刷新。多个页面同时触发只同步一次；失败保留现有目录、只记日志，
+     * 由下一次查询在冷却期过后再触发，这里不自行重试。
+     * @returns {Promise<void>} 不会拒绝，需要等结果的调用方可以直接 await
+     */
+    _refreshStaleCatalog(manager) {
+      if (this._staleCatalogRefresh) return this._staleCatalogRefresh
+      if (typeof manager?.refreshInBackground !== 'function' || manager.hasFreshCatalog()) {
+        return Promise.resolve()
+      }
+      this._staleCatalogRefresh = (async () => {
+        try {
+          await manager.refreshInBackground()
+          this._syncCatalogDerivedState(manager._catalog)
+        } catch (err) {
+          console.warn('[plugins] 后台刷新市场目录失败，继续使用现有目录:', formatLogArg(err))
+        } finally {
+          this._staleCatalogRefresh = null
+        }
+      })()
+      return this._staleCatalogRefresh
+    },
+
+    /**
+     * 用户手动重试加载目录：跳过失败后的冷却时间，立即重新拉取。
+     * @returns {Promise<boolean>} 是否拿到了市场目录；失败时 catalogUnavailable 保持为 true，不抛出
+     */
+    async retryCatalog() {
+      try {
+        await this._ensureHostDevBuildChecked()
+        const { catalog } = await this._getCatalogManager().ensureCatalog(true)
+        this._syncCatalogDerivedState(catalog)
+      } catch (err) {
+        console.warn('[plugins] 重新加载市场目录失败:', formatLogArg(err))
+        return false
+      }
+      return !this.catalogUnavailable
+    },
+
     /** 读取当前已缓存的完整市场目录（供搜索内核只读消费） */
     getCatalogItems() {
       return Array.isArray(this._catalogManager?._catalog) ? this._catalogManager._catalog : []
@@ -914,10 +957,7 @@ export const usePluginsStore = defineStore('plugins', {
               this._syncCatalogDerivedState(snap.catalog)
             }
           }
-          if (!manager.hasFreshCatalog()) {
-            const { catalog } = await manager.ensureCatalog(false)
-            this._syncCatalogDerivedState(catalog)
-          }
+          await this._refreshStaleCatalog(manager)
         } catch (err) {
           console.warn('[plugins] 预热市场目录失败:', err)
         } finally {
@@ -935,6 +975,8 @@ export const usePluginsStore = defineStore('plugins', {
      */
     _syncCatalogDerivedState(catalog) {
       if (!Array.isArray(catalog)) return
+      // 取决于目录来源而不是内容，内容没变时也要更新，放在下面的提前返回之前
+      this.catalogUnavailable = Boolean(this._catalogManager?.isCatalogUnavailable?.())
       const rawThis = toRaw(this)
       const rawCatalog = toRaw(catalog)
       const installedRef = toRaw(this.installedPlugins)
@@ -950,7 +992,9 @@ export const usePluginsStore = defineStore('plugins', {
         return
       }
       this._applyRevocations(catalog)
-      this._updateCategoryCounts(catalog)
+      // 手里只有随包内置清单（刚预热，或同步失败）时不知道市场里有什么，按它统计会把大部分分类当成空分类藏起来
+      const isBuiltinOnly = this.catalogUnavailable || this._catalogManager?.isBuiltinPreload?.()
+      if (!isBuiltinOnly) this._updateCategoryCounts(catalog)
       this._patchInstalledFromCatalog(catalog)
       if (catalogRefChanged) {
         this.catalogRevision += 1
@@ -1049,6 +1093,7 @@ export const usePluginsStore = defineStore('plugins', {
       const result = await manager.query(queryParams)
       // 下架状态、分类计数与已安装元数据补齐来自完整目录，与当前分页、搜索和分类无关，按引用+修订号幂等执行。
       this._syncCatalogDerivedState(manager._catalog)
+      void this._refreshStaleCatalog(manager)
 
       return result
     },
@@ -1076,6 +1121,7 @@ export const usePluginsStore = defineStore('plugins', {
         overviewOptions
       )
       this._syncCatalogDerivedState(manager._catalog)
+      void this._refreshStaleCatalog(manager)
       return result
     },
 
@@ -1166,8 +1212,8 @@ export const usePluginsStore = defineStore('plugins', {
     },
 
     /**
-     * 加载推荐插件（从后端 API 获取，按下载量排序）
-     * @param {number} limit - 获取数量，默认 8
+     * 加载推荐插件（按下载量排序）。首页不推荐已安装的插件，多取已安装的数量作为候选，去掉后仍够 limit 个
+     * @param {number} limit - 展示数量，默认 8
      */
     async loadRecommendedPlugins(limit = 8) {
       this.recommendedLoading = true
@@ -1177,7 +1223,7 @@ export const usePluginsStore = defineStore('plugins', {
         const { list } = await this.loadWithCache({
           sort: 'downloads',
           direction: 'desc',
-          per_page: limit,
+          per_page: limit + this.installedSet.size,
           page: 1
         })
         this.recommendedItems = list || []
@@ -1786,7 +1832,17 @@ export const usePluginsStore = defineStore('plugins', {
       }
     },
 
-    async fetchInstalledPlugins(refreshBundledVisibility = false) {
+    /**
+     * 读取本机已安装插件列表。同时发起多次时只采用最后一次的结果，先发起的也等它完成再返回；
+     * 否则先发起的页面会拿着还没读到的空列表，当成一个都没装
+     */
+    fetchInstalledPlugins(refreshBundledVisibility = false) {
+      const request = this._loadInstalledPlugins(refreshBundledVisibility)
+      this._installedRequest = request
+      return request
+    },
+
+    async _loadInstalledPlugins(refreshBundledVisibility) {
       const requestId = ++this._installedRequestId
       const revision = this._installedRevision
       try {
@@ -1794,11 +1850,11 @@ export const usePluginsStore = defineStore('plugins', {
       } catch (err) {
         console.warn('[plugins] 读取内置插件可见性失败，本次只展示已确认的插件:', err)
       }
-      if (requestId !== this._installedRequestId) return this.installedPlugins
+      if (requestId !== this._installedRequestId) return this._installedRequest
       const canShowBundled = (id) => this._hiddenBundledLoaded && !this.isBundledHidden(id)
       try {
         const locals = await apiGetLocalPlugins()
-        if (requestId !== this._installedRequestId) return this.installedPlugins
+        if (requestId !== this._installedRequestId) return this._installedRequest
         if (revision !== this._installedRevision) return this.fetchInstalledPlugins()
         const devModeActive = (locals || []).some(
           (p) => p && (p.devLocalInstalled === true || p.devDraftAllowed === true || p.devRevokedAllowed === true)
@@ -1952,7 +2008,7 @@ export const usePluginsStore = defineStore('plugins', {
         this._patchInstalledIcons()
         return combined
       } catch (err) {
-        if (requestId !== this._installedRequestId) return this.installedPlugins
+        if (requestId !== this._installedRequestId) return this._installedRequest
         if (revision !== this._installedRevision) return this.fetchInstalledPlugins()
         console.warn('[plugins] 获取本地插件失败，回退官方内置标杆插件列表:', err)
         this.installedListLoaded = false
@@ -2289,7 +2345,8 @@ export const usePluginsStore = defineStore('plugins', {
         return { success: false, busy: true, message: t('pluginsStore.installingBusy') }
       }
 
-      // 3. 互斥加锁与重置状态
+      // 3. 互斥加锁与重置状态；同时记下发起安装时所在的页面，装完据此决定要不要自动打开
+      const startedAt = router?.currentRoute?.value?.fullPath
       const nextInstalling = new Set(this.installingSet)
       nextInstalling.add(pid)
       this.installingSet = nextInstalling
@@ -2359,8 +2416,10 @@ export const usePluginsStore = defineStore('plugins', {
         // 7. 安装完成状态同步
         this.onInstallComplete({ pluginId: pid, success: true }, true)
 
-        // 8. 默认装完直接进入内嵌声明式舞台
-        if (options.autoOpen !== false) {
+        // 8. 默认装完直接进入内嵌声明式舞台；用户已经去了别的页面，或者还有别的插件在装，就只提示安装完成，不打断他
+        const stayedOnPage = router?.currentRoute?.value?.fullPath === startedAt
+        const hasOtherInstall = [...this.installingSet].some((id) => id !== pid)
+        if (options.autoOpen !== false && stayedOnPage && !hasOtherInstall) {
           try {
             await this.openPlugin(pid)
           } catch (openErr) {

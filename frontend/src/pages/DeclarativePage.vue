@@ -125,7 +125,7 @@
         </template>
         <template v-if="loadError && !unsupportedOfficial && !hiddenPlugin && !versionIncompatible" #description>
           {{ t('declarativePage.errorNotFoundDesc', { id: targetPluginId || pluginId }) }}
-          <span class="block mt-2 font-mono text-[var(--rc-error)] break-all">{{ loadError }}</span>
+          <span class="block mt-2 font-mono text-[var(--rc-error)] break-words">{{ loadError }}</span>
         </template>
         <div class="flex items-center justify-center gap-2">
           <button
@@ -154,7 +154,7 @@
 <script setup>
 import { ArrowLeftIcon, ExternalLinkIcon, PinIcon, TriangleAlertIcon } from '@lucide/vue'
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { getActivePinia } from 'pinia'
 import { useNavStore } from '@/stores/nav'
 import { useUIStore } from '@/stores/ui'
@@ -173,6 +173,7 @@ import { fetchVersions, checkCompat } from '@/composables/useVersionCompat'
 import { formatVersionForDisplay } from '@/utils/versionDisplay'
 import { useKeymap, KEYMAP_SCOPES, isModalOpen } from '@/utils/keymap'
 import { SHELL_SHORTCUTS, matchesShellShortcut } from '@/utils/shellShortcuts'
+import { isStandalonePopoutWindow } from '@/utils/windowContext'
 import { getCachedDeclarativePlugin, loadInstalledDeclarativePlugin } from '@/utils/declarativePluginLoader'
 import DeclarativeView from '@/declarative/DeclarativeView.vue'
 import DeclEmptyState from '@/declarative/components/DeclEmptyState.vue'
@@ -659,6 +660,33 @@ watch(
   { immediate: true }
 )
 
+/** 离开插件视图前调用：表单里有没保存的输入会先问，结果为 false 表示留在原地 */
+const confirmLeaveView = () => declarativeViewRef.value?.confirmLeave?.() ?? true
+
+// 页头返回、弹出独立窗口各自先问过了；这里兜住快捷键、托盘等跳到别的页面
+onBeforeRouteLeave(confirmLeaveView)
+
+// 独立窗口开着时用快捷键打开同一插件的其他功能，或者又弹出一次，新内容都会顶掉当前视图；只改搜索词等参数不会
+const viewIdentity = ({ params, query }) => [params.pluginId, query.feature, query.handoff].join('|')
+onBeforeRouteUpdate((to, from) => viewIdentity(to) === viewIdentity(from) || confirmLeaveView())
+
+/** 独立窗口被直接关掉（关闭按钮、⌘W）：有没保存的输入时先拦下来问，同意放弃后再关 */
+function handleWindowClose(event) {
+  const leaving = confirmLeaveView()
+  if (leaving === true) return
+  event.preventDefault()
+  Promise.resolve(leaving).then((discard) => {
+    if (discard) window.close()
+  })
+}
+
+// 主窗口不能拦：它的关闭按钮只是收进托盘，页面真正关闭是在退出应用时，拦了就退不出去。
+// 独立窗口不受影响，宿主退出前会直接销毁它们，不走这里
+if (isStandalonePopoutWindow()) {
+  onMounted(() => window.addEventListener('beforeunload', handleWindowClose))
+  onUnmounted(() => window.removeEventListener('beforeunload', handleWindowClose))
+}
+
 // 互斥：⌘⇧O 连按或重复点击时只发起一次弹出
 let popoutInFlight = false
 
@@ -667,6 +695,7 @@ async function handlePopout() {
   if (!id || popoutInFlight) return
   popoutInFlight = true
   try {
+    if (!(await confirmLeaveView())) return
     const snap = declarativeViewRef.value?.getViewStateSnapshot?.() || {}
     const query = {}
     if (snap.searchText) query.q = String(snap.searchText)
@@ -737,7 +766,8 @@ function goToCheckUpdate() {
   router.push(ROUTES.ABOUT)
 }
 
-function goBack() {
+async function goBack() {
+  if (!(await confirmLeaveView())) return
   if (getActivePinia()) {
     useNavStore().exitDeclarativeToWorkbench(router)
     return

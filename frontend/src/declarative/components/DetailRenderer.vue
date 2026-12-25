@@ -22,7 +22,7 @@
 
     <div
       v-if="metadataItems.length > 0"
-      class="flex-shrink-0 border-t border-[var(--rc-card-border)] px-5 py-4 bg-[var(--rc-surface-subtle)] decl-detail-meta-pane"
+      class="flex-shrink-0 border-t border-[var(--rc-card-border)] px-6 py-4 bg-[var(--rc-surface-subtle)] decl-detail-meta-pane"
       data-decl-detail-metadata
     >
       <DetailMetadata :items="metadataItems" variant="inline" />
@@ -46,7 +46,7 @@
 
     <div
       v-if="metadataItems.length > 0"
-      class="w-72 border-l border-[var(--rc-card-border)] bg-[var(--rc-surface-subtle)] px-5 py-4 overflow-y-auto declarative-scrollbar flex-shrink-0 decl-detail-meta-pane"
+      class="w-72 border-l border-[var(--rc-card-border)] bg-[var(--rc-surface-subtle)] px-6 py-4 overflow-y-auto declarative-scrollbar flex-shrink-0 decl-detail-meta-pane"
       data-decl-detail-metadata
     >
       <DetailMetadata :items="metadataItems" variant="sidebar" />

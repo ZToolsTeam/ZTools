@@ -45,8 +45,8 @@
 
 .declarative-mica-shell {
   background: var(--mica-bg);
-  backdrop-filter: blur(28px) saturate(180%);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  /* 动作面板的遮罩是 fixed + inset: 0，靠外壳当包含块才只盖住插件区域；底色不透明，用不着为此开背景模糊 */
+  contain: layout;
   border: 1px solid var(--mica-border);
   box-shadow: var(--rc-shadow-lg);
   color: var(--mica-text-primary);
@@ -63,11 +63,6 @@
 
 .declarative-pane-divider {
   border-color: var(--mica-border);
-}
-
-.declarative-focus-ring:focus-visible {
-  outline: none;
-  box-shadow: var(--rc-focus-ring);
 }
 
 /* 自定义细腻滚动条 */
@@ -126,13 +121,4 @@
 .declarative-markdown h2,
 .declarative-markdown h3 {
   line-height: 1.4;
-}
-
-/* 声明式视图内的按钮、单选分段与可聚焦行：键盘聚焦时统一显示主题焦点环 */
-[data-declarative-root] button:focus-visible,
-[data-declarative-root] [role="option"]:focus-visible,
-[data-declarative-root] [role="radio"]:focus-visible,
-[data-declarative-root] a:focus-visible {
-  outline: none;
-  box-shadow: var(--rc-focus-ring);
 }

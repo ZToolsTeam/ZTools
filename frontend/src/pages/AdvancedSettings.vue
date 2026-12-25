@@ -42,6 +42,11 @@ import RcSegmented from '@/components/base/RcSegmented.vue'
 import { RcButton, RcSelect } from '@/components/base'
 import PluginHotkeyModal from '@/components/PluginHotkeyModal.vue'
 import PluginFeatureHotkeyModal from '@/components/PluginFeatureHotkeyModal.vue'
+import CustomQuickLaunchHotkeyModal from '@/components/CustomQuickLaunchHotkeyModal.vue'
+import {
+  CUSTOM_QUICK_LAUNCH_HOTKEY_QUERY_KEY,
+  buildCustomQuickLaunchHotkeyMap
+} from '@/utils/customQuickLaunchHotkeys'
 import { useNavStore } from '@/stores/nav'
 import { usePluginsStore } from '@/stores/plugins'
 import {
@@ -123,13 +128,14 @@ const autostartDescription = computed(() => ({
   unavailable: t('settings.general.autostart.unavailable'),
   'dev-unsupported': t('settings.general.autostart.devUnsupported'),
   'requires-approval': t('settings.general.autostart.requiresApproval'),
+  'disabled-by-system': t('settings.general.autostart.disabledBySystem'),
   'not-found': t('settings.general.autostart.notFound'),
   'not-registered': t('settings.general.autostart.notRegistered')
 })[autostartStatus.value] || t('settings.general.autostart.defaultDesc'))
 const refreshAutostartStatus = async () => {
   try {
     const status = await window.ztools?.config?.get('system.autostartStatus', '')
-    autostartStatus.value = ['enabled', 'requires-approval', 'not-found', 'not-registered'].includes(status) ? status : ''
+    autostartStatus.value = ['enabled', 'requires-approval', 'disabled-by-system', 'not-found', 'not-registered'].includes(status) ? status : ''
   } catch { autostartStatus.value = '' }
 }
 
@@ -173,12 +179,15 @@ const pluginsStore = usePluginsStore()
 // 启动快捷键弹窗引用
 const pluginHotkeyModalRef = ref(null)
 const pluginFeatureHotkeyModalRef = ref(null)
+const customQuickLaunchHotkeyModalRef = ref(null)
 const launchShortcutButton = ref(null)
 const featureShortcutButton = ref(null)
+const customQuickLaunchShortcutButton = ref(null)
 const bundledPluginsSettingsRef = ref(null)
 // 启动快捷键已配置数量（缓存值，避免必须打开弹窗才能显示）
 const pluginHotkeyCount = ref(0)
 const pluginFeatureHotkeyCount = ref(0)
+const customQuickLaunchHotkeyCount = ref(0)
 // 启动快捷键映射缓存（仅用于设置页展示已配置数量）
 const pluginHotkeyMapCache = ref({})
 // 最近一次拉取的原始触发器列表（供已安装插件集合变动时无额外 IPC 重算功能快捷键数量）
@@ -219,8 +228,8 @@ const fullscreenDndSaving = ref(false)
 // 读取登录项状态；失败时界面显示错误与「重试」，不用重新打开设置
 const loadAutostart = async () => {
   autostartKnown.value = false
-  // macOS 开发版（未打包）主进程不接入系统登录项，读到的只是配置里存的值，开关无效，直接禁用
-  if (isMacOS() && (await isHostDevBuild())) {
+  // 开发版（未打包）主进程不修改系统登录项，跨平台统一禁用开关，避免污染 electron.exe 启动项
+  if (await isHostDevBuild()) {
     autostartStatus.value = 'dev-unsupported'
     return
   }
@@ -395,11 +404,14 @@ const onWakePreferenceChange = (val) => {
 
 const saveAutostart = async enabled => {
   if (!autostartKnown.value || autostartSaving.value) return
+  const target = Boolean(enabled)
   autostartSaving.value = true
   try {
-    if (!(await setAutostart(enabled))) throw new Error('autostart save failed')
-    settings.autostart = await getAutostart()
+    if (!(await setAutostart(target))) throw new Error('autostart save failed')
+    const actual = await getAutostart()
+    settings.autostart = actual
     await refreshAutostartStatus()
+    if (actual !== target) throw new Error('autostart state mismatch')
     success(
       autostartStatus.value === 'requires-approval'
         ? t('settings.general.autostart.requiresApprovalToast')
@@ -850,6 +862,23 @@ async function loadPluginFeatureHotkeyCount(prefetchedTriggers) {
   }
 }
 
+async function loadCustomQuickLaunchHotkeyCount(prefetchedTriggers) {
+  try {
+    let triggers = prefetchedTriggers
+    if (triggers === undefined) {
+      if (!window.ztools?.trigger) return
+      const result = await window.ztools.trigger.list()
+      if (isUnmounted) return
+      triggers = result?.data || result || []
+    }
+    if (!Array.isArray(triggers)) return
+    const map = buildCustomQuickLaunchHotkeyMap(triggers)
+    customQuickLaunchHotkeyCount.value = Object.values(map).filter((entry) => Boolean(entry?.key)).length
+  } catch (e) {
+    console.warn('[AdvancedSettings] 加载自定义快捷项快捷键数量失败:', e)
+  }
+}
+
 watch(
   () => (pluginsStore.installedPlugins || []).map((p) => String(p?.pluginId || p?.id || '').toLowerCase()).join('|'),
   () => {
@@ -860,13 +889,30 @@ watch(
   }
 )
 
-/** 打开插件快捷键弹窗；支持传入 pluginId 自动筛选定位目标插件 */
+// 弹窗是从插件详情页的「设置快捷键」打开的：关闭后回到详情，中途离开设置页即作废
+let returnToDetailsOnClose = false
+
+/** 打开插件快捷键弹窗；支持传入 pluginId 自动筛选定位目标插件，只有详情页跳转过来时会带 */
 function openPluginHotkeyModal(pluginId = '') {
+  returnToDetailsOnClose = Boolean(pluginId) && isPageActive.value
   pluginHotkeyModalRef.value?.show(pluginId ? { pluginId } : undefined)
+}
+
+function onPluginHotkeyModalClosed() {
+  if (returnToDetailsOnClose) {
+    returnToDetailsOnClose = false
+    router.back()
+    return
+  }
+  launchShortcutButton.value?.focus({ preventScroll: true })
 }
 
 function openPluginFeatureHotkeyModal() {
   pluginFeatureHotkeyModalRef.value?.show()
+}
+
+function openCustomQuickLaunchHotkeyModal(pinKey = '') {
+  customQuickLaunchHotkeyModalRef.value?.show(pinKey ? { pinKey } : undefined)
 }
 
 /** 弹窗内增删快捷键后更新缓存数量 */
@@ -876,6 +922,10 @@ function onPluginHotkeyCountUpdate(count) {
 
 function onPluginFeatureHotkeyCountUpdate(count) {
   pluginFeatureHotkeyCount.value = count
+}
+
+function onCustomQuickLaunchHotkeyCountUpdate(count) {
+  customQuickLaunchHotkeyCount.value = count
 }
 
 const stopHotkeyRecording = (restoreFocus = false) => {
@@ -954,9 +1004,17 @@ const consumeRouteQuery = async () => {
   const shouldOpenPluginHotkey = query.openPluginHotkey === 'true'
   const targetPluginId = typeof query.pluginId === 'string' ? query.pluginId.trim() : ''
   const shouldOpenFeatureHotkey = query[PLUGIN_FEATURE_HOTKEY_QUERY_KEY] === 'true'
+  const shouldOpenCustomQuickLaunchHotkey = query[CUSTOM_QUICK_LAUNCH_HOTKEY_QUERY_KEY] === 'true'
+  const targetPinKey = typeof query.pinKey === 'string' ? query.pinKey.trim() : ''
   const manageBundledId = typeof query.manageBundled === 'string' ? query.manageBundled.trim() : ''
 
-  if (!resolvedTab && !shouldOpenPluginHotkey && !shouldOpenFeatureHotkey && !manageBundledId) {
+  if (
+    !resolvedTab &&
+    !shouldOpenPluginHotkey &&
+    !shouldOpenFeatureHotkey &&
+    !shouldOpenCustomQuickLaunchHotkey &&
+    !manageBundledId
+  ) {
     return
   }
 
@@ -966,9 +1024,15 @@ const consumeRouteQuery = async () => {
       activeTab.value = resolvedTab
     }
 
-    if (shouldOpenPluginHotkey || shouldOpenFeatureHotkey) {
+    if (shouldOpenPluginHotkey || shouldOpenFeatureHotkey || shouldOpenCustomQuickLaunchHotkey) {
       activeTab.value = 'shortcuts'
-      await clearRouteQueries(['openPluginHotkey', 'pluginId', PLUGIN_FEATURE_HOTKEY_QUERY_KEY])
+      await clearRouteQueries([
+        'openPluginHotkey',
+        'pluginId',
+        PLUGIN_FEATURE_HOTKEY_QUERY_KEY,
+        CUSTOM_QUICK_LAUNCH_HOTKEY_QUERY_KEY,
+        'pinKey'
+      ])
       if (isUnmounted) return
       await nextTick()
       if (isUnmounted) return
@@ -977,6 +1041,9 @@ const consumeRouteQuery = async () => {
       }
       if (shouldOpenFeatureHotkey) {
         openPluginFeatureHotkeyModal()
+      }
+      if (shouldOpenCustomQuickLaunchHotkey) {
+        openCustomQuickLaunchHotkeyModal(targetPinKey)
       }
     }
 
@@ -994,6 +1061,8 @@ watch(
     route?.query?.openPluginHotkey,
     route?.query?.pluginId,
     route?.query?.[PLUGIN_FEATURE_HOTKEY_QUERY_KEY],
+    route?.query?.[CUSTOM_QUICK_LAUNCH_HOTKEY_QUERY_KEY],
+    route?.query?.pinKey,
     route?.query?.manageBundled
   ],
   () => {
@@ -1022,6 +1091,7 @@ onMounted(async () => {
   if (Array.isArray(sharedTriggers)) {
     void loadPluginHotkeyCount(sharedTriggers)
     void loadPluginFeatureHotkeyCount(sharedTriggers)
+    void loadCustomQuickLaunchHotkeyCount(sharedTriggers)
   }
 
   hasCompletedInitialMount = true
@@ -1037,12 +1107,16 @@ onActivated(() => {
     if (isUnmounted || !Array.isArray(sharedTriggers)) return
     void loadPluginHotkeyCount(sharedTriggers)
     void loadPluginFeatureHotkeyCount(sharedTriggers)
+    void loadCustomQuickLaunchHotkeyCount(sharedTriggers)
   })
   void consumeRouteQuery()
 })
 
 onDeactivated(() => {
   isPageActive.value = false
+  returnToDetailsOnClose = false
+  pluginHotkeyModalRef.value?.hide()
+  customQuickLaunchHotkeyModalRef.value?.hide()
   stopAllHotkeyRecording()
 })
 
@@ -1055,6 +1129,7 @@ const onSettingsChanged = () => {
 onBeforeUnmount(() => {
   isUnmounted = true
   isPageActive.value = false
+  returnToDetailsOnClose = false
   stopAllHotkeyRecording()
   window.removeEventListener('ztools-settings-changed', onSettingsChanged)
 })
@@ -1366,6 +1441,23 @@ onBeforeUnmount(() => {
                   <ChevronRightIcon class="setting-meta-icon" aria-hidden="true" />
                 </span>
               </button>
+              <button
+                ref="customQuickLaunchShortcutButton"
+                type="button"
+                class="setting-item setting-action"
+                aria-haspopup="dialog"
+                data-testid="custom-quick-launch-shortcut-btn"
+                @click="openCustomQuickLaunchHotkeyModal()"
+              >
+                <span class="setting-text">
+                  <span class="setting-label">{{ t('settings.shortcuts.customQuickLaunch.label') }}</span>
+                  <span class="setting-desc">{{ t('settings.shortcuts.customQuickLaunch.desc') }}</span>
+                </span>
+                <span class="setting-meta">
+                  {{ t('settings.shortcuts.customQuickLaunch.configuredCount', { count: customQuickLaunchHotkeyCount }) }}
+                  <ChevronRightIcon class="setting-meta-icon" aria-hidden="true" />
+                </span>
+              </button>
             </div>
           </div>
 
@@ -1438,13 +1530,18 @@ onBeforeUnmount(() => {
     </div>
     <PluginHotkeyModal
       ref="pluginHotkeyModalRef"
-      @closed="launchShortcutButton?.focus({ preventScroll: true })"
+      @closed="onPluginHotkeyModalClosed"
       @update:count="onPluginHotkeyCountUpdate"
     />
     <PluginFeatureHotkeyModal
       ref="pluginFeatureHotkeyModalRef"
       @closed="featureShortcutButton?.focus({ preventScroll: true })"
       @update:count="onPluginFeatureHotkeyCountUpdate"
+    />
+    <CustomQuickLaunchHotkeyModal
+      ref="customQuickLaunchHotkeyModalRef"
+      @closed="customQuickLaunchShortcutButton?.focus({ preventScroll: true })"
+      @update:count="onCustomQuickLaunchHotkeyCountUpdate"
     />
   </div>
 </template>
@@ -1501,8 +1598,7 @@ onBeforeUnmount(() => {
 }
 
 .setting-action:focus-visible {
-  outline: none;
-  box-shadow: inset 0 0 0 2px var(--rc-accent);
+  outline-offset: -2px;
   border-radius: var(--rc-radius-sm);
 }
 

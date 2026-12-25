@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import router from '@/router'
 import {
   INTERNAL_PLUGINS,
   INTERNAL_PLUGIN_DEFINITIONS,
@@ -13,6 +14,7 @@ describe('internalPlugins 门面', () => {
     delete window.__ztoolsToast
     delete window.__ztoolsLauncher
     delete window.__ztoolsWindowMode
+    window.history.replaceState(null, '', '/')
     vi.restoreAllMocks()
   })
 
@@ -158,6 +160,29 @@ describe('internalPlugins 门面', () => {
     expect(expandToDashboard).toHaveBeenCalledWith('/advanced-settings?tab=hotkey')
     expect(resPopout.success).toBe(true)
   })
+
+  it.each(['/?mode=launcher&nativeCorners=1#/launcher', '/#/popout/json-format?feature=format'])(
+    '没有窗口标记时按宿主的真实地址 %s 识别辅助窗口，设置页交给主窗口打开', async (address) => {
+      const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
+      window.__ztoolsLauncher = { expandToDashboard }
+      window.history.replaceState(null, '', address)
+      await openSettings()
+      expect(expandToDashboard).toHaveBeenCalledWith('/advanced-settings')
+    }
+  )
+
+  it.each(['/#/list?q=launcher', '/#/list?q=/popout/', '/#/details/launcher'])(
+    '主窗口停在 %s 时不当成辅助窗口，设置页就在本窗口打开', async (address) => {
+      const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
+      const push = vi.spyOn(router, 'push').mockResolvedValue()
+      window.__ztoolsLauncher = { expandToDashboard }
+      window.__ztoolsWindowMode = 'dashboard'
+      window.history.replaceState(null, '', address)
+      expect(await openSettings()).toMatchObject({ success: true, type: 'route' })
+      expect(push).toHaveBeenCalledWith(expect.objectContaining({ name: 'advanced-settings' }))
+      expect(expandToDashboard).not.toHaveBeenCalled()
+    }
+  )
 
   it('[破坏性] 辅助窗口下 expandToDashboard 返回失败或抛异常时不伪造成功，安全落入兜底提示', async () => {
     const mockToast = vi.fn()

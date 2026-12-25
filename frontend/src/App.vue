@@ -27,7 +27,8 @@ import {
 } from '@/utils/keymap'
 import { dispatchSyntheticRecorderHotkey } from '@/utils/hotkeyRecorder'
 import { resolveErrorMessage } from '@/utils/errorMessage'
-import { executeDeclarativeNoViewCommand } from '@/utils/declarativePluginLoader'
+import { runNoViewHotkey } from '@/utils/noViewCommand'
+import { isLauncherWindowContext, isPopoutWindowContext } from '@/utils/windowContext'
 import {
   windowModeState,
   WINDOW_MODES,
@@ -39,26 +40,10 @@ import { getLocalizedPluginName } from '@/utils/pluginI18n'
 
 const { t } = useAppI18n()
 
-const isLauncherWindow = computed(() => {
-  if (typeof window === 'undefined') return false
-  return (
-    window.__ztoolsWindowMode === 'launcher' ||
-    window.location.search.includes('mode=launcher') ||
-    window.location.hash.includes('launcher')
-  )
-})
+const isLauncherWindow = computed(() => isLauncherWindowContext())
+const isPopoutWindow = computed(() => isPopoutWindowContext())
 
 // 悬浮条窗口是透明无边框窗口：根节点必须透明，否则圆角面板外会露出方形底色
-const isPopoutWindow = computed(() => {
-  if (typeof window === 'undefined') return false
-  return (
-    window.__ztoolsWindowMode === 'popout' ||
-    window.location.search.includes('popout=1') ||
-    window.location.hash.startsWith('#/popout/') ||
-    window.location.hash.includes('/popout/')
-  )
-})
-
 if (isLauncherWindow.value && typeof document !== 'undefined') {
   document.documentElement.classList.add('is-launcher-window')
 }
@@ -350,26 +335,8 @@ const handleHotkeyActionFailed = (event) => {
   }
 }
 
-const handleDeclarativeNoViewHotkey = async (event) => {
-  const payload = event?.payload || event || {}
-  const pluginId = typeof payload.pluginId === 'string' ? payload.pluginId.trim() : ''
-  const featureCode = typeof payload.featureCode === 'string' ? payload.featureCode.trim() : ''
-  if (!pluginId || !featureCode) return
-  try {
-    await pluginsStore.markRecent?.(pluginId).catch(() => {})
-    const res = await executeDeclarativeNoViewCommand(pluginId, { featureCode })
-    if (res && res.success === false) {
-      const targetName = resolvePluginDisplayName(pluginId) || pluginId
-      const reason = resolveErrorMessage(res, 'common.unknownError')
-      window.__ztoolsToast?.('error', t('app.noViewHotkeyFailed', { target: targetName, reason }))
-    }
-  } catch (err) {
-    console.error('执行无视图功能快捷键失败:', pluginId, featureCode, err)
-    const targetName = resolvePluginDisplayName(pluginId) || pluginId
-    const reason = resolveErrorMessage(err, 'common.unknownError')
-    window.__ztoolsToast?.('error', t('app.noViewHotkeyFailed', { target: targetName, reason }))
-  }
-}
+const handleDeclarativeNoViewHotkey = (event) =>
+  runNoViewHotkey(event, { markRecent: pluginsStore.markRecent, resolveName: resolvePluginDisplayName })
 
 const handleToggleLauncher = () => {
   switchWindowMode(WINDOW_MODES.LAUNCHER)

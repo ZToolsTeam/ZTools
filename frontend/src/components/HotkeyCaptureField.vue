@@ -255,12 +255,12 @@ defineExpose({ blurInput, focusTrigger })
 
 .hotkey-recorder:focus-visible {
   outline: none;
-  border-color: var(--rc-accent);
+  border-color: transparent;
   box-shadow: var(--rc-focus-ring);
 }
 
 .hotkey-recorder.recording {
-  border-color: var(--rc-accent);
+  border-color: transparent;
   background: var(--rc-accent-subtle);
   box-shadow: var(--rc-focus-ring);
 }
@@ -272,7 +272,7 @@ defineExpose({ blurInput, focusTrigger })
 
 .hotkey-recorder.disabled {
   cursor: not-allowed;
-  opacity: 0.6;
+  opacity: var(--rc-disabled-opacity);
 }
 
 .hotkey-hidden-input {

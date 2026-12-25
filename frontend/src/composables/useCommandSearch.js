@@ -49,8 +49,8 @@ const STORAGE_KEY_QUERY_CHOICES = 'ztools_command_query_choices'
 const MAX_QUERY_CHOICES = 300
 /** 每个搜索词最多记住的候选条目数 */
 const MAX_CHOICES_PER_QUERY = 5
-/** 顶部固定常用磁贴宫格列数（自适应 1 排至 2 排滚动，不限制总数量） */
-export const PINNED_GRID_COLUMNS = 9
+/** 顶部固定常用磁贴宫格列数（三栏快捷启动面板统一采用 8 列网格） */
+export const PINNED_GRID_COLUMNS = 8
 /** 使用频次的半衰期：30 天前的一次使用只算半次，长期不用的条目自然退场 */
 const FREQUENCY_HALF_LIFE_MS = 30 * 24 * 60 * 60 * 1000
 /** 搜索态 Frecency 加分上限；空查询直接用不封顶的原始分，避免常用项同时到顶后失去先后 */
@@ -834,17 +834,49 @@ const APPLICATION_REFRESH_INTERVAL_MS = 5000
 const APPLICATION_GRANT_REFRESH_MS = 10 * 60 * 1000
 const APPLICATION_ICON_BATCH = 24
 const MAX_APPLICATION_ICON_CACHE = 512
+/** 高亮片段缓存条数：够放最近几次搜索里显示过的行 */
+const MAX_HIGHLIGHT_CACHE = 500
 /** 原生图标读取失败后的重试冷却时长（30 秒） */
 const ICON_RETRY_COOLDOWN_MS = 30_000
+
+const IMAGE_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon|svg\+xml);base64,[A-Za-z0-9+/]{4,}={0,2}$/i
+// 一个图标有一两万字符，正则要从头扫到尾；同一个图标在重排、重渲染时会反复检查，记下结论（不超过原生图标缓存的条数）
+const imageDataUrlValidity = new Map()
 
 /**
  * 严格校验是否为携带有效 base64 载荷的图片 Data URL（拦截如 'data:image/png;base64,' 的空载荷）
  */
 export function isValidImageDataUrl(value) {
-  return (
-    typeof value === 'string' &&
-    /^data:image\/(?:png|jpeg|jpg|webp|gif|bmp|x-icon|svg\+xml);base64,[A-Za-z0-9+/]{4,}={0,2}$/i.test(value)
-  )
+  if (typeof value !== 'string' || !value) return false
+  let valid = imageDataUrlValidity.get(value)
+  if (valid === undefined) {
+    valid = IMAGE_DATA_URL_RE.test(value)
+    if (imageDataUrlValidity.size >= MAX_APPLICATION_ICON_CACHE) {
+      imageDataUrlValidity.delete(imageDataUrlValidity.keys().next().value)
+    }
+    imageDataUrlValidity.set(value, valid)
+  }
+  return valid
+}
+
+/**
+ * 判断结果行收到的 mousemove 是不是用户真的在移动鼠标。
+ * 窗口刚弹出或列表滚动后，停着不动的鼠标也可能收到补发的移动事件，当真就会抢走键盘选中的行；
+ * 屏幕坐标变了才算移动，没有可比坐标的第一次只记下来。
+ */
+export function createPointerTracker() {
+  let last = ''
+  return {
+    hasMoved(event) {
+      const position = `${event?.screenX},${event?.screenY}`
+      const moved = last !== '' && position !== last
+      last = position
+      return moved
+    },
+    reset() {
+      last = ''
+    }
+  }
 }
 
 /**
@@ -1318,7 +1350,7 @@ function shouldHidePinnedPlugin(pluginId, rawPlugin, pluginsStore) {
  */
 function restorePinnedEntryRecord(record, ctx) {
   const { pinKey, entry } = record
-  const { candidateByPinKey, installedPluginMap, installedAppsByPinKey, pluginsStore, resolvedApplicationIcons } = ctx
+  const { candidateByPinKey, installedPluginMap, installedAppsByPinKey, pluginsStore } = ctx
 
   switch (entry.kind) {
     case 'plugin': {
@@ -1465,12 +1497,9 @@ function restorePinnedEntryRecord(record, ctx) {
       const fileName = entry.path.split(/[\\/]/).filter(Boolean).pop() || entry.path
       const displayName = entry.name || matchedApp?.name || fileName
       const parentPath = entry.path.replace(/[\\/][^\\/]+$/, '')
-      const supportsNative = entry.isApplication || (!entry.isDir && /\.(exe|lnk)$/i.test(fileName || entry.path))
-      const cachedIcon = supportsNative && available ? (resolvedApplicationIcons.get(entry.path) || '') : ''
-      const validRecordIcon = isValidImageDataUrl(record.iconUrl) || /^(https?:|ztools:)/i.test(String(record.iconUrl || ''))
+      const icon = isValidImageDataUrl(record.iconUrl) || /^(https?:|ztools:)/i.test(String(record.iconUrl || ''))
         ? record.iconUrl
         : ''
-      const icon = validRecordIcon || matchedApp?.icon || cachedIcon
       const kindLabel = entry.isApplication ? t('launcher.badges.app') : entry.isDir ? t('launcher.badges.folder') : t('launcher.badges.file')
       return {
         ...(matchedApp || {}),
@@ -1549,17 +1578,25 @@ export function useCommandSearch(options = {}) {
     return false
   }
 
-  /** 将已缓存的有效原生图标合并到条目中，若发生变化返回新对象以驱动视图响应 */
-  function mergeResolvedIcon(item) {
-    if (!item || typeof item !== 'object' || !item.path) return item
-    const cachedIcon = resolvedApplicationIcons.get(item.path) || (isValidImageDataUrl(item.icon) ? item.icon : '')
-    if (cachedIcon) {
-      return item.icon === cachedIcon ? item : { ...item, icon: cachedIcon }
-    }
-    if (item.icon && !isValidImageDataUrl(item.icon)) {
-      return { ...item, icon: '' }
-    }
-    return item
+  const itemsWithIcon = new WeakMap()
+
+  /**
+   * 给条目贴上已取到的原生图标。匹配、去重、固定态和排序都不看图标，所以放在最后一步：图标到达时不用重排整个列表；
+   * 同一条目配同一图标始终返回同一个对象，图标没变的行不会跟着重渲染。
+   */
+  function withNativeIcon(item) {
+    const icon = item?.path ? resolvedApplicationIcons.get(item.path) : ''
+    if (!icon || item.icon === icon) return item
+    const cached = itemsWithIcon.get(item)
+    if (cached?.icon === icon) return cached
+    const next = { ...item, icon }
+    itemsWithIcon.set(item, next)
+    return next
+  }
+
+  function withNativeIcons(items) {
+    void iconVersion.value
+    return items.map(withNativeIcon)
   }
 
   let searchRequestId = 0
@@ -1743,6 +1780,77 @@ export function useCommandSearch(options = {}) {
     }
   }
 
+  /** 应用主进程直接返回的 pinnedEntries 快照（例如 pickAndPinFiles / pinDroppedFiles） */
+  function applyPinnedEntriesSnapshot(entries) {
+    if (!Array.isArray(entries)) return
+    hasStructuredPinnedEntries.value = true
+    pinnedEntries.value = normalizePinnedEntriesList(entries)
+  }
+
+  /**
+   * 仅重排指定分栏子集在完整 pinnedEntries 中占用的槽位下标：
+   * 其余两栏以及因隐藏/禁用/平台不支持而暂未展示的条目，其原始下标完全保持不变。
+   */
+  async function reorderPinnedInSubset(subsetKeys, nextSubsetKeys, reorderOptions = {}) {
+    if (!Array.isArray(subsetKeys) || !Array.isArray(nextSubsetKeys)) {
+      return { success: false, error: t('launcher.pinnedErrors.invalidOrder') }
+    }
+    const cleanSubsetKeys = []
+    const subsetKeySet = new Set()
+    for (const rawKey of subsetKeys) {
+      const k = String(rawKey || '').trim()
+      if (!k || subsetKeySet.has(k)) continue
+      subsetKeySet.add(k)
+      cleanSubsetKeys.push(k)
+    }
+    if (cleanSubsetKeys.length === 0) {
+      return { success: false, error: t('launcher.pinnedErrors.invalidOrder') }
+    }
+
+    const baselineEntries = Array.isArray(reorderOptions.baselineEntries)
+      ? reorderOptions.baselineEntries
+      : [...pinnedEntries.value]
+
+    const currentEntries = [...pinnedEntries.value]
+    const slotIndices = []
+    const recordByKey = new Map()
+    for (let i = 0; i < currentEntries.length; i++) {
+      const rec = currentEntries[i]
+      if (rec?.pinKey && subsetKeySet.has(rec.pinKey)) {
+        slotIndices.push(i)
+        recordByKey.set(rec.pinKey, rec)
+      }
+    }
+    if (slotIndices.length === 0) {
+      return { success: false, error: t('launcher.pinnedErrors.invalidOrder') }
+    }
+
+    const orderedSubsetRecords = []
+    const usedSubsetKeys = new Set()
+    for (const rawKey of nextSubsetKeys) {
+      const k = String(rawKey || '').trim()
+      if (!k || usedSubsetKeys.has(k) || !recordByKey.has(k)) continue
+      usedSubsetKeys.add(k)
+      orderedSubsetRecords.push(recordByKey.get(k))
+    }
+    // 兜底补齐：若有原本处于目标槽位的键未在 nextSubsetKeys 中给出，按原相对顺序补足末尾，绝不丢项
+    for (const idx of slotIndices) {
+      const rec = currentEntries[idx]
+      if (rec?.pinKey && !usedSubsetKeys.has(rec.pinKey)) {
+        usedSubsetKeys.add(rec.pinKey)
+        orderedSubsetRecords.push(rec)
+      }
+    }
+
+    const nextEntries = [...currentEntries]
+    for (let i = 0; i < slotIndices.length; i++) {
+      nextEntries[slotIndices[i]] = orderedSubsetRecords[i]
+    }
+    pinnedEntries.value = nextEntries
+    const fullOrder = nextEntries.map((record) => record.pinKey)
+    return reorderPinned(fullOrder, { ...reorderOptions, baselineEntries })
+  }
+
   /** 提交完整 pinKey 数组到主进程并同步最新顺序，遇到 stale 或失败时回滚 */
   async function reorderPinned(order, reorderOptions = {}) {
     if (!Array.isArray(order) || order.length === 0) {
@@ -1841,13 +1949,9 @@ export function useCommandSearch(options = {}) {
         if (res?.success === false) throw new Error(res.error?.message || 'Failed to read application list')
         const data = res?.data ?? res
         if (data?.scope !== 'applications' || !Array.isArray(data.files)) return
-        const previousIcons = new Map(applicationResults.value.map((item) => [item.path, item.icon]))
         applicationResults.value = data.files
           .filter((f) => isFileRecord(f) && f.kind === 'application')
-          .map((f) => {
-            const preserved = resolvedApplicationIcons.get(f.path) || previousIcons.get(f.path) || ''
-            return Object.assign(toFileItem(f), { icon: isValidImageDataUrl(preserved) ? preserved : '' })
-          })
+          .map(toFileItem)
         applicationsAvailable.value = true
         applicationsLoadedAt = Date.now()
         if (failedIconPaths.size > 0) {
@@ -1897,7 +2001,7 @@ export function useCommandSearch(options = {}) {
       fileSearchDegraded.value = data?.degraded === true
       fileResults.value = rawFiles
         .filter(isFileRecord)
-        .map((f) => withPinState(mergeResolvedIcon(toFileItem(f)), pinnedKeySet.value))
+        .map((f) => withPinState(toFileItem(f), pinnedKeySet.value))
     } catch (err) {
       if (currentReq === searchRequestId) {
         fileResults.value = []
@@ -1932,7 +2036,6 @@ export function useCommandSearch(options = {}) {
 
     let updated = false
     let failedChanged = false
-    const resolvedUpdates = new Map()
 
     await Promise.all(uniqueTargets.map(async (item) => {
       try {
@@ -1949,7 +2052,6 @@ export function useCommandSearch(options = {}) {
             resolvedApplicationIcons.delete(resolvedApplicationIcons.keys().next().value)
           }
           resolvedApplicationIcons.set(item.path, icon)
-          resolvedUpdates.set(item.path, icon)
           updated = true
         } else {
           // 拦截空 base64 等无效返回值：移除 pending 缓存并进入冷却期
@@ -1964,37 +2066,6 @@ export function useCommandSearch(options = {}) {
         console.warn('[useCommandSearch] 应用图标读取失败:', error)
       }
     }))
-
-    if (!disposed && resolvedUpdates.size > 0) {
-      if (applicationResults.value.length > 0) {
-        let appListChanged = false
-        const nextApps = applicationResults.value.map((app) => {
-          const nextIcon = resolvedUpdates.get(app.path)
-          if (nextIcon && app.icon !== nextIcon) {
-            appListChanged = true
-            return { ...app, icon: nextIcon }
-          }
-          return app
-        })
-        if (appListChanged) {
-          applicationResults.value = nextApps
-        }
-      }
-      if (fileResults.value.length > 0) {
-        let fileListChanged = false
-        const nextFiles = fileResults.value.map((fileItem) => {
-          const nextIcon = resolvedUpdates.get(fileItem.path)
-          if (nextIcon && fileItem.icon !== nextIcon) {
-            fileListChanged = true
-            return { ...fileItem, icon: nextIcon }
-          }
-          return fileItem
-        })
-        if (fileListChanged) {
-          fileResults.value = nextFiles
-        }
-      }
-    }
 
     if (!disposed && updated) {
       iconVersion.value++
@@ -2199,30 +2270,23 @@ export function useCommandSearch(options = {}) {
     return buildUninstalledMarketCandidates(pluginsStore)
   })
 
-  /** 已安装程序：去掉与系统工具同名的那一份，并独立染色；随 iconVersion 响应最新解析图标 */
+  /** 已安装程序：去掉与系统工具同名的那一份，并独立染色 */
   const installedApps = computed(() => {
     void i18n.global.locale.value
-    void iconVersion.value
     const deduped = dedupeInstalledApps(
       applicationsAvailable.value ? applicationResults.value : [],
       panelSystemToolItems.value
     )
     const pinKeys = pinnedKeySet.value
     return {
-      apps: deduped.apps.map((app) => {
-        const cachedIcon = resolvedApplicationIcons.get(app.path) || app.icon || ''
-        const nextIcon = isValidImageDataUrl(cachedIcon) ? cachedIcon : ''
-        const withIcon = app.icon === nextIcon ? app : { ...app, icon: nextIcon }
-        return withPinState(localizeFileItem(withIcon), pinKeys)
-      }),
+      apps: deduped.apps.map((app) => withPinState(localizeFileItem(app), pinKeys)),
       aliases: deduped.aliases
     }
   })
 
-  /** 首屏置顶磁贴列表（严格按 pinnedEntries 顺序还原 5 类条目并过滤隐藏/禁用/下架/不支持平台项） */
-  const pinnedItems = computed(() => {
+  /** 首屏置顶条目（严格按 pinnedEntries 顺序还原 5 类条目并过滤隐藏/禁用/下架/不支持平台项），原生图标由 pinnedItems 贴上 */
+  const restoredPinnedItems = computed(() => {
     void i18n.global.locale.value
-    void iconVersion.value
     const candidateByPinKey = new Map()
     for (const candidate of commandCandidates.value) {
       const pk = candidate.pinKey || resolvePinKey(candidate)
@@ -2253,8 +2317,7 @@ export function useCommandSearch(options = {}) {
       candidateByPinKey,
       installedPluginMap,
       installedAppsByPinKey,
-      pluginsStore,
-      resolvedApplicationIcons
+      pluginsStore
     }
 
     const result = []
@@ -2267,13 +2330,18 @@ export function useCommandSearch(options = {}) {
     return result
   })
 
+  /** 首屏置顶磁贴列表；固定时存下的图标优先，没有的才用现取的原生图标，已失效的条目不贴 */
+  const pinnedItems = computed(() => {
+    void iconVersion.value
+    return restoredPinnedItems.value.map((item) => (item.icon || item.available === false ? item : withNativeIcon(item)))
+  })
+
   /**
    * 排序结果：上段是即时计算、插件、子命令、内置命令与程序的混排，下段是普通文件
    */
   const ranking = computed(() => {
     void i18n.global.locale.value
     void frecencyVersion.value
-    void iconVersion.value
     const rawQuery = query.value
     const q = normalizeSearchQuery(rawQuery)
     const frecencyMap = getFrecencySnapshot()
@@ -2294,12 +2362,12 @@ export function useCommandSearch(options = {}) {
     if (!q) {
       // 顶部固定宫格已展示的全部条目集合：在下方列表中归入第 3 梯队后置沉底，避免首屏上下两处重复显示
       const topPinnedKeys = new Set(
-        pinnedItems.value
+        restoredPinnedItems.value
           .map((item) => item.key || item.pluginId || item.id)
           .filter(Boolean)
       )
       const topPinnedPinKeys = new Set(
-        pinnedItems.value
+        restoredPinnedItems.value
           .map((item) => item.pinKey || resolvePinKey(item))
           .filter(Boolean)
       )
@@ -2312,7 +2380,7 @@ export function useCommandSearch(options = {}) {
         ({ apps, aliases } = installedApps.value)
       } else {
         const pending = dedupeInstalledApps(buildPendingApplicationItems(frecencyMap), appOwners)
-        apps = pending.apps.map((app) => withPinState(mergeResolvedIcon(app), pinKeys))
+        apps = pending.apps.map((app) => withPinState(app, pinKeys))
         aliases = pending.aliases
       }
       const usedSystemApps = apps.filter((app) => Boolean(frecencyMap[app.key]))
@@ -2368,7 +2436,7 @@ export function useCommandSearch(options = {}) {
       ({ apps: matchedApps, aliases } = installedApps.value)
     } else {
       const legacyApps = dedupeInstalledApps(rawApps, appOwners)
-      matchedApps = legacyApps.apps.map((app) => withPinState(mergeResolvedIcon(app), pinKeys))
+      matchedApps = legacyApps.apps.map((app) => withPinState(app, pinKeys))
       aliases = legacyApps.aliases
     }
 
@@ -2468,7 +2536,7 @@ export function useCommandSearch(options = {}) {
       commands: [...prefixItems, ...commands],
       top: [...prefixItems, ...ranked],
       marketPlugins,
-      files: fileEntries.map((entry) => withPinState(localizeFileItem(mergeResolvedIcon(entry.item)), pinKeys)),
+      files: fileEntries.map((entry) => withPinState(localizeFileItem(entry.item), pinKeys)),
       ranges
     }
   })
@@ -2477,24 +2545,39 @@ export function useCommandSearch(options = {}) {
   const matchedPlugins = computed(() => ranking.value.commands)
 
   /** 同步本地高优候选（即时计算 + 系统工具 + 已安装程序 + 已安装插件/子命令 + 宿主内置指令） */
-  const topItems = computed(() => ranking.value.top)
+  const topItems = computed(() => withNativeIcons(ranking.value.top))
 
   /** 强命中的未安装市场插件列表 */
   const marketPlugins = computed(() => ranking.value.marketPlugins)
 
+  const rankedFiles = computed(() => withNativeIcons(ranking.value.files))
+
   /** 本地结果全集（同步高优候选 + 异步本地文件） */
-  const localItems = computed(() => [...ranking.value.top, ...ranking.value.files])
+  const localItems = computed(() => [...topItems.value, ...rankedFiles.value])
 
   /**
    * 最终呈现的四段式组合列表：
    * 1. 即时计算置顶；2. 本地高优候选（程序/已装插件/系统工具）；3. 强命中的未安装市场插件；4. 异步普通文件
    */
-  const filteredItems = computed(() => [...ranking.value.top, ...ranking.value.marketPlugins, ...ranking.value.files])
+  const filteredItems = computed(() => [...topItems.value, ...marketPlugins.value, ...rankedFiles.value])
 
-  /** 名称的高亮片段，命中区间在排序时已算好，渲染时不再重复匹配 */
+  const highlightCache = new Map()
+
+  /**
+   * 名称的高亮片段，命中区间在排序时已算好，渲染时不再重复匹配。
+   * 名称与命中区间相同时返回同一个数组：文件结果或图标到达后，没变的行不会因为片段换了引用而重渲染
+   */
   function highlightParts(item) {
     const text = String(item?.name || item?.title || '')
-    return splitHighlightParts(text, item?.key ? ranking.value.ranges.get(item.key) : null)
+    const range = item?.key ? ranking.value.ranges.get(item.key) : null
+    const cacheKey = `${range ? range.join(',') : ''}|${text}`
+    let parts = highlightCache.get(cacheKey)
+    if (!parts) {
+      parts = splitHighlightParts(text, range)
+      if (highlightCache.size >= MAX_HIGHLIGHT_CACHE) highlightCache.delete(highlightCache.keys().next().value)
+      highlightCache.set(cacheKey, parts)
+    }
+    return parts
   }
 
   // 排在前面的应用与 .exe/.lnk 文件按需取原生图标（主进程有缓存），失败后进入 30s 冷却期
@@ -2526,7 +2609,7 @@ export function useCommandSearch(options = {}) {
     topItems,
     marketPlugins,
     localItems,
-    fileResults,
+    fileResults: computed(() => withNativeIcons(fileResults.value)),
     filteredItems,
     isSearching,
     fileSearchError,
@@ -2540,9 +2623,12 @@ export function useCommandSearch(options = {}) {
     refreshPanelData,
     pinnedEntries,
     pinnedItems,
+    commandCandidates,
+    applyPinnedEntriesSnapshot,
     setItemPinned,
     toggleItemPin,
     reorderPinned,
+    reorderPinnedInSubset,
     swapPinnedKeys,
     restorePinnedEntries,
     builtinSystemItems

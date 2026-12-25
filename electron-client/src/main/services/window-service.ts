@@ -51,7 +51,7 @@ export function isShowingNativeDialog(win: BrowserWindow): boolean {
   return nativeDialogWindows.has(win)
 }
 
-async function withNativeDialog<T>(owner: BrowserWindow, task: () => Promise<T>): Promise<T> {
+export async function withNativeDialog<T>(owner: BrowserWindow, task: () => Promise<T>): Promise<T> {
   nativeDialogWindows.add(owner)
   try {
     return await task()

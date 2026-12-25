@@ -20,7 +20,9 @@ import {
   recordCommandUsage,
   recordQueryChoice,
   resolveCommandFaIcon,
-  resolveFileFaIcon
+  resolveFileFaIcon,
+  isValidImageDataUrl,
+  createPointerTracker
 } from '../useCommandSearch.js'
 
 describe('useCommandSearch 统一搜索内核与 Frecency 排序测试套件', () => {
@@ -611,7 +613,7 @@ describe('useCommandSearch 统一搜索内核与 Frecency 排序测试套件', (
   })
 
   it('13. [全类型 PinnedEntry 构建、pinKey 规则与不可固定排除] 覆盖 5 类条目、绿色 .exe/开始菜单应用及旧 local-app 安全排除', () => {
-    expect(PINNED_GRID_COLUMNS).toBe(9)
+    expect(PINNED_GRID_COLUMNS).toBe(8)
 
     // 不可固定项与历史残留 local-app 排除
     expect(canPinItem(null)).toBe(false)
@@ -1201,5 +1203,107 @@ describe('useCommandSearch 统一搜索内核与 Frecency 排序测试套件', (
       scope.stop()
       window.__ztoolsLauncher = previousLauncher
     }
+  })
+
+  it('reorderPinnedInSubset 仅重排目标栏槽位下标，其余栏与隐藏项原位不动，遇到 stale 回滚', async () => {
+    const previousLauncher = window.__ztoolsLauncher
+    const initialEntries = [
+      { pinKey: 'file:c:\\app1.exe', entry: { kind: 'file', path: 'C:\\app1.exe', name: 'App1', isDir: false, isApplication: true }, available: true },
+      { pinKey: 'plugin:alpha', entry: { kind: 'plugin', pluginId: 'alpha' }, available: true },
+      { pinKey: 'plugin:hidden-p', entry: { kind: 'plugin', pluginId: 'hidden-p' }, available: true },
+      { pinKey: 'file:c:\\app2.exe', entry: { kind: 'file', path: 'C:\\app2.exe', name: 'App2', isDir: false, isApplication: true }, available: true },
+      { pinKey: 'plugin:beta', entry: { kind: 'plugin', pluginId: 'beta' }, available: true },
+      { pinKey: 'system-tool:calc', entry: { kind: 'system-tool', toolId: 'calc' }, available: true }
+    ]
+    const reorderPinsMock = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = {
+      getPanelData: vi.fn().mockResolvedValue({ items: [], pinnedEntries: initialEntries }),
+      reorderPins: reorderPinsMock
+    }
+    const scope = effectScope()
+    try {
+      const state = scope.run(() => useCommandSearch({ enableFileSearch: false }))
+      await flushPromises()
+      expect(state.commandCandidates.value).toBeDefined()
+
+      // 仅重排栏 1（索引 0, 3, 5），把 system-tool:calc 提到最前，其余 plugin:alpha(1)、plugin:hidden-p(2)、plugin:beta(4) 下标完全不动
+      const res = await state.reorderPinnedInSubset(
+        ['file:c:\\app1.exe', 'file:c:\\app2.exe', 'system-tool:calc'],
+        ['system-tool:calc', 'file:c:\\app1.exe', 'file:c:\\app2.exe'],
+        { kind: 'custom' }
+      )
+      expect(res.success).toBe(true)
+      const expectedFullOrder = [
+        'system-tool:calc',
+        'plugin:alpha',
+        'plugin:hidden-p',
+        'file:c:\\app1.exe',
+        'plugin:beta',
+        'file:c:\\app2.exe'
+      ]
+      expect(reorderPinsMock).toHaveBeenCalledWith(expectedFullOrder)
+      expect(state.pinnedEntries.value.map((r) => r.pinKey)).toEqual(expectedFullOrder)
+
+      // 模拟 stale 冲突：返回服务端最新列表并回滚
+      const serverEntries = [...initialEntries].reverse()
+      reorderPinsMock.mockResolvedValueOnce({ success: false, stale: true, pinnedEntries: serverEntries })
+      const staleRes = await state.reorderPinnedInSubset(
+        ['plugin:alpha', 'plugin:beta'],
+        ['plugin:beta', 'plugin:alpha'],
+        { kind: 'plugins' }
+      )
+      expect(staleRes.success).toBe(false)
+      expect(staleRes.stale).toBe(true)
+      expect(state.pinnedEntries.value.map((r) => r.pinKey)).toEqual(serverEntries.map((r) => r.pinKey))
+
+      // applyPinnedEntriesSnapshot 直接覆盖最新列表
+      state.applyPinnedEntriesSnapshot([initialEntries[0]])
+      expect(state.pinnedEntries.value.map((r) => r.pinKey)).toEqual(['file:c:\\app1.exe'])
+    } finally {
+      scope.stop()
+      window.__ztoolsLauncher = previousLauncher
+    }
+  })
+})
+
+describe('图标校验与鼠标移动判断', () => {
+  it('同一个图标重复校验结论不变；超过缓存条数后，早先的有效与无效图标仍判断正确', () => {
+    const cases = [
+      ['data:image/png;base64,aWNvbg==', true],
+      ['data:image/svg+xml;base64,PHN2Zz4=', true],
+      ['data:image/png;base64,', false],
+      ['data:image/png;base64,@@@@', false],
+      ['data:text/plain;base64,aWNvbg==', false],
+      ['', false],
+      [null, false],
+      [undefined, false],
+      [42, false],
+      [['data:image/png;base64,aWNvbg=='], false]
+    ]
+    const check = () => cases.forEach(([value, expected]) => expect(isValidImageDataUrl(value)).toBe(expected))
+    check()
+    check()
+    for (let i = 0; i < 1100; i++) {
+      const valid = i % 2 === 0
+      expect(isValidImageDataUrl(`data:image/png;base64,${valid ? '' : '@'}${String(i).padStart(8, 'A')}`)).toBe(valid)
+    }
+    check()
+  })
+
+  it('屏幕坐标变了才算鼠标移动；第一次只记下位置，重置后重新开始', () => {
+    const pointer = createPointerTracker()
+    expect(pointer.hasMoved({ screenX: 0, screenY: 0 })).toBe(false)
+    expect(pointer.hasMoved({ screenX: 0, screenY: 0 })).toBe(false)
+    expect(pointer.hasMoved({ screenX: 0, screenY: 1 })).toBe(true)
+    expect(pointer.hasMoved({ screenX: 0, screenY: 1 })).toBe(false)
+    // 多显示器时坐标可以是负数
+    expect(pointer.hasMoved({ screenX: -10, screenY: 1 })).toBe(true)
+    pointer.reset()
+    expect(pointer.hasMoved({ screenX: 300, screenY: 300 })).toBe(false)
+    expect(pointer.hasMoved({ screenX: 301, screenY: 300 })).toBe(true)
+    // 没有坐标的事件不报错，也不会每次都当成移动
+    pointer.reset()
+    expect(pointer.hasMoved(undefined)).toBe(false)
+    expect(pointer.hasMoved({})).toBe(false)
   })
 })

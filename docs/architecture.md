@@ -101,7 +101,7 @@ IPC 契约对两种版本相同：`user_get_info`、`user_set_token`、`user_log
 
 可在设置中隐藏或恢复内置插件。隐藏后，该插件不再出现在已安装列表与搜索入口，包内资源和用户数据仍保留；恢复后可继续使用原有数据。
 
-图片 Base64、2FA 验证码、下载管理、图片压缩、解压与压缩、发票助手、划词翻译改为市场按需安装。旧版本用户升级后，如需继续使用这些工具，请从插件市场安装原插件。插件 ID 和数据命名空间保持不变，收敛内置清单不会删除用户数据；已有市场安装副本继续使用，原先仅使用内置副本的用户安装后可继续读取原有数据。
+除上述 9 个默认内置工具外，其余扩展（如图片处理、2FA 验证码、下载管理、压缩解压、划词翻译等）均通过插件市场按需安装。插件 ID 与本地数据命名空间保持稳定，用户数据独立保存在本地，重新安装后仍可继续读取原有数据。
 
 ## 原生组件
 
@@ -111,8 +111,12 @@ IPC 契约对两种版本相同：`user_get_info`、`user_set_token`、`user_log
 | `ZToolsService/` | Windows | 执行需要管理员权限的受控命令 |
 | `ztools-indexer/` | Windows | 文件索引与快速检索 |
 | `ztools-uiaccess/` | Windows | 读取其他程序中选中的文本等跨权限操作 |
+| `ztools-input-lock/` | Windows | 定时键盘输入锁定（支持应急组合键与断连自动解锁，用于键盘清洁等场景） |
+| `ztools-win-helper/` | Windows | 系统综合辅助进程（按设备音频控制、文件占用查询、热键冲突探测、显示器 DDC/CI 亮度调节、划词手势、图标提取、目标窗口识别、截屏与鼠标轨迹追踪） |
 | `ZToolsPathAccess/` | Windows、macOS | 插件读写用户选定文件时的受控文件访问 |
-| `ZToolsMacClipboard/`、`ZToolsMacVision/`、`ZToolsMacAudio/`、`ZToolsMacInputLock/`、`ZToolsMacDns/` | macOS | 剪贴板读写、图片文字识别与系统字体字形绘制、按设备控制音频输入与输出、限时键盘清洁输入拦截、持有系统配置锁的 DNS 修改 |
+| `ZToolsMacClipboard/`、`ZToolsMacVision/`、`ZToolsMacAudio/` | macOS | 剪贴板读写、图片文字识别与系统字体字形绘制、按设备控制音频输入与输出 |
+| `ZToolsMacDisplay/`、`ZToolsMacInputLock/`、`ZToolsMacHotkeys/` | macOS | 内置与外接显示器亮度调节（含 DDC/CI）、限时键盘清洁输入拦截、按当前键盘布局查询系统快捷键与热键冲突探测 |
+| `ZToolsMacDns/`、`ZToolsMacHosts/`、`ZToolsMacNetwork/`、`ZToolsMacStartup/` | macOS | 持有系统配置锁的 DNS 修改、带文件锁与原子交换备份的 `/etc/hosts` 修改、读取指定网卡局域网邻接表（macOS 27 起需 Network Topology Observation 权限）、用户与系统级启动项（LaunchAgents / LaunchDaemons）启停与备份恢复 |
 | `ZToolsMacNative/` | macOS | macOS 原生插件宿主的接口与策略（尚未启用） |
 
 原生组件都作为独立进程运行，通过管道与主进程通信，崩溃不会拖垮主进程。没有编译原生组件时，相关功能不可用，其余功能照常运行。

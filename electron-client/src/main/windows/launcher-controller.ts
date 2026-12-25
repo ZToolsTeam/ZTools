@@ -1,5 +1,6 @@
 import {
   BrowserWindow,
+  dialog,
   screen,
   ipcMain,
   nativeTheme
@@ -19,18 +20,34 @@ import {
   type ThemeScheme
 } from './main-window.js'
 import type { WindowRegistry } from './window-registry.js'
-import { calculateCenteredBounds, calculateCursorRelativeBounds } from './display-bounds.js'
+import {
+  calculateCenteredBounds,
+  calculateCursorRelativeBounds,
+  clampBoundsToWorkArea
+} from './display-bounds.js'
 import { FrameSyncManager } from '../services/frame-sync-manager.js'
-import { isShowingNativeDialog } from '../services/window-service.js'
+import { isShowingNativeDialog, withNativeDialog } from '../services/window-service.js'
 import { prewarmMacosApplicationCache } from '../platform/macos/file-indexer.js'
 import { t } from '../i18n/index.js'
 
 export const LAUNCHER_CALL_CHANNEL = 'ztools:launcher_call' as const
 const LAUNCHER_SIZE = { width: 750, height: 480 }
+const LAUNCHER_MIN_HEIGHT = 400
+const LAUNCHER_MAX_HEIGHT = 620
+const MAX_DROP_PATHS = 50
+const MAX_DROP_PATH_LENGTH = 32_768
 
 export interface LauncherShowOptions {
   trigger?: 'keyboard_hotkey' | 'mouse_hotkey'
   position?: 'center' | 'cursor'
+}
+
+export interface LauncherPinLocalPathsResult {
+  success: boolean
+  added?: string[]
+  skipped?: Array<{ path: string; reason: string }>
+  pinnedEntries?: unknown[]
+  error?: string
 }
 
 export interface LauncherPanelBridge {
@@ -49,6 +66,7 @@ export interface LauncherPanelBridge {
     error?: string
     pinnedEntries?: unknown[]
   }>
+  pinLocalPaths?(paths: readonly string[]): Promise<LauncherPinLocalPathsResult>
   openItem(
     id: string,
     itemType: string,
@@ -128,19 +146,74 @@ export function normalizeDashboardRoute(value: unknown): string | null {
   return value
 }
 
+/**
+ * 校验并钳制悬浮条动态高度至 [400, min(620, floor(workAreaHeight * 0.75))]，拦截 NaN/Infinity/非正数。
+ */
+export function normalizeLauncherHeight(
+  rawHeight: unknown,
+  workAreaHeight: number
+): { height: number; maxHeight: number } | null {
+  if (typeof rawHeight !== 'number' || !Number.isFinite(rawHeight) || rawHeight <= 0) {
+    return null
+  }
+  const safeWorkAreaHeight =
+    typeof workAreaHeight === 'number' && Number.isFinite(workAreaHeight) && workAreaHeight > 0
+      ? workAreaHeight
+      : 1080
+  const maxHeight = Math.max(
+    LAUNCHER_MIN_HEIGHT,
+    Math.min(LAUNCHER_MAX_HEIGHT, Math.floor(safeWorkAreaHeight * 0.75))
+  )
+  const height = Math.min(maxHeight, Math.max(LAUNCHER_MIN_HEIGHT, Math.round(rawHeight)))
+  return { height, maxHeight }
+}
+
+function normalizePickMode(rawMode: unknown): 'file' | 'directory' | 'any' | null {
+  if (rawMode === undefined) return 'file'
+  if (rawMode === 'file' || rawMode === 'directory' || rawMode === 'any') return rawMode
+  return null
+}
+
+function normalizeDropPaths(rawPaths: unknown): string[] | null {
+  if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > MAX_DROP_PATHS) {
+    return null
+  }
+  const normalized: string[] = []
+  for (const item of rawPaths) {
+    if (
+      typeof item !== 'string' ||
+      item.length === 0 ||
+      item.length > MAX_DROP_PATH_LENGTH ||
+      item.includes('\0')
+    ) {
+      return null
+    }
+    normalized.push(item)
+  }
+  return normalized
+}
+
+export interface LauncherResizeResult {
+  success: boolean
+  height?: number
+  maxHeight?: number
+  error?: string
+}
+
 export interface LauncherCallTarget {
   hide(): void
   show(): void
   toggle(): void
   showMainWindow(): void
   navigateMainWindow?(route: string): void
+  resizeHeight?(height: unknown): LauncherResizeResult
 }
 
 export function handleLauncherCall(
   target: LauncherCallTarget,
   action: unknown,
   payload?: unknown
-): { success: boolean; error?: string } {
+): LauncherResizeResult {
   if (action === 'expand_to_dashboard') {
     let route: string | null = null
     if (payload !== undefined && payload !== null) {
@@ -152,6 +225,17 @@ export function handleLauncherCall(
     target.showMainWindow()
     if (route) target.navigateMainWindow?.(route)
     return { success: true }
+  }
+  if (action === 'resize_height') {
+    if (!isRecord(payload) || typeof payload.height !== 'number' || !Number.isFinite(payload.height) || payload.height <= 0) {
+      return { success: false, error: t('launcher.error.invalidHeight') }
+    }
+    if (target.resizeHeight) {
+      return target.resizeHeight(payload.height)
+    }
+    const normalized = normalizeLauncherHeight(payload.height, 1080)
+    if (!normalized) return { success: false, error: t('launcher.error.invalidHeight') }
+    return { success: true, height: normalized.height, maxHeight: normalized.maxHeight }
   }
   if (action === 'hide') {
     target.hide()
@@ -174,6 +258,7 @@ export class LauncherController {
   #registered = false
   #screenListenerAttached = false
   #nativeCorners = false
+  #currentHeight = LAUNCHER_SIZE.height
   #isDark: boolean
   #accent: AccentTheme
   #scheme: ThemeScheme
@@ -296,6 +381,12 @@ export class LauncherController {
         return { success: false, error: t('launcher.error.unauthorized') }
       }
       const bridge = this.options.panelBridge
+      if (action === 'pick_and_pin_files') {
+        return this.#handlePickAndPinFiles(payload, bridge)
+      }
+      if (action === 'pin_dropped_files') {
+        return this.#handlePinDroppedFiles(payload, bridge)
+      }
       if (bridge) {
         try {
           const dispatched = await this.#dispatchPanelBridgeAction(bridge, action, payload, caller)
@@ -312,7 +403,8 @@ export class LauncherController {
         show: () => this.show(),
         toggle: () => this.toggle(),
         showMainWindow: () => this.options.showMainWindow(),
-        navigateMainWindow: (route) => this.options.navigateMainWindow?.(route)
+        navigateMainWindow: (route) => this.options.navigateMainWindow?.(route),
+        resizeHeight: (height) => this.resizeHeight(height)
       }, action, payload)
     })
     this.#registered = true
@@ -336,6 +428,143 @@ export class LauncherController {
 
   isFocused(): boolean {
     return Boolean(this.#window && !this.#window.isDestroyed() && this.#window.isFocused())
+  }
+
+  /**
+   * 保持悬浮条顶部 y 与水平 x 坐标锚定不变，安全动态调整窗口高度（并钳制在工作区允许范围内）。
+   */
+  resizeHeight(rawHeight: unknown): LauncherResizeResult {
+    const window = this.#window && !this.#window.isDestroyed() ? this.#window : null
+    const display = this.#resolveDisplayForWindow(window)
+    const workArea = display?.workArea ?? { x: 0, y: 0, width: 1920, height: 1080 }
+    const normalized = normalizeLauncherHeight(rawHeight, workArea.height)
+    if (!normalized) {
+      return { success: false, error: t('launcher.error.invalidHeight') }
+    }
+    if (!window) {
+      this.#currentHeight = normalized.height
+      return { success: true, height: normalized.height, maxHeight: normalized.maxHeight }
+    }
+    const current = typeof window.getBounds === 'function'
+      ? window.getBounds()
+      : { x: workArea.x, y: workArea.y, width: LAUNCHER_SIZE.width, height: this.#currentHeight }
+    const nextBounds = {
+      x: current.x,
+      y: current.y,
+      width: LAUNCHER_SIZE.width,
+      height: normalized.height
+    }
+    const clamped = clampBoundsToWorkArea(nextBounds, workArea)
+    this.#applyBounds(window, clamped)
+    this.#currentHeight = clamped.height
+    return { success: true, height: clamped.height, maxHeight: normalized.maxHeight }
+  }
+
+  async #handlePickAndPinFiles(
+    payload: unknown,
+    bridge: LauncherPanelBridge | undefined
+  ): Promise<LauncherPinLocalPathsResult & { canceled?: boolean }> {
+    if (payload !== undefined && payload !== null && !isRecord(payload)) {
+      return { success: false, error: t('launcher.error.invalidPickMode') }
+    }
+    const mode = normalizePickMode(isRecord(payload) ? payload.mode : undefined)
+    if (!mode) {
+      return { success: false, error: t('launcher.error.invalidPickMode') }
+    }
+    if (!bridge?.pinLocalPaths) {
+      return { success: false, error: t('launcher.error.pinFilesUnsupported') }
+    }
+    const window = this.#window
+    if (!window || window.isDestroyed()) {
+      return { success: false, error: t('launcher.error.windowUnavailable') }
+    }
+    const properties: NonNullable<Electron.OpenDialogOptions['properties']> =
+      mode === 'directory'
+        ? ['openDirectory', 'multiSelections']
+        : mode === 'any' && process.platform === 'darwin'
+          ? ['openFile', 'openDirectory', 'multiSelections']
+          : ['openFile', 'multiSelections']
+    try {
+      const dialogResult = await withNativeDialog(window, () =>
+        dialog.showOpenDialog(window, { properties })
+      )
+      if (dialogResult.canceled || !Array.isArray(dialogResult.filePaths) || dialogResult.filePaths.length === 0) {
+        return { success: true, canceled: true, added: [], skipped: [] }
+      }
+      const res = await bridge.pinLocalPaths(dialogResult.filePaths)
+      return { ...res, canceled: false }
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : String(error)
+      }
+    }
+  }
+
+  async #handlePinDroppedFiles(
+    payload: unknown,
+    bridge: LauncherPanelBridge | undefined
+  ): Promise<LauncherPinLocalPathsResult> {
+    const paths = isRecord(payload) ? normalizeDropPaths(payload.paths) : null
+    if (!paths) {
+      return { success: false, error: t('launcher.error.invalidDropPaths') }
+    }
+    if (!bridge?.pinLocalPaths) {
+      return { success: false, error: t('launcher.error.pinFilesUnsupported') }
+    }
+    try {
+      return await bridge.pinLocalPaths(paths)
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : String(error)
+      }
+    }
+  }
+
+  #resolveDisplayForWindow(window: BrowserWindow | null): Electron.Display | undefined {
+    if (window && typeof window.getBounds === 'function' && typeof screen?.getDisplayMatching === 'function') {
+      try {
+        const matched = screen.getDisplayMatching(window.getBounds())
+        if (matched) return matched
+      } catch {
+        // 窗口坐标异常时回退到光标所在显示器
+      }
+    }
+    const point = typeof screen?.getCursorScreenPoint === 'function'
+      ? screen.getCursorScreenPoint()
+      : { x: 0, y: 0 }
+    if (typeof screen?.getDisplayNearestPoint === 'function') {
+      const nearest = screen.getDisplayNearestPoint(point)
+      if (nearest) return nearest
+    }
+    return typeof screen?.getPrimaryDisplay === 'function' ? screen.getPrimaryDisplay() : undefined
+  }
+
+  #applyBounds(window: BrowserWindow, targetBounds: { x: number; y: number; width: number; height: number }): void {
+    if (typeof window.getBounds === 'function') {
+      const cur = window.getBounds()
+      if (
+        cur.x === targetBounds.x &&
+        cur.y === targetBounds.y &&
+        cur.width === targetBounds.width &&
+        cur.height === targetBounds.height
+      ) {
+        return
+      }
+    }
+    const canToggleResizable = typeof window.setResizable === 'function'
+    const wasResizable = typeof window.isResizable === 'function' ? window.isResizable() : true
+    if (!wasResizable && canToggleResizable) {
+      window.setResizable(true)
+    }
+    try {
+      window.setBounds(targetBounds)
+    } finally {
+      if (!wasResizable && canToggleResizable && !window.isDestroyed()) {
+        window.setResizable(false)
+      }
+    }
   }
 
   show(showOptions?: LauncherShowOptions): void {
@@ -408,7 +637,8 @@ export class LauncherController {
     this.#isDark = isDark
     const window = new BrowserWindow({
       icon: this.options.icon,
-      ...LAUNCHER_SIZE,
+      width: LAUNCHER_SIZE.width,
+      height: this.#currentHeight,
       frame: false,
       transparent: !nativeCorners,
       roundedCorners: true,
@@ -495,23 +725,17 @@ export class LauncherController {
     const display = typeof screen?.getDisplayNearestPoint === 'function'
       ? (screen.getDisplayNearestPoint(point) || (typeof screen?.getPrimaryDisplay === 'function' ? screen.getPrimaryDisplay() : undefined))
       : undefined
+    const effectiveHeight = display
+      ? (normalizeLauncherHeight(this.#currentHeight, display.workArea.height)?.height ?? LAUNCHER_SIZE.height)
+      : this.#currentHeight
+    const currentSize = { width: LAUNCHER_SIZE.width, height: effectiveHeight }
     const targetBounds = display
       ? (positionMode === 'cursor'
-          ? calculateCursorRelativeBounds(LAUNCHER_SIZE, point, display, 'cursor')
-          : calculateCenteredBounds(LAUNCHER_SIZE, display, 0.12))
-      : { x: 0, y: 0, ...LAUNCHER_SIZE }
-    if (typeof window.getBounds === 'function') {
-      const cur = window.getBounds()
-      if (
-        cur.x === targetBounds.x &&
-        cur.y === targetBounds.y &&
-        cur.width === targetBounds.width &&
-        cur.height === targetBounds.height
-      ) {
-        return
-      }
-    }
-    window.setBounds(targetBounds)
+          ? calculateCursorRelativeBounds(currentSize, point, display, 'cursor')
+          : calculateCenteredBounds(currentSize, display, 0.12))
+      : { x: 0, y: 0, ...currentSize }
+    this.#currentHeight = targetBounds.height
+    this.#applyBounds(window, targetBounds)
   }
 
   stop(): void {

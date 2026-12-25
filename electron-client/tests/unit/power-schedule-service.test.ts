@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { PowerScheduleService } from '../../src/main/services/power-schedule-service.js'
+import { PowerScheduleService, type PowerScheduleNotification, type PowerScheduleNotifier } from '../../src/main/services/power-schedule-service.js'
+import {
+  buildPowerScheduleWarningHtml,
+  formatPowerScheduleCountdownSeconds,
+  parsePowerScheduleWarningActionUrl
+} from '../../src/main/windows/power-schedule-warning.js'
 import { validateMethodParams } from '../../src/contracts/method-params.js'
 import { isPlatformSupportedMethod, type CallerIdentity } from '../../src/contracts/capabilities.js'
 import { selectSdkMethodRoute } from '../../src/contracts/sdk-method-routing.js'
@@ -8,8 +13,9 @@ import type { SystemPowerAction } from '../../src/main/services/system-service.j
 
 const caller: CallerIdentity = { type: 'plugin', webContentsId: 1, pluginId: 'shutdown-timer' }
 
-function fixture(platform: NodeJS.Platform = 'win32') {
+function fixture(platform: NodeJS.Platform = 'win32', notifier?: PowerScheduleNotifier) {
   const executed: Array<{ action: SystemPowerAction; options: { force?: boolean; timeout?: number } }> = []
+  const notifications: PowerScheduleNotification[] = []
   let failMessage: string | null = null
   const service = new PowerScheduleService(
     {
@@ -18,11 +24,13 @@ function fixture(platform: NodeJS.Platform = 'win32') {
         executed.push({ action, options })
       }
     },
-    platform
+    platform,
+    notifier ?? ((notice) => { notifications.push(notice) })
   )
   return {
     service,
     executed,
+    notifications,
     setFail(msg: string | null) {
       failMessage = msg
     }
@@ -178,4 +186,287 @@ test('不支持的平台拒绝创建定时电源计划', () => {
     () => service.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 60 }, caller),
     /not supported/i
   )
+})
+
+test('timeMode 参数校验与回显：schedule 支持 countdown/clock（默认 countdown），status/cancel 拒绝携带', () => {
+  validateMethodParams('system_power_schedule', { op: 'schedule', action: 'shutdown', delaySeconds: 60, timeMode: 'countdown' })
+  validateMethodParams('system_power_schedule', { op: 'schedule', action: 'restart', delaySeconds: 120, timeMode: 'clock' })
+  for (const bad of [
+    { op: 'schedule', action: 'shutdown', delaySeconds: 60, timeMode: 'manual' },
+    { op: 'schedule', action: 'shutdown', delaySeconds: 60, timeMode: 1 },
+    { op: 'status', timeMode: 'countdown' },
+    { op: 'cancel', timeMode: 'clock' }
+  ]) {
+    assert.throws(() => validateMethodParams('system_power_schedule', bad))
+  }
+
+  const { service } = fixture('win32')
+  try {
+    const defaultMode = service.execute({ op: 'schedule', action: 'lock', delaySeconds: 30 }, caller)
+    assert.equal(defaultMode.task?.timeMode, 'countdown')
+
+    const clockMode = service.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 120, timeMode: 'clock' }, caller)
+    assert.equal(clockMode.task?.timeMode, 'clock')
+    assert.equal(service.execute({ op: 'status' }, caller).task?.timeMode, 'clock')
+
+    assert.throws(() => service.execute({ op: 'status', timeMode: 'clock' }, caller))
+    assert.throws(() => service.execute({ op: 'cancel', timeMode: 'countdown' }, caller))
+    assert.throws(() => service.execute({ op: 'schedule', action: 'lock', delaySeconds: 10, timeMode: 'bad' as unknown as 'clock' }, caller))
+  } finally {
+    service.stop()
+  }
+})
+
+test('关机/重启 60 秒到点预警：delay > 90 精准触发，delay <= 90 或其他动作不预警，取消/替换同步清理', async (t) => {
+  // 2026-10-20 10:00:00 本地时间，确保 HH:mm 格式可断言
+  const baseNow = new Date(2026, 9, 20, 10, 0, 0, 0).getTime()
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: baseNow })
+  const { service, executed, notifications } = fixture('win32')
+  try {
+    // 1. shutdown 150 秒（> 90）：在 +90s（执行前 60s）发一次预警，+150s 才真正执行
+    service.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 150, timeMode: 'clock' }, caller)
+    t.mock.timers.tick(89_000)
+    assert.equal(notifications.length, 0)
+    t.mock.timers.tick(1_000)
+    assert.equal(notifications.length, 1)
+    assert.match(notifications[0]!.title, /即将关机|Shutting down soon/)
+    assert.match(notifications[0]!.message, /10:02/)
+    assert.match(notifications[0]!.message, /取消定时|cancel timer/i)
+    assert.equal(executed.length, 0)
+
+    t.mock.timers.tick(60_000)
+    await Promise.resolve()
+    assert.equal(executed.length, 1)
+    assert.equal(notifications.length, 1, '同一计划只发一次预警')
+
+    // 2. restart 120 秒：触发重启预警
+    notifications.length = 0
+    service.execute({ op: 'schedule', action: 'restart', delaySeconds: 120 }, caller)
+    t.mock.timers.tick(60_000)
+    assert.equal(notifications.length, 1)
+    assert.match(notifications[0]!.title, /即将重启|Restarting soon/)
+    service.execute({ op: 'cancel' }, caller)
+
+    // 3. delay <= 90（临界值 90 秒）不触发预警
+    notifications.length = 0
+    service.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 90 }, caller)
+    t.mock.timers.tick(89_000)
+    assert.equal(notifications.length, 0)
+    t.mock.timers.tick(1_000)
+    await Promise.resolve()
+    assert.equal(notifications.length, 0)
+    assert.equal(executed.length, 2)
+
+    // 4. 非 shutdown/restart（如 sleep 300 秒）不触发预警
+    notifications.length = 0
+    service.execute({ op: 'schedule', action: 'sleep', delaySeconds: 300 }, caller)
+    t.mock.timers.tick(299_000)
+    assert.equal(notifications.length, 0)
+    service.execute({ op: 'cancel' }, caller)
+
+    // 5. 取消后预警定时器被清理，到达原预警时刻不发通知
+    notifications.length = 0
+    service.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 120 }, caller)
+    t.mock.timers.tick(30_000)
+    service.execute({ op: 'cancel' }, caller)
+    t.mock.timers.tick(120_000)
+    assert.equal(notifications.length, 0)
+
+    // 6. 被新计划替换后，旧计划的预警定时器被清理不误触发
+    notifications.length = 0
+    service.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 120 }, caller)
+    t.mock.timers.tick(30_000)
+    service.execute({ op: 'schedule', action: 'lock', delaySeconds: 180 }, caller)
+    t.mock.timers.tick(60_000)
+    assert.equal(notifications.length, 0, '被替换的关机计划不应在原 60s 预警点发通知')
+  } finally {
+    service.stop()
+  }
+})
+
+test('执行失败发送系统通知；notifier 同步抛错或异步拒绝只记日志不影响调度', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 5_000_000 })
+  const errors: unknown[][] = []
+  t.mock.method(console, 'error', (...args: unknown[]) => { errors.push(args) })
+
+  // 1. 电源动作执行失败时发失败通知
+  const failedFixture = fixture('win32')
+  try {
+    failedFixture.setFail('权限被拒绝')
+    failedFixture.service.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 10 }, caller)
+    t.mock.timers.tick(10_000)
+    await Promise.resolve()
+    assert.equal(failedFixture.notifications.length, 1)
+    assert.match(failedFixture.notifications[0]!.message, /权限被拒绝/)
+    assert.equal(failedFixture.service.execute({ op: 'status' }, caller).lastError?.message, '权限被拒绝')
+  } finally {
+    failedFixture.service.stop()
+  }
+
+  // 2. notifier 同步抛错不阻断调度执行
+  const syncThrow = fixture('win32', () => { throw new Error('通知通道不可用') })
+  try {
+    syncThrow.service.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 120 }, caller)
+    t.mock.timers.tick(60_000)
+    assert.equal(syncThrow.service.execute({ op: 'status' }, caller).active, true)
+    t.mock.timers.tick(60_000)
+    await Promise.resolve()
+    assert.equal(syncThrow.executed.length, 1)
+    assert.ok(errors.some(args => String(args[0]).includes('[power-schedule]')))
+  } finally {
+    syncThrow.service.stop()
+  }
+
+  // 3. notifier 返回 rejected Promise 也不阻断调度执行且无未处理拒绝
+  const asyncReject = fixture('win32', () => Promise.reject(new Error('异步通知超时')))
+  try {
+    asyncReject.service.execute({ op: 'schedule', action: 'restart', delaySeconds: 120 }, caller)
+    t.mock.timers.tick(60_000)
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(asyncReject.service.execute({ op: 'status' }, caller).active, true)
+    t.mock.timers.tick(60_000)
+    await Promise.resolve()
+    assert.equal(asyncReject.executed.length, 1)
+  } finally {
+    asyncReject.service.stop()
+  }
+})
+
+test('双阶段预警：5 分钟提前通知 + 60 秒交互弹窗支持取消、延后 10 分钟与失败回退通知', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: new Date(2026, 5, 1, 14, 0, 0).getTime() })
+  t.mock.method(console, 'error', () => {})
+
+  // 1. 弹窗选择 cancel：立即取消计划并清除原执行定时器
+  const cancelNotes: Array<{ title: string; message: string }> = []
+  const cancelExecuted: string[] = []
+  let cancelPrompts = 0
+  const cancelSvc = new PowerScheduleService(
+    { execute: async (action) => { cancelExecuted.push(action) } },
+    'win32',
+    (n) => { cancelNotes.push(n) },
+    async () => { cancelPrompts += 1; return 'cancel' }
+  )
+  try {
+    cancelSvc.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 600 }, caller)
+    t.mock.timers.tick(299_000)
+    assert.equal(cancelNotes.length, 0)
+    t.mock.timers.tick(1_000)
+    assert.equal(cancelNotes.length, 1, '剩余 5 分钟发提前预警通知')
+    assert.match(cancelNotes[0]!.message, /5 分钟|5 minutes/i)
+    t.mock.timers.tick(240_000)
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(cancelPrompts, 1, '剩余 60 秒弹出交互对话框')
+    assert.equal(cancelSvc.execute({ op: 'status' }, caller).active, false, '选择取消后计划应立即清除')
+    t.mock.timers.tick(120_000)
+    assert.equal(cancelExecuted.length, 0, '原执行点不再触发')
+  } finally {
+    cancelSvc.stop()
+  }
+
+  // 2. 弹窗选择 postpone：计划延后 10 分钟（原剩余 60s + 600s = 660s）
+  const postNotes: Array<{ title: string; message: string }> = []
+  const postExecuted: string[] = []
+  let nextChoice: 'postpone' | 'proceed' = 'postpone'
+  const postSvc = new PowerScheduleService(
+    { execute: async (action) => { postExecuted.push(action) } },
+    'win32',
+    (n) => { postNotes.push(n) },
+    async () => nextChoice
+  )
+  try {
+    postSvc.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 180 }, caller)
+    t.mock.timers.tick(120_000)
+    await Promise.resolve()
+    await Promise.resolve()
+    const status = postSvc.execute({ op: 'status' }, caller)
+    assert.equal(status.active, true)
+    assert.equal(status.task?.delaySeconds, 660)
+    assert.equal(postExecuted.length, 0)
+    nextChoice = 'proceed'
+    t.mock.timers.tick(660_000)
+    await Promise.resolve()
+    assert.equal(postExecuted.length, 1, '延后到期后正常执行')
+  } finally {
+    postSvc.stop()
+  }
+
+  // 3. 弹窗抛错：回退普通系统通知，不阻断原计划
+  const fallbackNotes: Array<{ title: string; message: string }> = []
+  const fallbackExecuted: string[] = []
+  const fallbackSvc = new PowerScheduleService(
+    { execute: async (action) => { fallbackExecuted.push(action) } },
+    'win32',
+    (n) => { fallbackNotes.push(n) },
+    async () => { throw new Error('dialog unavailable') }
+  )
+  try {
+    fallbackSvc.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 120 }, caller)
+    t.mock.timers.tick(60_000)
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(fallbackNotes.length, 1)
+    assert.equal(fallbackSvc.execute({ op: 'status' }, caller).active, true)
+    t.mock.timers.tick(60_000)
+    await Promise.resolve()
+    assert.equal(fallbackExecuted.length, 1)
+  } finally {
+    fallbackSvc.stop()
+  }
+})
+
+test('60 秒倒计时弹窗辅助函数：秒数计算、HTML 渲染与安全动作解析、外部取消触发 AbortSignal', async (t) => {
+  const now = 10_000_000
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now })
+
+  assert.equal(formatPowerScheduleCountdownSeconds(now + 60_000, now), 60)
+  assert.equal(formatPowerScheduleCountdownSeconds(now + 59_100, now), 60)
+  assert.equal(formatPowerScheduleCountdownSeconds(now + 59_000, now), 59)
+  assert.equal(formatPowerScheduleCountdownSeconds(now + 100, now), 1)
+  assert.equal(formatPowerScheduleCountdownSeconds(now - 500, now), 0)
+
+  assert.equal(parsePowerScheduleWarningActionUrl('ztools-power-warning://action/proceed'), 'proceed')
+  assert.equal(parsePowerScheduleWarningActionUrl('ztools-power-warning://action/postpone'), 'postpone')
+  assert.equal(parsePowerScheduleWarningActionUrl('ztools-power-warning://action/cancel'), 'cancel')
+  assert.equal(parsePowerScheduleWarningActionUrl('ztools-power-warning://action/evil'), null)
+  assert.equal(parsePowerScheduleWarningActionUrl('https://example.com'), null)
+
+  const html = buildPowerScheduleWarningHtml({
+    title: '即将执行定时关机',
+    actionLabel: '关机',
+    formattedTime: '16:45',
+    bodyTemplate: '电脑将在 {seconds} 后执行{action}，请尽快保存未保存的工作。',
+    btnProceed: '继续执行',
+    btnPostpone: '延后 10 分钟',
+    btnCancel: '取消计划',
+    executeAtMs: now + 60_000,
+    totalSeconds: 60,
+    locale: 'zh-CN'
+  })
+  assert.match(html, /class="countdown-pill"[^>]*>60s<\/span>/)
+  assert.doesNotMatch(html, /16:45/, '不应再重复显示括号时刻')
+  assert.equal((html.match(/id="countdownPill"/g) ?? []).length, 1, '弹窗内只保留一处倒计时胶囊')
+  assert.match(html, /tabular-nums/)
+
+  // 外部取消计划时，正在打开的弹窗必须收到 AbortSignal，且不会触发失败回退通知
+  let observedSignal: AbortSignal | undefined
+  const abortNotes: Array<{ title: string; message: string }> = []
+  const abortSvc = new PowerScheduleService(
+    { execute: async () => {} },
+    'win32',
+    (n) => { abortNotes.push(n) },
+    ({ signal }) => new Promise(() => { observedSignal = signal })
+  )
+  try {
+    abortSvc.execute({ op: 'schedule', action: 'shutdown', delaySeconds: 120 }, caller)
+    t.mock.timers.tick(60_000)
+    assert.ok(observedSignal, '应向 warningPrompter 传入 AbortSignal')
+    assert.equal(observedSignal?.aborted, false)
+    abortSvc.execute({ op: 'cancel' }, caller)
+    assert.equal(observedSignal?.aborted, true, '外部取消计划应中止仍在展示的倒计时弹窗')
+    assert.equal(abortNotes.length, 0)
+  } finally {
+    abortSvc.stop()
+  }
 })

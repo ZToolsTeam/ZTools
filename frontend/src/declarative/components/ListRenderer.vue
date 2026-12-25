@@ -1,7 +1,7 @@
 <template>
   <div class="flex flex-col h-full overflow-hidden select-none">
     <!-- 第一段 Row 1：置顶统一搜索栏 + 内嵌视图切换胶囊 + 作用域下拉选择器（固定 40px，有无下拉框高度一致） -->
-    <div class="decl-search-bar h-10 flex-shrink-0 px-3.5 border-b border-[var(--rc-card-border)] flex items-center gap-2.5 bg-[var(--rc-surface-subtle)]">
+    <div class="decl-search-bar h-10 flex-shrink-0 px-4 border-b border-[var(--rc-card-border)] flex items-center gap-2.5 bg-[var(--rc-surface-subtle)]">
       <DeclarativeIcon icon="magnifying-glass" :size="16" class="text-[var(--rc-text-muted)] flex-shrink-0" />
       <input
         ref="searchInputRef"
@@ -72,10 +72,10 @@
       <SpinnerIcon v-if="descriptor.props?.isLoading" class="w-4 h-4 text-[var(--rc-text-muted)] flex-shrink-0" aria-hidden="true" />
     </div>
 
-    <!-- 第一段 Row 2：单行极简全局状态条 (28px，左摘要 + 右 1~2 个全局动作，遵循黄金法则 1/2/3) -->
+    <!-- 第一段 Row 2：单行极简全局状态条（左摘要 + 右 1~2 个全局动作，遵循黄金法则 1/2/3）；只有文字时高 30，右侧有 28px 控件时高 37 -->
     <div
       v-if="hasCompactSubHeader"
-      class="px-3.5 py-1.5 border-b border-[var(--rc-card-border)] bg-[var(--rc-surface-subtle)] flex items-center justify-between gap-2 text-[length:var(--rc-fs-caption)] min-w-0 flex-shrink-0"
+      class="min-h-[30px] px-4 py-1 border-b border-[var(--rc-card-border)] bg-[var(--rc-surface-subtle)] flex items-center justify-between gap-2 text-[length:var(--rc-fs-caption)] min-w-0 flex-shrink-0"
     >
       <div class="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
         <!-- 优先展示单行融合摘要 summaryText -->
@@ -125,10 +125,7 @@
           :key="act.id || act.label || act.title"
           type="button"
           :disabled="act.disabled"
-          class="decl-global-action-btn px-2 py-0.5 rounded-md text-[length:var(--rc-fs-caption)] font-medium transition-all flex items-center gap-1 whitespace-nowrap"
-          :class="{
-            'opacity-40 cursor-not-allowed': act.disabled
-          }"
+          class="decl-global-action-btn h-7 px-2 rounded-md text-[length:var(--rc-fs-caption)] font-medium transition-all flex items-center gap-1 whitespace-nowrap"
           @click="runGlobalAction(act)"
         >
           <span>{{ cleanUiText(act.label || act.title) }}</span>
@@ -180,12 +177,13 @@
               :data-decl-field-id="field.id || undefined"
               class="flex items-start justify-between gap-2 py-0.5 border-b border-[var(--rc-border-subtle)] last:border-b-0"
             >
-              <span class="text-xs text-[var(--rc-text-secondary)] font-medium flex-shrink-0 pt-0.5">
+              <!-- 行高与右侧控件同为 28：单行时与控件居中对齐，右侧是多行说明时仍跟首行对齐 -->
+              <span class="text-xs leading-7 text-[var(--rc-text-secondary)] font-medium flex-shrink-0">
                 {{ cleanUiText(field.label) }}
               </span>
 
               <!-- 右侧参数控件与可选行内辅助动作按钮 -->
-              <div class="flex items-center justify-end gap-1.5 min-w-0">
+              <div class="flex items-center justify-end gap-1.5 min-w-0 min-h-7">
                 <!-- 下拉选择型参数 -->
                 <RcSelect
                   v-if="field.type === 'select' && field.options"
@@ -216,7 +214,7 @@
                 <input
                   v-else-if="field.type === 'text' && typeof field.onChange === 'function'"
                   type="text"
-                  class="px-2 py-1 text-[length:var(--rc-fs-caption)] text-[var(--rc-text-primary)] placeholder:text-[var(--rc-text-muted)] bg-[var(--rc-surface)] border border-[var(--rc-border)] focus:border-[var(--rc-accent)] disabled:opacity-50 disabled:cursor-not-allowed rounded-md outline-none min-w-0 w-[160px] max-w-[175px] transition-colors decl-field-input"
+                  class="h-7 px-2 text-[length:var(--rc-fs-caption)] text-[var(--rc-text-primary)] placeholder:text-[var(--rc-text-faint)] bg-[var(--rc-surface)] border border-[var(--rc-border)] disabled:opacity-[var(--rc-disabled-opacity)] disabled:cursor-not-allowed rounded-md outline-none min-w-0 w-[160px] max-w-[175px] transition-colors decl-field-input"
                   :class="{ 'has-field-action': Boolean(field.action) }"
                   :value="field.value == null ? '' : String(field.value)"
                   :placeholder="field.placeholder ? cleanUiText(field.placeholder) : ''"
@@ -235,7 +233,7 @@
                 </span>
                 <span
                   v-else
-                  class="px-2 py-0.5 text-[length:var(--rc-fs-caption)] leading-snug text-right text-[var(--rc-text-secondary)] bg-[var(--rc-surface-hover)] border border-[var(--rc-card-border)] rounded-md min-w-0 whitespace-normal break-words decl-field-text"
+                  class="px-2 py-1 text-[length:var(--rc-fs-caption)] leading-snug text-right text-[var(--rc-text-secondary)] bg-[var(--rc-surface-hover)] border border-[var(--rc-card-border)] rounded-md min-w-0 whitespace-normal break-words decl-field-text"
                 >
                   {{ displayText(field.value) }}
                 </span>
@@ -346,7 +344,7 @@
             <!-- 分组标题：11px 弱化纯文字，不加背景与边框；支持折叠、手柄拖拽与右侧轻量操作 -->
             <div
               v-if="sec.title || sec.collapsible || sec.checkable || sec.headerActions.length > 0 || sec.onMoveUp || sec.onMoveDown"
-              class="decl-section-title px-2.5 pt-1 pb-0.5 text-[length:var(--rc-fs-caption)] font-medium text-[var(--rc-text-muted)] flex items-center justify-between gap-2"
+              class="decl-section-title px-2 pt-1 pb-0.5 text-[length:var(--rc-fs-caption)] font-medium text-[var(--rc-text-muted)] flex items-center justify-between gap-2"
               :class="{
                 'is-collapsible cursor-pointer': sec.collapsible
               }"
@@ -489,7 +487,7 @@
                 role="option"
                 :aria-selected="selectedItem === item ? 'true' : 'false'"
                 :data-decl-row-active="item.props?.active ? 'true' : undefined"
-                class="decl-row flex items-center justify-between pl-2 pr-2.5 py-2 rounded-[var(--rc-radius-md)] text-sm cursor-pointer transition-colors duration-100"
+                class="decl-row flex items-center justify-between pl-[7px] pr-2.5 py-2 rounded-[var(--rc-radius-md)] text-sm cursor-pointer transition-colors duration-100"
                 :class="{
                   'is-card-row': isCardSectionLayout,
                   'is-selected': selectedItem === item,
@@ -502,7 +500,7 @@
                 @contextmenu.prevent="handleContextMenu(item, $event)"
               >
                 <!-- 左侧选中标记（与悬浮条一致的小方块）、激活态前置勾选徽标、复选框、图标与文本 -->
-                <div class="flex items-center gap-2 min-w-0 flex-1 overflow-hidden pr-2">
+                <div class="decl-row-main flex items-center gap-2 min-w-0 flex-1 overflow-hidden pr-2">
                   <span class="decl-row-marker mr-1" aria-hidden="true"></span>
                   <span
                     v-if="item.props?.active"
@@ -541,19 +539,13 @@
                   </div>
                 </div>
 
-                <!-- 右侧 Accessories：与右栏明细共用同一组件 -->
-                <div v-if="item.props?.accessories?.length" class="flex items-center gap-1.5 flex-shrink-0 max-w-[45%] overflow-hidden">
-                  <ListAccessory v-for="(acc, aIdx) in item.props.accessories" :key="aIdx" :accessory="acc" />
-                </div>
-
-                <!-- 行尾快捷操作区：宽列表单/双动作直接展示按钮，>=3 动作主按钮+···；非激活行仅悬停/选中显现 -->
+                <!-- 次要行尾按钮放在 Accessories 左侧，避免不同行的按钮数量差异导致右侧标签与主按钮列错位 -->
                 <div
-                  v-if="canShowInlineRowActions && getRowActions(item).length > 0"
-                  class="decl-row-actions flex items-center gap-1.5 flex-shrink-0 ml-1"
+                  v-if="canShowInlineRowActions && getRowActions(item).length === 2"
+                  class="decl-row-actions flex items-center flex-shrink-0 mr-1"
                   :class="{ 'is-keep-visible': isRowKeepVisible(item) }"
                 >
                   <button
-                    v-if="getRowActions(item).length === 2"
                     type="button"
                     data-decl-row-secondary
                     class="decl-row-action-btn is-secondary"
@@ -569,6 +561,19 @@
                     />
                     <span class="truncate">{{ resolveActionTitle(getRowActions(item)[1]) }}</span>
                   </button>
+                </div>
+
+                <!-- 右侧 Accessories：与右栏明细共用同一组件 -->
+                <div v-if="item.props?.accessories?.length" class="flex items-center justify-end gap-1.5 flex-shrink-0 max-w-[45%] overflow-hidden">
+                  <ListAccessory v-for="(acc, aIdx) in item.props.accessories" :key="aIdx" :accessory="acc" />
+                </div>
+
+                <!-- 行尾快捷操作区：宽列表单/双动作直接展示按钮，>=3 动作主按钮+···；非激活行仅悬停/选中显现 -->
+                <div
+                  v-if="canShowInlineRowActions && getRowActions(item).length > 0"
+                  class="decl-row-actions flex items-center gap-1.5 flex-shrink-0 ml-1"
+                  :class="{ 'is-keep-visible': isRowKeepVisible(item) }"
+                >
                   <button
                     type="button"
                     data-decl-row-primary
@@ -602,6 +607,7 @@
                       <circle cx="13" cy="8" r="1.25" />
                     </svg>
                   </button>
+                  <span v-else class="w-6 flex-shrink-0" aria-hidden="true" />
                 </div>
                 <button
                   v-else-if="hasRowActions(item)"
@@ -652,7 +658,7 @@
         <!-- 右栏顶部状态与全选控制栏：插件没写标题、也不可全选时不显示 -->
         <div
           v-if="subListData.title || subListData.subtitle || subListData.checkable"
-          class="px-3.5 py-1.5 border-b border-[var(--rc-card-border)] flex items-center justify-between gap-2 bg-[var(--rc-surface-subtle)] decl-sublist-head"
+          class="px-4 py-1.5 border-b border-[var(--rc-card-border)] flex items-center justify-between gap-2 bg-[var(--rc-surface-subtle)] decl-sublist-head"
         >
           <div class="flex items-center gap-2 min-w-0">
             <DeclCheckbox
@@ -683,7 +689,7 @@
             :ref="el => registerSubItemEl(fItem, el)"
             role="option"
             :aria-selected="selectedSubItem === fItem ? 'true' : 'false'"
-            class="decl-row flex items-center justify-between pl-2 pr-3 py-2 rounded-[var(--rc-radius-md)] text-sm cursor-pointer transition-colors duration-100"
+            class="decl-row flex items-center justify-between pl-[7px] pr-3 py-2 rounded-[var(--rc-radius-md)] text-sm cursor-pointer transition-colors duration-100"
             :class="{
               'is-selected': selectedSubItem === fItem,
               'is-dim': selectedSubItem === fItem && isNavPaneActive
@@ -694,7 +700,7 @@
             @contextmenu.prevent="handleSubContextMenu(fItem, $event)"
           >
             <!-- 左侧选中标记 + 复选框/线性锁图标 + 标题与副标题 -->
-            <div class="flex items-center gap-2.5 min-w-0 flex-1 overflow-hidden pr-3">
+            <div class="decl-row-main flex items-center gap-2.5 min-w-0 flex-1 overflow-hidden pr-3">
               <span class="decl-row-marker mr-0.5" aria-hidden="true"></span>
               <DeclCheckbox
                 v-if="fItem.props?.checkable"
@@ -731,19 +737,13 @@
               </div>
             </div>
 
-            <!-- 右侧 Accessories：与左栏共用同一组件 -->
-            <div v-if="fItem.props?.accessories?.length" class="flex items-center gap-2 flex-shrink-0 max-w-[45%] overflow-hidden">
-              <ListAccessory v-for="(acc, aIdx) in fItem.props.accessories" :key="aIdx" :accessory="acc" />
-            </div>
-
-            <!-- 右栏行尾快捷操作区（同样遵循单/双动作直出 + >=3 主按钮与···） -->
+            <!-- 次要行尾按钮放在 Accessories 左侧，对齐右侧标签与主按钮列 -->
             <div
-              v-if="getRowActions(fItem).length > 0"
-              class="decl-row-actions flex items-center gap-1.5 flex-shrink-0 ml-1"
+              v-if="getRowActions(fItem).length === 2"
+              class="decl-row-actions flex items-center flex-shrink-0 mr-1"
               :class="{ 'is-keep-visible': isRowKeepVisible(fItem) }"
             >
               <button
-                v-if="getRowActions(fItem).length === 2"
                 type="button"
                 data-decl-row-secondary
                 class="decl-row-action-btn is-secondary"
@@ -759,6 +759,19 @@
                 />
                 <span class="truncate">{{ resolveActionTitle(getRowActions(fItem)[1]) }}</span>
               </button>
+            </div>
+
+            <!-- 右侧 Accessories：与左栏共用同一组件 -->
+            <div v-if="fItem.props?.accessories?.length" class="flex items-center justify-end gap-2 flex-shrink-0 max-w-[45%] overflow-hidden">
+              <ListAccessory v-for="(acc, aIdx) in fItem.props.accessories" :key="aIdx" :accessory="acc" />
+            </div>
+
+            <!-- 右栏行尾快捷操作区（同样遵循单/双动作直出 + >=3 主按钮与···） -->
+            <div
+              v-if="getRowActions(fItem).length > 0"
+              class="decl-row-actions flex items-center gap-1.5 flex-shrink-0 ml-1"
+              :class="{ 'is-keep-visible': isRowKeepVisible(fItem) }"
+            >
               <button
                 type="button"
                 data-decl-row-primary
@@ -792,6 +805,7 @@
                   <circle cx="13" cy="8" r="1.25" />
                 </svg>
               </button>
+              <span v-else class="w-6 flex-shrink-0" aria-hidden="true" />
             </div>
           </div>
 
@@ -2189,11 +2203,16 @@ defineExpose({
   color: var(--rc-btn-ghost-text);
 }
 
+.decl-global-action-btn:disabled {
+  opacity: var(--rc-disabled-opacity);
+  cursor: not-allowed;
+}
+
 .decl-field-action-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 26px;
+  height: 28px;
   padding: 0 8px;
   border-radius: var(--rc-radius-md);
   border: 1px solid var(--rc-btn-secondary-border);
@@ -2207,7 +2226,7 @@ defineExpose({
 }
 
 .decl-field-action-btn.is-icon-only {
-  width: 26px;
+  width: 28px;
   padding: 0;
 }
 
@@ -2218,8 +2237,13 @@ defineExpose({
 }
 
 .decl-field-action-btn:disabled {
-  opacity: 0.5;
+  opacity: var(--rc-disabled-opacity);
   cursor: not-allowed;
+}
+
+.decl-field-input:focus {
+  border-color: transparent;
+  box-shadow: var(--rc-focus-ring);
 }
 
 /*
@@ -2307,20 +2331,27 @@ defineExpose({
 .decl-row-action-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
   max-width: 128px;
-  height: 26px;
+  height: 24px;
   padding: 0 9px;
   border-radius: var(--rc-radius-sm);
   border: 1px solid var(--rc-border);
   background: var(--rc-surface);
   color: var(--rc-text-primary);
-  font-size: 12px;
+  font-size: var(--rc-fs-small);
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.decl-row-action-btn.is-primary,
+.decl-row-action-btn.is-stop {
+  width: 120px;
+  max-width: 120px;
 }
 
 .decl-row-action-btn.is-secondary {
@@ -2330,19 +2361,19 @@ defineExpose({
 
 .decl-row-action-btn:hover {
   border-color: var(--rc-accent);
-  color: var(--rc-accent);
+  color: var(--rc-accent-text);
   background: var(--rc-accent-subtle);
 }
 
 .decl-row.is-selected .decl-row-action-btn.is-primary {
-  background: var(--rc-accent);
-  border-color: var(--rc-accent);
-  color: var(--rc-accent-contrast);
+  background: var(--rc-btn-primary-bg);
+  border-color: var(--rc-btn-primary-border);
+  color: var(--rc-btn-primary-text);
+  outline-offset: 2px;
 }
 
 .decl-row.is-selected .decl-row-action-btn.is-primary:hover {
-  background: var(--rc-accent-hover);
-  border-color: var(--rc-accent-hover);
+  background: var(--rc-btn-primary-bg-hover);
 }
 
 .decl-row-action-btn.is-stop {
@@ -2406,6 +2437,12 @@ defineExpose({
   border-radius: 4px;
   background: color-mix(in srgb, var(--rc-accent) 16%, transparent);
   color: var(--rc-accent);
+}
+
+/* 选中标记紧贴左边缘，光晕会被 overflow 切掉半边：把裁切范围往左扩到行边缘，占位不变 */
+.decl-row-main {
+  margin-left: -7px;
+  padding-left: 7px;
 }
 
 /* 选中标记：与悬浮条 .launcher-marker 相同的小方块与间距（距行左边 8px、到右侧内容 12px），未选中时透明占位 */
@@ -2478,10 +2515,9 @@ defineExpose({
   cursor: grabbing;
 }
 
-.decl-section-toggle-btn:focus-visible {
-  outline: 1px solid var(--rc-accent);
+.decl-section-toggle-btn {
+  border-radius: var(--rc-radius-xs);
   outline-offset: 2px;
-  border-radius: var(--rc-radius-sm);
 }
 
 .decl-section-action-btn,
@@ -2535,7 +2571,7 @@ defineExpose({
 
 .decl-section-title:hover .decl-section-move-btn:disabled,
 .decl-section-title:focus-within .decl-section-move-btn:disabled {
-  opacity: 0.32;
+  opacity: var(--rc-disabled-opacity);
   pointer-events: auto;
   cursor: not-allowed;
 }
@@ -2547,14 +2583,8 @@ defineExpose({
   color: var(--rc-text-primary);
 }
 
-.decl-section-action-btn:focus-visible,
-.decl-section-move-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--rc-focus-ring);
-}
-
 .decl-section-action-btn:disabled {
-  opacity: 0.35;
+  opacity: var(--rc-disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -2599,7 +2629,7 @@ defineExpose({
 
 .decl-row.is-card-row {
   min-height: 32px;
-  padding: 5px 8px 5px 6px;
+  padding: 5px 8px 5px 5px;
 }
 
 .decl-section-card-empty {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+import { config, mount, flushPromises } from '@vue/test-utils'
 import { ref, computed } from 'vue'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { createPinia, setActivePinia } from 'pinia'
@@ -7,13 +7,16 @@ import { createPinia, setActivePinia } from 'pinia'
 const items = ref([])
 const pinned = ref([])
 const pinnedEntriesRef = ref([])
+const commandCandidatesRef = ref([])
 const searching = ref(false)
 const searchError = ref('')
 const searchQuery = ref('')
 const toggleItemPinMock = vi.fn().mockResolvedValue({ success: true, pinned: true })
 const setItemPinnedMock = vi.fn().mockImplementation(async (_item, next) => ({ success: true, pinned: next }))
 const reorderPinnedMock = vi.fn().mockResolvedValue({ success: true })
+const reorderPinnedInSubsetMock = vi.fn()
 const prepareItemForLaunchMock = vi.fn(async (item) => item)
+const recordUsageMock = vi.fn()
 
 function resolveMockPinKey(item) {
   if (item?.pinKey) return item.pinKey
@@ -49,6 +52,37 @@ function restorePinnedEntriesImpl(snapshot) {
   pinned.value = snapshot.map((r) => byKey.get(r.pinKey)).filter(Boolean)
 }
 
+async function reorderPinnedInSubsetImpl(subsetKeys, nextSubsetKeys, options = {}) {
+  reorderPinnedInSubsetMock(subsetKeys, nextSubsetKeys, options)
+  const keySet = new Set(subsetKeys)
+  const currentEntries = [...pinnedEntriesRef.value]
+  const slots = []
+  const byKey = new Map()
+  for (let i = 0; i < currentEntries.length; i++) {
+    const rec = currentEntries[i]
+    if (keySet.has(rec.pinKey)) {
+      slots.push(i)
+      byKey.set(rec.pinKey, rec)
+    }
+  }
+  const ordered = nextSubsetKeys.map((k) => byKey.get(k)).filter(Boolean)
+  if (slots.length === ordered.length && slots.length > 0) {
+    for (let i = 0; i < slots.length; i++) {
+      currentEntries[slots[i]] = ordered[i]
+    }
+    pinnedEntriesRef.value = currentEntries
+    const byPin = new Map(pinned.value.map((x) => [resolveMockPinKey(x), x]))
+    pinned.value = currentEntries.map((r) => byPin.get(r.pinKey)).filter(Boolean)
+  }
+  const fullOrder = currentEntries.map((r) => r.pinKey)
+  return reorderPinnedMock(fullOrder, options)
+}
+
+function applyPinnedEntriesSnapshotImpl(entries) {
+  if (!Array.isArray(entries)) return
+  pinnedEntriesRef.value = [...entries]
+}
+
 let useRealCommandSearch = false
 
 vi.mock('@/composables/useCommandSearch', async importOriginal => {
@@ -68,16 +102,19 @@ vi.mock('@/composables/useCommandSearch', async importOriginal => {
         filteredItems: computed(() => items.value),
         pinnedEntries: pinnedEntriesRef,
         pinnedItems: computed(() => pinned.value),
+        commandCandidates: computed(() => commandCandidatesRef.value),
+        applyPinnedEntriesSnapshot: (...callArgs) => applyPinnedEntriesSnapshotImpl(...callArgs),
         setItemPinned: (...callArgs) => setItemPinnedMock(...callArgs),
         toggleItemPin: (...callArgs) => toggleItemPinMock(...callArgs),
         reorderPinned: (...callArgs) => reorderPinnedMock(...callArgs),
+        reorderPinnedInSubset: (...callArgs) => reorderPinnedInSubsetImpl(...callArgs),
         swapPinnedKeys: (...callArgs) => swapPinnedKeysImpl(...callArgs),
         restorePinnedEntries: (...callArgs) => restorePinnedEntriesImpl(...callArgs),
         refreshPanelData: vi.fn().mockResolvedValue(),
         prepareItemForLaunch: (...callArgs) => prepareItemForLaunchMock(...callArgs),
         search: vi.fn(),
         clearSearch: () => { searchQuery.value = '' },
-        recordUsage: vi.fn(),
+        recordUsage: (...callArgs) => recordUsageMock(...callArgs),
         highlightParts: item => [{ text: item?.name || item?.title || '', hit: false }]
       }
     }
@@ -129,7 +166,7 @@ import { createPluginSessionHolder } from '@/declarative/pluginSession'
 
 const Empty = { template: '<div />' }
 
-async function mountLauncher() {
+async function mountLauncher(stubs = { DeclarativeView: true }) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -144,7 +181,7 @@ async function mountLauncher() {
   router.push('/launcher')
   await router.isReady()
   const wrapper = mount(LauncherBar, {
-    global: { plugins: [router], stubs: { DeclarativeView: true } },
+    global: { plugins: [router], stubs },
     attachTo: document.body
   })
   await flushPromises()
@@ -162,6 +199,43 @@ const pick = (panel, title) => panel.props('actions').find((a) => a.props.title 
 describe('LauncherBar 子命令桥接结果', () => {
   beforeEach(() => { setActivePinia(createPinia()); searchQuery.value = '原搜索' })
   afterEach(() => { vi.restoreAllMocks(); delete globalThis.__ZTOOLS_PLATFORM_OVERRIDE__; document.body.innerHTML = '' })
+
+  it('插件表单里有没保存的内容：弹出独立窗口、打开设置前先问，选继续编辑就留在原地', async () => {
+    const confirmLeave = vi.fn(() => Promise.resolve(false))
+    const DeclarativeView = {
+      name: 'DeclarativeView',
+      setup(_, { expose }) {
+        expose({ confirmLeave, getViewStateSnapshot: () => ({}), getPopoutState: () => null })
+        return () => null
+      }
+    }
+    vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin')
+      .mockResolvedValue({ pluginId: 'bridge-probe', command: () => null })
+    const { wrapper, router } = await mountLauncher({ DeclarativeView })
+    const isOpen = () => wrapper.findComponent({ name: 'DeclarativeView' }).exists()
+    const press = async (init) => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ctrlKey: true, ...init }))
+      await flushPromises()
+    }
+    try {
+      for (const combo of [{ key: 'P', shiftKey: true }, { key: ',' }]) {
+        await window.__ztoolsOpenLauncherDeclarative('bridge-probe')
+        await flushPromises()
+        confirmLeave.mockClear()
+        await press(combo)
+        expect(confirmLeave).toHaveBeenCalledTimes(1)
+        expect(isOpen()).toBe(true)
+        expect(router.currentRoute.value.path).toBe('/launcher')
+
+        confirmLeave.mockReturnValueOnce(Promise.resolve(true))
+        await press(combo)
+        expect(isOpen()).toBe(false)
+        await router.push('/launcher')
+      }
+    } finally {
+      wrapper.unmount()
+    }
+  })
 
   it('旧插件会话失效时退出悬浮条视图并恢复搜索入口', async () => {
     const holder = createPluginSessionHolder('bridge-probe', { call: async () => ({
@@ -223,7 +297,7 @@ describe('LauncherBar 悬浮条动作面板', () => {
     switchWindowMode.mockReset()
     searching.value = false
     searchError.value = ''
-    searchQuery.value = ''
+    searchQuery.value = 'json'
   })
   afterEach(() => {
     delete window.__ztoolsLauncher
@@ -452,7 +526,7 @@ describe('LauncherBar 外部插件打开', () => {
   })
 
   it('宿主识别为悬浮条内运行的插件时保留插件界面', async () => {
-    searchQuery.value = ''
+    searchQuery.value = 'bridge'
     const command = () => null
     vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin')
       .mockResolvedValue({ pluginId: 'bridge-probe', command })
@@ -474,6 +548,7 @@ describe('LauncherBar 外部插件打开', () => {
 describe('LauncherBar 文件操作返回值契约', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    searchQuery.value = 'sample'
     items.value = [{ key: 'file:sample', type: 'file', name: 'sample.txt', path: '/search/sample.txt' }]
     vi.spyOn(console, 'warn').mockImplementation(() => {})
   })
@@ -565,6 +640,7 @@ describe('LauncherBar 搜索结果语义与等待状态', () => {
 
   it('应用显示本地名称和真实图标，动作不再称为打开文件夹', async () => {
     setActivePinia(createPinia())
+    searchQuery.value = '备忘录'
     items.value = [{ key: 'file:/System/Applications/Notes.app', type: 'file', name: '备忘录',
       path: '/System/Applications/Notes.app', isDir: true, isApplication: true, badge: '应用',
       description: '/System/Applications', icon: 'data:image/png;base64,aWNvbg==' }]
@@ -596,6 +672,7 @@ describe('LauncherBar 搜索结果语义与等待状态', () => {
   ])('%s 使用真实文件信息并反馈复制失败和重试结果', async (action, value, label) => {
     const writeText = vi.fn().mockRejectedValue(new Error('clipboard unavailable'))
     vi.stubGlobal('ztools', { clipboard: { writeText } })
+    searchQuery.value = '备忘录'
     items.value = [{ key: 'file:notes', type: 'file', name: '备忘录', fileName: 'Notes.app',
       path: '/System/Applications/Notes.app', isApplication: true }]
     const { wrapper } = await mountLauncher()
@@ -685,16 +762,18 @@ function seedPinnedItems(list, hiddenSpecs = []) {
   pinnedEntriesRef.value = entries
 }
 
-describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctrl+Shift+←/→ 排序', () => {
+describe('LauncherBar 首屏三栏快捷启动、8列网格、动态窗高、栏内排序与快捷键闭环', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     openPlugin.mockClear()
     toggleItemPinMock.mockClear()
     setItemPinnedMock.mockClear().mockImplementation(async (_item, next) => ({ success: true, pinned: next }))
     reorderPinnedMock.mockClear().mockResolvedValue({ success: true })
+    reorderPinnedInSubsetMock.mockClear()
     searching.value = false
     searchError.value = ''
     searchQuery.value = ''
+    commandCandidatesRef.value = []
     seedPinnedItems([
       { key: 'system-tool:taskmgr', id: 'taskmgr', type: 'system-tool', panelItemType: 'system_tool', name: '任务管理器', pinned: true }
     ])
@@ -711,32 +790,45 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
     document.body.innerHTML = ''
   })
 
-  it('空查询时展示固定磁贴宫格，移除 Alt+1~9 快捷键及文案且按 Alt+1~9 不触发、不阻止默认行为', async () => {
+  it('空查询时纯净独占三栏快捷启动面板（无旧底部列表）、8列网格、动态窗高与搜索态480px恢复，移除 Alt+1~9', async () => {
     const openPanelItem = vi.fn().mockResolvedValue({ success: true })
+    const resizeHeight = vi.fn().mockResolvedValue({ success: true })
     const hide = vi.fn().mockResolvedValue()
-    window.__ztoolsLauncher = { openPanelItem, hide }
+    window.__ztoolsLauncher = { openPanelItem, resizeHeight, hide }
 
-    seedPinnedItems(Array.from({ length: 9 }, (_, i) => ({
-      key: `system-tool:tool_${i + 1}`,
-      id: `tool_${i + 1}`,
-      type: 'system-tool',
-      panelItemType: 'system_tool',
-      name: `工具 ${i + 1}`,
-      pinned: true
-    })))
+    seedPinnedItems([
+      ...Array.from({ length: 8 }, (_, i) => ({
+        key: `system-tool:tool_${i + 1}`,
+        id: `tool_${i + 1}`,
+        type: 'system-tool',
+        panelItemType: 'system_tool',
+        name: `工具 ${i + 1}`,
+        pinned: true
+      })),
+      { key: 'plugin:json', pluginId: 'json', type: 'plugin', mode: 'view', name: 'JSON 工具', pinned: true }
+    ])
 
     const { wrapper } = await mountLauncher()
     try {
-      const section = wrapper.find('.launcher-pinned-section')
-      expect(section.exists()).toBe(true)
-      expect(wrapper.find('.launcher-pinned-title').text()).toBe('固定常用 (9)')
-      expect(wrapper.find('.launcher-pinned-hint').text()).toBe('↑ 进入固定区 · Ctrl+P 固定/取消')
-      expect(wrapper.find('.launcher-pinned-grid').classes()).not.toContain('is-two-rows')
+      // 空输入态：仅渲染三栏，彻底移除旧 .launcher-list 与 .launcher-row
+      expect(wrapper.find('.launcher-ql-root').exists()).toBe(true)
+      expect(wrapper.find('.launcher-list').exists()).toBe(false)
+      expect(wrapper.findAll('.launcher-row')).toHaveLength(0)
+      expect(wrapper.findAll('.launcher-ql-section')).toHaveLength(3)
 
-      const tiles = section.findAll('.launcher-pinned-tile')
-      expect(tiles).toHaveLength(9)
-      expect(tiles[0].attributes('title')).toBe('工具 1')
-      expect(tiles[8].attributes('title')).toBe('工具 9')
+      // 栏 1 满 8 项：1 行、无行尾 +、栏头显示 + 新增
+      const customGrid = wrapper.find('[data-testid="ql-grid-custom"]')
+      expect(customGrid.classes()).not.toContain('is-two-rows')
+      expect(wrapper.find('[data-testid="ql-inline-add-custom"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="ql-header-add-custom"]').exists()).toBe(true)
+
+      // 栏 2 有 1 项：1 行、行尾有 + 添加
+      expect(wrapper.find('[data-testid="ql-inline-add-plugins"]').exists()).toBe(true)
+      // 栏 3 为空：空态引导不塌陷
+      expect(wrapper.find('[data-testid="ql-empty-actions"]').exists()).toBe(true)
+
+      // 3 栏全 1 行 → 动态窗高上报 409
+      expect(resizeHeight).toHaveBeenLastCalledWith(409)
 
       // 按 Alt+1~9 均无响应且不阻止默认行为
       for (const digit of ['1', '2', '3', '4', '5', '6', '7', '8', '9']) {
@@ -746,16 +838,33 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
         expect(evt.defaultPrevented).toBe(false)
       }
       expect(openPanelItem).not.toHaveBeenCalled()
-      expect(hide).not.toHaveBeenCalled()
 
-      // 点击磁贴正常触发，输入搜索词后首屏磁贴自动收起
-      await tiles[0].trigger('click')
+      // 栏 1 扩至 17 项：切 2 行 + 可滚动 + 窗高升至 473
+      seedPinnedItems(Array.from({ length: 17 }, (_, i) => ({
+        key: `system-tool:tool_${i + 1}`,
+        id: `tool_${i + 1}`,
+        type: 'system-tool',
+        panelItemType: 'system_tool',
+        name: `工具 ${i + 1}`,
+        pinned: true
+      })))
+      await flushPromises()
+      expect(wrapper.find('[data-testid="ql-grid-custom"]').classes()).toContain('is-two-rows')
+      expect(wrapper.find('[data-testid="ql-grid-custom"]').classes()).toContain('is-scrollable')
+      expect(resizeHeight).toHaveBeenLastCalledWith(473)
+
+      // 点击磁贴正常触发
+      await wrapper.findAll('.launcher-ql-tile')[0].trigger('click')
       await flushPromises()
       expect(openPanelItem).toHaveBeenCalledWith('tool_1', 'system_tool', '')
 
+      // 键入搜索词：瞬切回单列 SearchResultRow 列表且上报恢复标准窗高 480
       searchQuery.value = '系统'
       await flushPromises()
-      expect(wrapper.find('.launcher-pinned-section').exists()).toBe(false)
+      expect(wrapper.find('.launcher-ql-root').exists()).toBe(false)
+      expect(wrapper.find('.launcher-list').exists()).toBe(true)
+      expect(wrapper.findAll('.launcher-row')).toHaveLength(2)
+      expect(resizeHeight).toHaveBeenLastCalledWith(480)
     } finally {
       wrapper.unmount()
     }
@@ -764,6 +873,7 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
   it('已移除顶栏「+ 添加软件」按钮与动作面板添加软件项；支持 5 类条目（含绿色 .exe 与开始菜单应用）按 Ctrl+P 及 Ctrl+K 固定；inline-* 不可固定', async () => {
     const openPath = vi.fn().mockResolvedValue({ success: true })
     window.__ztoolsLauncher = { openPath, hide: vi.fn().mockResolvedValue() }
+    searchQuery.value = 'json'
     const { wrapper } = await mountLauncher()
     try {
       // 1. 顶栏不存在「+ 添加软件」按钮，Ctrl+K 动作面板不存在「添加本地软件到悬浮条」
@@ -806,7 +916,9 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
       await flushPromises()
       expect(openPath).toHaveBeenCalledWith('D:\\Tools\\geek.exe')
 
-      // 切换到开始菜单应用行（下标 5）：验证动作面板显示「打开应用」与「从悬浮条首屏取消固定」
+      // 切换到开始菜单应用行（下标 5）：打开成功后搜索词已清空，重新进入搜索态继续验证
+      searchQuery.value = 'app'
+      await flushPromises()
       wrapper.vm.$.setupState.activeIndex = 5
       await flushPromises()
       const appPanel = await openPanel(wrapper)
@@ -831,156 +943,135 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
     }
   })
 
-  it('1~9 项 1 排，10~25 项切换 2 排滚动；按 ↑ 进入可见最后一排第 1 项并随焦点滚动，Esc 先回搜索框再收起', async () => {
+  it('空输入态按 ↓ 进入三栏首个非空项并支持跨栏漫游、跳过空栏与顶行按 ↑ 回框，完整验证 Esc 5 级分层退回栈', async () => {
     const hide = vi.fn().mockResolvedValue()
     window.__ztoolsLauncher = { hide }
+    commandCandidatesRef.value = [
+      { key: 'plugin:calc', pluginId: 'calc', type: 'plugin', mode: 'view', name: '计算器', pinned: false }
+    ]
+    // 栏 1 有 2 项、栏 2 为空、栏 3 有 1 项（验证跳过空栏）
+    seedPinnedItems([
+      { key: 'file:/a.exe', path: '/a.exe', type: 'file', name: 'A', pinned: true },
+      { key: 'file:/b.exe', path: '/b.exe', type: 'file', name: 'B', pinned: true },
+      { key: 'ocr:shot', pluginId: 'ocr', featureCode: 'shot', type: 'plugin-feature', mode: 'no-view', name: '极速截图', pinned: true }
+    ])
 
-    seedPinnedItems(Array.from({ length: 25 }, (_, i) => ({
-      key: `file:/apps/app_${i + 1}.exe`,
-      path: `/apps/app_${i + 1}.exe`,
-      type: 'file',
-      isApplication: false,
-      name: `应用 ${i + 1}`,
-      pinned: true
-    })))
     const { wrapper } = await mountLauncher()
     try {
-      const grid = wrapper.find('.launcher-pinned-grid')
-      expect(grid.classes()).toContain('is-two-rows')
-      expect(wrapper.findAll('.launcher-pinned-tile')).toHaveLength(25)
-
-      // 模拟容器可视区只有 2 排（116px），第 1 排 top=0、第 2 排 top=61、第 3 排 top=122
-      Object.defineProperty(grid.element, 'clientHeight', { value: 116, configurable: true })
-      grid.element.scrollTop = 0
-      const scrollSpy = vi.fn()
-      const tileNodes = grid.element.querySelectorAll('[data-nav-index]')
-      tileNodes.forEach((node, idx) => {
-        const rowIdx = Math.floor(idx / 9)
-        Object.defineProperty(node, 'offsetTop', { value: rowIdx * 61, configurable: true })
-        Object.defineProperty(node, 'offsetHeight', { value: 55, configurable: true })
-        node.scrollIntoView = scrollSpy
-      })
-
-      // 搜索框按 ↑：应落入当前可见区域最后一排（第 2 排）第 1 项 index = 9，而非滚到底部 index = 18
-      await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowUp' })
+      const input = wrapper.find('#launcherQuery')
+      // 搜索框按 ↓ 进入栏 1 第 1 项（navIndex = 0）
+      await input.trigger('keydown', { key: 'ArrowDown' })
       await flushPromises()
-      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(9)
-      expect(wrapper.find('.launcher-pinned-hint').text()).toBe('方向键选择 · Enter 打开 · Ctrl+Shift+←/→ 调整顺序 · Ctrl+P 取消固定')
-      expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest', behavior: 'instant' })
+      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(0)
 
-      // 焦点在固定区按第 1 次 Esc 回到搜索框而不隐藏窗口，第 2 次 Esc 才收起悬浮条
+      // 按 → 移至栏 1 第 2 项（navIndex = 1）
+      await wrapper.trigger('keydown', { key: 'ArrowRight' })
+      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(1)
+
+      // 按 ↓ 自动跳过空的栏 2，直达栏 3 第 1 项（navIndex = 2）
+      await wrapper.trigger('keydown', { key: 'ArrowDown' })
+      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(2)
+
+      // 再按 ↑ 回到栏 1，顶行按 ↑ 交还搜索框
+      await wrapper.trigger('keydown', { key: 'ArrowUp' })
+      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBeLessThan(2)
+      await wrapper.trigger('keydown', { key: 'ArrowUp' })
+      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(-1)
+
+      // Esc 5 级分层栈验证：
+      // Level 2：打开栏 2 快速选择浮层，按 Esc 关闭浮层但不隐藏
+      await wrapper.find('[data-testid="ql-empty-add-plugins"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="ql-picker-overlay"]').exists()).toBe(true)
       await wrapper.trigger('keydown', { key: 'Escape' })
       await flushPromises()
+      expect(wrapper.find('[data-testid="ql-picker-overlay"]').exists()).toBe(false)
+      expect(hide).not.toHaveBeenCalled()
+
+      // Level 3：焦点在三栏磁贴，按 Esc 回到搜索框
+      await input.trigger('keydown', { key: 'ArrowDown' })
+      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(0)
+      await wrapper.trigger('keydown', { key: 'Escape' })
       expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(-1)
       expect(hide).not.toHaveBeenCalled()
 
-      await wrapper.trigger('keydown', { key: 'Escape' })
-      await flushPromises()
-      expect(hide).toHaveBeenCalledOnce()
-
-      // 项数回退到 <= 9 时移除 .is-two-rows 且 scrollTop 归零
-      grid.element.scrollTop = 48
-      seedPinnedItems(pinned.value.slice(0, 9))
-      await flushPromises()
-      expect(grid.classes()).not.toContain('is-two-rows')
-      expect(grid.element.scrollTop).toBe(0)
-
-      // 窗口重新聚焦复位 scrollTop；搜索词清空同样复位 scrollTop
-      grid.element.scrollTop = 30
-      window.dispatchEvent(new Event('focus'))
-      await flushPromises()
-      expect(grid.element.scrollTop).toBe(0)
-
-      // 重新填入 10 项并滚动后输入再清空搜索词，确认 scrollTop 归零
-      seedPinnedItems(Array.from({ length: 12 }, (_, i) => ({
-        key: `file:/apps/app_${i + 1}.exe`,
-        path: `/apps/app_${i + 1}.exe`,
-        type: 'file',
-        isApplication: false,
-        name: `应用 ${i + 1}`,
-        pinned: true
-      })))
-      await flushPromises()
-      const grid2 = wrapper.find('.launcher-pinned-grid')
-      grid2.element.scrollTop = 40
+      // Level 4：搜索框存在输入，按 Esc 清空输入恢复三栏
       searchQuery.value = 'abc'
       await flushPromises()
-      searchQuery.value = ''
-      await flushPromises()
-      expect(wrapper.find('.launcher-pinned-grid').element.scrollTop).toBe(0)
+      await wrapper.trigger('keydown', { key: 'Escape' })
+      expect(searchQuery.value).toBe('')
+      expect(hide).not.toHaveBeenCalled()
+
+      // Level 5：空搜索框且聚焦，按 Esc 隐藏悬浮条
+      await wrapper.trigger('keydown', { key: 'Escape' })
+      expect(hide).toHaveBeenCalledOnce()
     } finally {
       wrapper.unmount()
     }
   })
 
-  it('Ctrl+Shift+←/→ 支持跨行连续排序、跳过隐藏项、150ms 防抖合并及失败回滚；在搜索框不拦截', async () => {
+  it('Ctrl+Shift+←/→ 严格限定在当前所属分栏内排序（栏首/栏尾止步不跨栏）、150ms 防抖与失败回滚；栏 1 动作面板提供「设置快捷键」直达设置页', async () => {
     vi.useFakeTimers()
-    // 第 10 项索引 9 与第 9 项索引 8 跨行交换，并在底层下标 1 插入隐藏项 plugin:hidden_x
-    const list = Array.from({ length: 10 }, (_, i) => ({
-      key: `system-tool:app_${i + 1}`,
-      id: `app_${i + 1}`,
-      type: 'system-tool',
-      panelItemType: 'system_tool',
-      name: `工具 ${i + 1}`,
-      pinned: true
-    }))
-    seedPinnedItems(list, [{ index: 1, pinKey: 'plugin:hidden_x' }])
+    const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { expandToDashboard, hide: vi.fn().mockResolvedValue() }
+
+    // 栏 1 有 2 项，栏 2 有 2 项，且底层下标 1 插入隐藏项
+    seedPinnedItems(
+      [
+        { key: 'system-tool:app_1', id: 'app_1', type: 'system-tool', panelItemType: 'system_tool', name: '工具 1', pinned: true },
+        { key: 'system-tool:app_2', id: 'app_2', type: 'system-tool', panelItemType: 'system_tool', name: '工具 2', pinned: true },
+        { key: 'plugin:p1', pluginId: 'p1', type: 'plugin', mode: 'view', name: '插件 1', pinned: true },
+        { key: 'plugin:p2', pluginId: 'p2', type: 'plugin', mode: 'view', name: '插件 2', pinned: true }
+      ],
+      [{ index: 1, pinKey: 'plugin:hidden_x' }]
+    )
 
     const { wrapper } = await mountLauncher()
     try {
-      // 1. 焦点在搜索框（pinnedFocusIndex === -1）时不拦截 Ctrl+Shift+ArrowLeft
+      // 1. 搜索框内不拦截 Ctrl+Shift+ArrowLeft
       const inputEvt = new KeyboardEvent('keydown', { key: 'ArrowLeft', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true })
       wrapper.find('#launcherQuery').element.dispatchEvent(inputEvt)
       expect(inputEvt.defaultPrevented).toBe(false)
-      expect(reorderPinnedMock).not.toHaveBeenCalled()
 
-      // 2. 进入固定区最后一行第 1 项（JSDOM 无真实几何回退为第 2 排第 1 项 index=9）
-      await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowUp' })
+      // 2. 进入栏 1 第 1 项（navIndex = 0）：栏首左移原地止步
+      await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowDown' })
       await flushPromises()
-      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(9)
-
-      // 边界测试：在末项按 Ctrl+Shift+→ 不动作
-      await wrapper.trigger('keydown', { key: 'ArrowRight', ctrlKey: true, shiftKey: true })
-      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(9)
-      expect(pinned.value[9].id).toBe('app_10')
-
-      // 跨行左移：index 9 (app_10) 连按两次 Ctrl+Shift+←（9 -> 8 -> 7，兼容 Mac Meta+Shift）
+      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(0)
       await wrapper.trigger('keydown', { key: 'ArrowLeft', ctrlKey: true, shiftKey: true })
-      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(8)
-      expect(pinned.value[8].id).toBe('app_10')
-      expect(pinned.value[9].id).toBe('app_9')
+      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(0)
 
-      globalThis.__ZTOOLS_PLATFORM_OVERRIDE__ = 'darwin'
-      try {
-        await wrapper.trigger('keydown', { key: 'ArrowLeft', metaKey: true, shiftKey: true })
-      } finally {
-        delete globalThis.__ZTOOLS_PLATFORM_OVERRIDE__
-      }
-      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(7)
-      expect(pinned.value[7].id).toBe('app_10')
+      // 栏 1 项右移到栏 1 末尾（navIndex = 1），再次右移止步不跨入栏 2（navIndex = 2）！
+      await wrapper.trigger('keydown', { key: 'ArrowRight', ctrlKey: true, shiftKey: true })
+      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(1)
+      await wrapper.trigger('keydown', { key: 'ArrowRight', ctrlKey: true, shiftKey: true })
+      expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(1)
 
-      // 150ms 防抖期内未提交，期满后仅提交 1 次，且隐藏项 plugin:hidden_x 保持在底层下标 1 不动
+      // 150ms 防抖期满后经 reorderPinnedInSubset 提交，隐藏项保持在下标 1 不动
       expect(reorderPinnedMock).not.toHaveBeenCalled()
       await vi.advanceTimersByTimeAsync(160)
       await flushPromises()
+      expect(reorderPinnedInSubsetMock).toHaveBeenCalledTimes(1)
       expect(reorderPinnedMock).toHaveBeenCalledTimes(1)
       const submittedOrder = reorderPinnedMock.mock.calls[0][0]
       expect(submittedOrder[1]).toBe('plugin:hidden_x')
-      expect(submittedOrder[8]).toBe('system-tool:app_10')
 
-      // 3. 动作面板对非首非末项提供「前移」与「后移」
+      // 3. 栏 1 磁贴动作面板包含「设置快捷键」，点击直达设置页快捷键 Tab 深链
       const panel = await openPanel(wrapper)
       expect(pick(panel, '前移')).toBeTruthy()
-      expect(pick(panel, '后移')).toBeTruthy()
-      wrapper.vm.$.setupState.actionPanelVisible = false
+      expect(pick(panel, '后移')).toBeUndefined()
+      const setHotkeyAction = pick(panel, '设置快捷键')
+      expect(setHotkeyAction).toBeTruthy()
+      panel.vm.$emit('trigger', setHotkeyAction)
       await flushPromises()
+      expect(expandToDashboard).toHaveBeenCalledWith(
+        '/advanced-settings?tab=shortcuts&openCustomQuickLaunchHotkey=true&pinKey=system-tool:app_1'
+      )
 
-      // 4. 提交失败且服务端未返回列表时回滚到移动前原序并提示错误
+      // 4. 提交失败时回滚原序并提示错误
       reorderPinnedMock.mockResolvedValueOnce({ success: false, error: '保存排序失败' })
-      await wrapper.trigger('keydown', { key: 'ArrowRight', ctrlKey: true, shiftKey: true })
+      await wrapper.trigger('keydown', { key: 'ArrowLeft', ctrlKey: true, shiftKey: true })
       await vi.advanceTimersByTimeAsync(160)
       await flushPromises()
-      expect(pinned.value[7].id).toBe('app_10')
       expect(wrapper.text()).toContain('保存排序失败')
     } finally {
       wrapper.unmount()
@@ -1005,7 +1096,7 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
 
     const { wrapper } = await mountLauncher()
     try {
-      const tile = wrapper.find('.launcher-pinned-tile')
+      const tile = wrapper.find('.launcher-ql-tile')
       expect(tile.classes()).toContain('is-unavailable')
       expect(tile.text()).toContain('已失效')
 
@@ -1015,7 +1106,7 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
       expect(hide).not.toHaveBeenCalled()
 
       // 聚焦后按 Enter 也只提示失效原因，按 Ctrl+P 可取消固定
-      await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowUp' })
+      await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowDown' })
       await wrapper.trigger('keydown', { key: 'Enter' })
       await flushPromises()
       expect(wrapper.text()).toContain('文件「gone.txt」不存在或已移动')
@@ -1050,7 +1141,7 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
     const { wrapper } = await mountLauncher()
     try {
       // 点击打开走 openPanelItem('file:c:\\docs\\manual.pdf', 'pinned', '', 'open')
-      await wrapper.find('.launcher-pinned-tile').trigger('click')
+      await wrapper.find('.launcher-ql-tile').trigger('click')
       await flushPromises()
       expect(openPanelItem).toHaveBeenCalledWith('file:c:\\docs\\manual.pdf', 'pinned', '', 'open')
       expect(openPath).not.toHaveBeenCalled()
@@ -1059,7 +1150,7 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
       // Ctrl+Enter 定位走 openPanelItem(..., 'reveal')
       openPanelItem.mockClear()
       hide.mockClear()
-      await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowUp' })
+      await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowDown' })
       await wrapper.trigger('keydown', { key: 'Enter', ctrlKey: true })
       await flushPromises()
       expect(openPanelItem).toHaveBeenCalledWith('file:c:\\docs\\manual.pdf', 'pinned', '', 'reveal')
@@ -1069,7 +1160,43 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
     }
   })
 
+  it('修改常用快捷键 ACTION_PANEL 后悬浮条底栏提示与热键响应实时同步，清空后隐藏且不触发', async () => {
+    const { SHELL_SHORTCUTS, _resetShellShortcutsForTesting } = await import('@/utils/shellShortcuts')
+    _resetShellShortcutsForTesting()
+    const { wrapper } = await mountLauncher()
+    try {
+      await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowDown' })
+      await flushPromises()
+
+      // 修改动作面板快捷键为 Ctrl+J
+      SHELL_SHORTCUTS.ACTION_PANEL = 'Ctrl+J'
+      await flushPromises()
+      expect(wrapper.find('.launcher-foot').text()).toContain('J')
+
+      // 旧键 Ctrl+K 不再打开动作面板，新键 Ctrl+J 正常打开
+      await wrapper.trigger('keydown', { key: 'k', code: 'KeyK', ctrlKey: true })
+      await flushPromises()
+      expect(wrapper.findComponent(ActionPanelModal).exists()).toBe(false)
+
+      await wrapper.trigger('keydown', { key: 'j', code: 'KeyJ', ctrlKey: true })
+      await flushPromises()
+      expect(wrapper.findComponent(ActionPanelModal).exists()).toBe(true)
+
+      // 清空动作面板快捷键后不再响应
+      wrapper.vm.$.setupState.actionPanelVisible = false
+      SHELL_SHORTCUTS.ACTION_PANEL = ''
+      await flushPromises()
+      await wrapper.trigger('keydown', { key: 'j', code: 'KeyJ', ctrlKey: true })
+      await flushPromises()
+      expect(wrapper.findComponent(ActionPanelModal).exists()).toBe(false)
+    } finally {
+      _resetShellShortcutsForTesting()
+      wrapper.unmount()
+    }
+  })
+
   it('冷启动占位的程序先等程序列表返回拿到授权再打开；程序已卸载时提示且不打开', async () => {
+    searchQuery.value = '微信'
     const pendingApp = { key: 'file:/Applications/WeChat.app', type: 'file', name: '微信', path: '/Applications/WeChat.app', isApplication: true, pendingGrant: true }
     items.value = [pendingApp]
     const openPath = vi.fn().mockResolvedValue({ success: true })
@@ -1087,6 +1214,8 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
       expect(openPath).toHaveBeenCalledExactlyOnceWith('/Applications/WeChat.app')
 
       openPath.mockClear()
+      searchQuery.value = '微信'
+      await flushPromises()
       prepareItemForLaunchMock.mockResolvedValueOnce(null)
       await wrapper.find('.launcher-row').trigger('click')
       await flushPromises()
@@ -1183,6 +1312,7 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
   it('已移除未实现的“/ 快捷方式”占位文案；点击「工作台」按钮展开工作台（不再绑定 Ctrl+U）；聚焦可用文件时底栏展示定位提示', async () => {
     const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
     window.__ztoolsLauncher = { expandToDashboard, hide: vi.fn().mockResolvedValue() }
+    searchQuery.value = 'report'
     items.value = [
       { key: 'file:/docs/report.pdf', type: 'file', name: 'report.pdf', path: '/docs/report.pdf' }
     ]
@@ -1223,6 +1353,7 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
     const loadCalcSpy = vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin')
       .mockResolvedValueOnce({ pluginId: 'calculator', command: () => null })
 
+    searchQuery.value = '1+2'
     items.value = [
       { key: 'calc', type: 'inline-calculator', name: '3', expression: '1+2', answer: '3' }
     ]
@@ -1245,6 +1376,7 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
 
       // 2. 文件：无选区按 Ctrl+C 复制文件名；有选区按 Ctrl+C 保留给原生复制不触发；Ctrl+Shift+C 复制路径
       writeText.mockClear()
+      searchQuery.value = 'demo'
       items.value = [
         { key: 'file:/docs/demo.txt', type: 'file', name: 'demo.txt', fileName: 'demo.txt', path: '/docs/demo.txt' }
       ]
@@ -1300,6 +1432,7 @@ describe('LauncherBar 首屏固定磁贴、全类型固定、1~2排滚动与 Ctr
     window.__ztoolsLauncher = { hide: vi.fn().mockResolvedValue() }
 
     // 测试声明式插件条目在动作面板内直接展示并按 Ctrl+Shift+P 触发弹出
+    searchQuery.value = '计算器'
     items.value = [
       { key: 'plugin:calculator', type: 'plugin', pluginId: 'calculator', name: '计算器', isDeclarative: true }
     ]
@@ -1514,27 +1647,27 @@ describe('LauncherBar 原生图标异步响应式更新与系统工具直出展�
 
     const { wrapper } = await mountLauncher()
     try {
+      // 1. 空输入态：三栏固定磁贴里的 system-tool 原图直出
+      const tileImg = wrapper.find('.launcher-ql-tile img.launcher-ql-app-icon')
+      expect(tileImg.exists()).toBe(true)
+      expect(tileImg.attributes('src')).toBe(validIcon)
+
+      // 2. 搜索态：单列结果行里的 system-tool 同样校验原图直出与回退
+      searchQuery.value = '工具'
+      await flushPromises()
       const rows = wrapper.findAll('.launcher-row')
       expect(rows).toHaveLength(3)
 
-      // 有效图标的 system-tool 直出 <img class="launcher-app-icon">，无 RcSquircle 底块
       const taskmgrImg = rows[0].find('img.launcher-app-icon')
       expect(taskmgrImg.exists()).toBe(true)
       expect(taskmgrImg.attributes('src')).toBe(validIcon)
       expect(rows[0].find('.rc-squircle-container').exists()).toBe(false)
 
-      // 图标为空时回退 RcSquircle
       expect(rows[1].find('img.launcher-app-icon').exists()).toBe(false)
       expect(rows[1].find('.rc-squircle-container').exists()).toBe(true)
 
-      // 空载荷 data:image/png;base64, 同样回退 RcSquircle
       expect(rows[2].find('img.launcher-app-icon').exists()).toBe(false)
       expect(rows[2].find('.rc-squircle-container').exists()).toBe(true)
-
-      // 首屏固定磁贴里的 system-tool 也原图直出
-      const tileImg = wrapper.find('.launcher-pinned-tile img.launcher-pinned-app-icon')
-      expect(tileImg.exists()).toBe(true)
-      expect(tileImg.attributes('src')).toBe(validIcon)
     } finally {
       wrapper.unmount()
     }
@@ -1637,5 +1770,466 @@ describe('LauncherBar 未安装市场插件展示与安装/详情闭环', () => 
     } finally {
       wrapper.unmount()
     }
+  })
+})
+
+describe('LauncherBar 焦点始终有去处', () => {
+  const activeEl = () => document.activeElement
+  const input = () => document.querySelector('#launcherQuery')
+  const press = async (init) => {
+    activeEl().dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }))
+    await flushPromises()
+  }
+  const openByShortcut = async (wrapper) => {
+    await press({ key: 'k', code: 'KeyK', ctrlKey: true })
+    expect(wrapper.findComponent(ActionPanelModal).exists()).toBe(true)
+    expect(wrapper.find('.action-panel').element.contains(activeEl())).toBe(true)
+  }
+  const pinnedFile = (i) => ({ key: `file:/apps/app_${i}.exe`, path: `/apps/app_${i}.exe`, type: 'file', name: `应用 ${i}`, pinned: true })
+
+  let wrapper
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    searching.value = false
+    searchError.value = ''
+    searchQuery.value = '报告'
+    pinned.value = []
+    items.value = ['a', 'b', 'c'].map((name) => ({ key: `file:/${name}`, type: 'file', name: `报告${name}.txt`, fileName: `报告${name}.txt`, path: `/${name}` }))
+    window.__ztoolsLauncher = { hide: vi.fn().mockResolvedValue(), openPath: vi.fn().mockResolvedValue({ success: true }) }
+    window.ztools = { clipboard: { writeText: vi.fn().mockResolvedValue(true) } }
+  })
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
+    pinned.value = []
+    delete window.__ztoolsLauncher
+    delete window.ztools
+    vi.restoreAllMocks()
+    document.body.innerHTML = ''
+  })
+
+  it('Ctrl+K 打开动作面板后，按 Esc、再按一次 Ctrl+K、点遮罩关闭，都能接着打字', async () => {
+    ({ wrapper } = await mountLauncher())
+    expect(activeEl()).toBe(input())
+
+    await openByShortcut(wrapper)
+    await press({ key: 'Escape' })
+    expect(wrapper.findComponent(ActionPanelModal).exists()).toBe(false)
+    expect(activeEl()).toBe(input())
+    // 关闭面板的 Esc 不能顺手把搜索词也清掉
+    expect(searchQuery.value).toBe('报告')
+
+    await openByShortcut(wrapper)
+    await press({ key: 'k', code: 'KeyK', ctrlKey: true })
+    expect(wrapper.findComponent(ActionPanelModal).exists()).toBe(false)
+    expect(activeEl()).toBe(input())
+
+    await openByShortcut(wrapper)
+    activeEl().blur()
+    await wrapper.find('.action-panel-scrim').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(ActionPanelModal).exists()).toBe(false)
+    expect(activeEl()).toBe(input())
+  })
+
+  it('执行「复制文件名」后回到搜索框；焦点已被别的元素接走时不抢', async () => {
+    ({ wrapper } = await mountLauncher())
+    await openByShortcut(wrapper)
+    const panel = wrapper.findComponent(ActionPanelModal)
+    const copyName = pick(panel, '复制文件名')
+    await wrapper.findAll('.action-panel-item')[panel.props('actions').indexOf(copyName)].trigger('click')
+    await flushPromises()
+    expect(window.ztools.clipboard.writeText).toHaveBeenCalledWith('报告a.txt')
+    expect(activeEl()).toBe(input())
+
+    await openByShortcut(wrapper)
+    const workbench = wrapper.find('.launcher-workbench-btn').element
+    wrapper.vm.$.setupState.actionPanelVisible = false
+    workbench.focus()
+    await flushPromises()
+    expect(activeEl()).toBe(workbench)
+  })
+
+  it('[时序] 面板刚关又被打开时，兜底不把焦点从面板里抢走', async () => {
+    ({ wrapper } = await mountLauncher())
+    await openByShortcut(wrapper)
+    wrapper.vm.$.setupState.actionPanelVisible = false
+    await wrapper.vm.$nextTick()
+    wrapper.vm.$.setupState.actionPanelVisible = true
+    await flushPromises()
+    expect(wrapper.find('.action-panel').element.contains(activeEl())).toBe(true)
+    await press({ key: 'Escape' })
+    expect(activeEl()).toBe(input())
+  })
+
+  it('动作打开了插件时，悬浮条不把焦点抢回搜索框；退出插件后回到搜索框', async () => {
+    items.value = [{ key: 'bridge-probe', pluginId: 'bridge-probe', name: '桥接插件', isDeclarative: true, actionLabel: '启动' }]
+    vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin').mockResolvedValue({ pluginId: 'bridge-probe', command: () => null })
+    ;({ wrapper } = await mountLauncher())
+    await openByShortcut(wrapper)
+    await press({ key: 'Enter' })
+    const view = wrapper.findComponent({ name: 'DeclarativeView' })
+    expect(view.exists()).toBe(true)
+    expect(input()).toBeNull()
+    view.vm.$emit('exit')
+    await flushPromises()
+    expect(activeEl()).toBe(input())
+  })
+
+  it('从三栏磁贴打开面板：取消或执行动作后焦点仍在三栏容器；固定项被清空时回到搜索框', async () => {
+    searchQuery.value = ''
+    seedPinnedItems([1, 2, 3].map(pinnedFile))
+    ;({ wrapper } = await mountLauncher())
+    const grid = wrapper.find('.launcher-ql-root').element
+    await press({ key: 'ArrowDown' })
+    expect(activeEl()).toBe(grid)
+
+    await openByShortcut(wrapper)
+    await press({ key: 'Escape' })
+    expect(activeEl()).toBe(grid)
+    expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(0)
+
+    await openByShortcut(wrapper)
+    const panel = wrapper.findComponent(ActionPanelModal)
+    const copyName = pick(panel, '复制文件名')
+    await wrapper.findAll('.action-panel-item')[panel.props('actions').indexOf(copyName)].trigger('click')
+    await flushPromises()
+    expect(activeEl()).toBe(grid)
+
+    // 面板开着时固定项在别处被清空，焦点安全交还搜索框
+    await openByShortcut(wrapper)
+    seedPinnedItems([])
+    await flushPromises()
+    await press({ key: 'Escape' })
+    expect(activeEl()).toBe(input())
+  })
+
+  it('鼠标点清空、底栏按钮、列表空白处都不让搜索框失焦；点输入框本身、面板打开时不拦截', async () => {
+    ({ wrapper } = await mountLauncher())
+    const mousedown = (selector) => {
+      const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+      document.querySelector(selector).dispatchEvent(event)
+      return event.defaultPrevented
+    }
+    expect(mousedown('.launcher-icon-btn')).toBe(true)
+    expect(mousedown('.launcher-foot-hint')).toBe(true)
+    expect(mousedown('.launcher-list')).toBe(true)
+    expect(mousedown('.launcher-row')).toBe(true)
+    expect(mousedown('#launcherQuery')).toBe(false)
+
+    await openByShortcut(wrapper)
+    expect(mousedown('.action-panel-input, .action-panel')).toBe(false)
+    await press({ key: 'Escape' })
+
+    await wrapper.find('.launcher-icon-btn').trigger('click')
+    expect(searchQuery.value).toBe('')
+    expect(activeEl()).toBe(input())
+  })
+})
+
+describe('LauncherBar 无界面命令的执行反馈', () => {
+  const command = (id, name) => ({ key: `feature:${id}`, type: 'plugin-feature', pluginId: 'ocr', featureCode: id, mode: 'no-view', isDeclarative: true, name })
+  const foot = () => wrapper.find('.launcher-foot > span').text()
+  const enter = () => wrapper.find('#launcherQuery').trigger('keydown', { key: 'Enter' })
+  const down = () => wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowDown' })
+  let wrapper
+  let execute
+  let pending
+
+  beforeEach(async () => {
+    vi.useFakeTimers()
+    setActivePinia(createPinia())
+    recordUsageMock.mockClear()
+    searchQuery.value = '识别'
+    pinned.value = []
+    items.value = [command('ocr-clipboard', '识别剪贴板图片'), command('ocr-region', '区域文字识别')]
+    pending = []
+    execute = vi.spyOn(declarativeLoader, 'executeDeclarativeNoViewCommand')
+      .mockImplementation((_id, options) => new Promise((resolve, reject) => pending.push({ ...options, resolve, reject })))
+    window.__ztoolsLauncher = { hide: vi.fn().mockResolvedValue() }
+    ;({ wrapper } = await mountLauncher())
+  })
+  afterEach(async () => {
+    // 防重复记在模块里，没结束的命令会影响后面的用例
+    pending.forEach(({ resolve }) => resolve({ success: true }))
+    await flushPromises()
+    wrapper?.unmount()
+    wrapper = null
+    delete window.__ztoolsLauncher
+    vi.clearAllTimers()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    document.body.innerHTML = ''
+  })
+
+  it('超过 150ms 显示「正在执行」，一直保留到结束，再换成结果；结果几秒后消失', async () => {
+    const idle = foot()
+    await enter()
+    expect(execute).toHaveBeenCalledWith('ocr', { featureCode: 'ocr-clipboard', query: '识别' })
+    await vi.advanceTimersByTimeAsync(149)
+    expect(foot()).toBe(idle)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(foot()).toBe('正在执行「识别剪贴板图片」…')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(foot()).toBe('正在执行「识别剪贴板图片」…')
+
+    pending[0].resolve({ success: true, message: '已复制 12 个字符' })
+    await flushPromises()
+    expect(foot()).toBe('✓ 已复制 12 个字符')
+    await vi.advanceTimersByTimeAsync(2600)
+    expect(foot()).toBe(idle)
+  })
+
+  it('很快完成的命令直接显示结果，不闪一下「正在执行」；连着执行时上一条结果保留到新结果出来', async () => {
+    const seen = new Set()
+    const watchFoot = async (ms) => {
+      for (let i = 0; i < ms; i += 10) {
+        await vi.advanceTimersByTimeAsync(10)
+        seen.add(foot())
+      }
+    }
+    await enter()
+    await watchFoot(100)
+    pending[0].resolve({ success: true, message: '已静音' })
+    await flushPromises()
+    seen.clear()
+    await enter()
+    await watchFoot(100)
+    pending[1].resolve({ success: true, message: '已取消静音' })
+    await watchFoot(500)
+    expect([...seen]).toEqual(['✓ 已静音', '✓ 已取消静音'])
+  })
+
+  it('上一条结果还没消失就执行较慢的命令：到时间立刻换成「正在执行」，不等上一条过期', async () => {
+    await enter()
+    pending[0].reject(new Error('剪贴板里没有图片'))
+    await flushPromises()
+    expect(foot()).toBe('剪贴板里没有图片')
+    await enter()
+    await vi.advanceTimersByTimeAsync(150)
+    expect(foot()).toBe('正在执行「识别剪贴板图片」…')
+  })
+
+  it('执行期间连按回车只执行一次、只记一次使用；中间换执行别的命令后仍然有效', async () => {
+    await enter()
+    await enter()
+    await enter()
+    expect(execute).toHaveBeenCalledTimes(1)
+    await down()
+    await enter()
+    expect(execute).toHaveBeenCalledTimes(2)
+    await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowUp' })
+    await enter()
+    expect(execute).toHaveBeenCalledTimes(2)
+    expect(recordUsageMock).toHaveBeenCalledTimes(2)
+
+    pending[0].resolve({ success: true })
+    await flushPromises()
+    await enter()
+    expect(execute).toHaveBeenCalledTimes(3)
+  })
+
+  it('两条命令同时执行：先完成的显示结果，过后回到还没完成的那条', async () => {
+    await enter()
+    await down()
+    await enter()
+    await vi.advanceTimersByTimeAsync(200)
+    expect(foot()).toBe('正在执行「区域文字识别」…')
+    pending[1].resolve({ success: true, message: '已取消框选' })
+    await flushPromises()
+    expect(foot()).toBe('✓ 已取消框选')
+    await vi.advanceTimersByTimeAsync(2600)
+    expect(foot()).toBe('正在执行「识别剪贴板图片」…')
+  })
+
+  it('命令抛错时把「正在执行」换成错误原因，之后可以重试', async () => {
+    await enter()
+    await vi.advanceTimersByTimeAsync(200)
+    pending[0].reject(new Error('剪贴板里没有图片'))
+    await flushPromises()
+    expect(foot()).toBe('剪贴板里没有图片')
+    expect(wrapper.find('.launcher-foot > span').classes()).toContain('text-[var(--rc-error)]')
+    await vi.advanceTimersByTimeAsync(2600)
+    expect(foot()).not.toContain('正在执行')
+    await enter()
+    expect(execute).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['成功', (run) => run.resolve({ success: true, message: '已复制' })],
+    ['失败', (run) => run.reject(new Error('识别失败'))]
+  ])('悬浮条卸载后命令才返回（%s）：不报错，也不留下定时器', async (_, settle) => {
+    await enter()
+    await vi.advanceTimersByTimeAsync(200)
+    wrapper.unmount()
+    wrapper = null
+    settle(pending[0])
+    await flushPromises()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
+describe('LauncherBar 结果行的键盘与鼠标选择', () => {
+  let wrapper
+  const activeRow = () => wrapper.findAll('.launcher-row').findIndex((row) => row.classes().includes('is-active'))
+  const move = (index, screenX, screenY) => wrapper.findAll('.launcher-row')[index].trigger('mousemove', { screenX, screenY })
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    searchQuery.value = '报告'
+    pinned.value = []
+    items.value = Array.from({ length: 12 }, (_, i) => ({ key: `file:/${i}`, type: 'file', name: `报告${i}.txt`, path: `/${i}` }))
+    window.__ztoolsLauncher = { hide: vi.fn().mockResolvedValue(), openPath: vi.fn().mockResolvedValue({ success: true }) }
+  })
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
+    pinned.value = []
+    delete window.__ztoolsLauncher
+    vi.restoreAllMocks()
+    document.body.innerHTML = ''
+  })
+
+  it('长按方向键时直接滚到位，不用平滑滚动', async () => {
+    ({ wrapper } = await mountLauncher())
+    const scroll = vi.fn()
+    wrapper.findAll('.launcher-row').forEach((row) => { row.element.scrollIntoView = scroll })
+    await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    expect(scroll).toHaveBeenCalledTimes(1)
+    expect(scroll).toHaveBeenCalledWith({ block: 'nearest' })
+  })
+
+  it('停着不动的鼠标不抢键盘选中的行，坐标变了才跟随；窗口重新弹出后重新判断', async () => {
+    ({ wrapper } = await mountLauncher())
+    const input = wrapper.find('#launcherQuery')
+    await input.trigger('keydown', { key: 'ArrowDown' })
+    // 窗口刚弹在鼠标底下：第一次收到的移动事件没有可比的坐标
+    await move(5, 100, 100)
+    expect(activeRow()).toBe(1)
+    // 列表滚动后同一坐标下换成了别的行
+    await move(6, 100, 100)
+    expect(activeRow()).toBe(1)
+    await move(6, 100, 101)
+    expect(activeRow()).toBe(6)
+
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    await input.trigger('keydown', { key: 'ArrowUp' })
+    await move(3, 400, 300)
+    expect(activeRow()).toBe(5)
+    await move(3, 401, 300)
+    expect(activeRow()).toBe(3)
+  })
+
+  it('点一行就打开这一行并选中它，即使鼠标没有移动过', async () => {
+    ({ wrapper } = await mountLauncher())
+    await wrapper.findAll('.launcher-row')[4].trigger('click')
+    await flushPromises()
+    expect(window.__ztoolsLauncher.openPath).toHaveBeenCalledTimes(1)
+    expect(window.__ztoolsLauncher.openPath).toHaveBeenCalledWith('/4')
+  })
+
+  it('右键、中键按在结果行或固定磁贴上不会打开', async () => {
+    seedPinnedItems([{ key: 'file:/p1', path: '/p1', type: 'file', name: '固定 1', pinned: true }])
+    window.__ztoolsLauncher.openPanelItem = vi.fn().mockResolvedValue({ success: true })
+    ;({ wrapper } = await mountLauncher())
+    for (const button of [1, 2]) {
+      for (const type of ['mousedown', 'mouseup', 'auxclick', 'contextmenu']) {
+        await wrapper.findAll('.launcher-row')[2].trigger(type, { button })
+      }
+    }
+    searchQuery.value = ''
+    await flushPromises()
+    for (const button of [1, 2]) {
+      for (const type of ['mousedown', 'mouseup', 'auxclick', 'contextmenu']) {
+        await wrapper.find('.launcher-ql-tile').trigger(type, { button })
+      }
+    }
+    await flushPromises()
+    expect(window.__ztoolsLauncher.openPath).not.toHaveBeenCalled()
+    expect(window.__ztoolsLauncher.openPanelItem).not.toHaveBeenCalled()
+  })
+
+  it('焦点在三栏磁贴期间直接打字自动交还搜索框并切入搜索列表', async () => {
+    searchQuery.value = ''
+    seedPinnedItems([1, 2].map((i) => ({ key: `file:/p${i}`, path: `/p${i}`, type: 'file', name: `固定 ${i}`, pinned: true })))
+    ;({ wrapper } = await mountLauncher())
+    const input = wrapper.find('#launcherQuery')
+    await input.trigger('keydown', { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(wrapper.find('.launcher-ql-root').element)
+    await wrapper.trigger('keydown', { key: 'a' })
+    await flushPromises()
+    expect(wrapper.vm.$.setupState.pinnedFocusIndex).toBe(-1)
+    expect(document.activeElement).toBe(input.element)
+  })
+
+  describe('[性能] 只更新变化的行', () => {
+    let updates = 0
+    beforeEach(() => {
+      config.global.mixins = [{ updated() { if (this.$options.__name === 'SearchResultRow') updates++ } }]
+    })
+    afterEach(() => {
+      config.global.mixins = []
+      useRealCommandSearch = false
+      delete window.ztools
+    })
+
+    it('按方向键或移动鼠标换一行选中时，只更新变化的两行', async () => {
+      // 子命令行带来源名，走渲染副本那条路径
+      items.value = Array.from({ length: 12 }, (_, i) => ({ key: `f:${i}`, type: 'plugin-feature', pluginId: 'p', featureCode: `${i}`, name: `命令 ${i}`, badge: '某插件', badgeKind: 'source' }))
+      ;({ wrapper } = await mountLauncher())
+      updates = 0
+      await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowDown' })
+      expect(activeRow()).toBe(1)
+      expect(updates).toBe(2)
+
+      updates = 0
+      await move(7, 5, 5)
+      await move(7, 6, 5)
+      expect(activeRow()).toBe(7)
+      expect(updates).toBe(2)
+    })
+
+    it('图标到达只更新取到图标的行；文件结果到达只新增行，不更新已有的行', async () => {
+      useRealCommandSearch = true
+      const icons = new Map()
+      let returnFiles
+      window.ztools = { sys: { getFileIcon: vi.fn((path) => new Promise((resolve) => icons.set(path, resolve))) } }
+      window.__ztoolsLauncher = {
+        // 混有系统工具，类型标签一开始就显示，不会因为来了文件再补一遍
+        getPanelData: vi.fn().mockResolvedValue({ items: [{ id: 'system-tool:draw', target: 'draw', name: '绘图板', type: 'system_tool', keywords: [] }], pinnedEntries: [] }),
+        searchFiles: vi.fn(async (_q, _limit, options) => options?.scope === 'applications'
+          ? {
+              scope: 'applications',
+              files: Array.from({ length: 6 }, (_, i) => ({ name: `Tool${i}.lnk`, display_name: `绘图工具${i}`, path: `C:\\Apps\\Tool${i}.lnk`, kind: 'application', is_dir: false, size: 1, mtime: 1 }))
+            }
+          : new Promise((resolve) => { returnFiles = resolve }))
+      }
+      ;({ wrapper } = await mountLauncher())
+      await wrapper.find('#launcherQuery').setValue('绘图')
+      await vi.waitFor(() => expect(returnFiles).toBeTypeOf('function'))
+      const names = () => wrapper.findAll('.launcher-row-title').map((el) => el.text())
+      expect(names()).toHaveLength(7)
+      expect(icons.size).toBe(6)
+
+      // 6 个图标里 2 个有效、1 个是空载荷，其余读取失败
+      updates = 0
+      const paths = [...icons.keys()]
+      icons.get(paths[0])('data:image/png;base64,aWNvbjA=')
+      icons.get(paths[3])('data:image/png;base64,aWNvbjM=')
+      icons.get(paths[1])('data:image/png;base64,')
+      for (const path of [paths[2], paths[4], paths[5]]) icons.get(path)(null)
+      await flushPromises()
+      expect(wrapper.findAll('img.launcher-app-icon')).toHaveLength(2)
+      expect(updates).toBe(2)
+
+      updates = 0
+      returnFiles({ files: [{ name: '绘图说明.txt', path: 'C:\\Docs\\绘图说明.txt', is_dir: false, size: 1, mtime: 1 }], scope: 'files' })
+      await flushPromises()
+      expect(names()).toHaveLength(8)
+      expect(names().at(-1)).toBe('绘图说明.txt')
+      expect(updates).toBe(0)
+    })
   })
 })

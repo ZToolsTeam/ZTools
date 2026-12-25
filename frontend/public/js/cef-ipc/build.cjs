@@ -89,12 +89,9 @@ function syncPluginSdkSource() {
     throw new Error(`Plugin SDK 源文件不存在: ${sourcePath}`)
   }
 
-  const outputEol = fs.existsSync(outputPath) &&
-      fs.readFileSync(outputPath, 'utf8').includes('\r\n')
-    ? '\r\n'
-    : '\n'
   const source = fs.readFileSync(sourcePath, 'utf8')
-  const output = source.replace(/\r\n?/g, '\n').replace(/\n/g, outputEol)
+  // 统一强制输出 LF，避免 Windows 下构建导致 Git 检测到行尾符漂移
+  const output = source.replace(/\r\n?/g, '\n')
   fs.writeFileSync(outputPath, output, 'utf8')
 }
 
@@ -129,7 +126,7 @@ function build() {
 
     console.log(`📦 处理文件 [${index + 1}/${files.length}]: ${file}`)
 
-    let content = fs.readFileSync(filePath, 'utf8')
+    let content = fs.readFileSync(filePath, 'utf8').replace(/\r\n?/g, '\n')
 
     // 移除文件顶部的注释块(保留代码注释)
     content = removeHeaderComments(content)
@@ -162,9 +159,9 @@ function build() {
   // 添加IIFE包装结束
   output += '})();\n'
 
-  // 写入输出文件
+  // 写入输出文件（统一强制 LF 换行，保证跨平台构建与 Git 跟踪逐字节一致）
   const outputPath = path.join(config.distDir, config.outputFile)
-  fs.writeFileSync(outputPath, output, 'utf8')
+  fs.writeFileSync(outputPath, output.replace(/\r\n?/g, '\n'), 'utf8')
   syncPluginSdkSource()
 
   // 统计信息

@@ -45,10 +45,10 @@ async function createFixture(t: test.TestContext, platform: 'win32' | 'darwin' =
     }
   })
   const loginItem = {
-    getEnabled: () => platform === 'darwin' ? macos.get().openAtLogin : windows.get().enabled,
-    setEnabled: (enabled: boolean) => {
+    getEnabled: async () => platform === 'darwin' ? macos.get().openAtLogin : (await windows.get()).enabled,
+    setEnabled: async (enabled: boolean) => {
       if (platform === 'darwin') macos.setEnabled(enabled)
-      else windows.set(enabled)
+      else await windows.set(enabled)
     }
   }
   return { root, config, system, writes, loginItem, macos }
@@ -91,7 +91,7 @@ test('macOS 待系统批准的登录项保留真实状态', async (t) => {
 test('系统未确认开启时回滚且不写入配置，后续可重试', async (t) => {
   const { root, config, system, writes, loginItem } = await createFixture(t)
   system.ignoreEnable = true
-  await assert.rejects(initializeDefaultAutostart(root, config, loginItem), { code: 'NOT_SUPPORTED' })
+  await assert.rejects(initializeDefaultAutostart(root, config, loginItem), { code: 'PERMISSION_DENIED' })
   assert.equal(system.enabled, false)
   assert.deepEqual(writes, [true, false])
   assert.equal(await config.getSetting('autostart'), '')

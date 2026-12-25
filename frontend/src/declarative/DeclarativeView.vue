@@ -154,8 +154,9 @@
         </button>
       </div>
 
-      <!-- 右侧：对齐 Raycast「主动作 (Enter) + 次动作 (Ctrl+Enter) + 动作面板 (Ctrl+K)」三段式直观按钮栏 -->
-      <div class="flex items-center gap-2 min-w-0 flex-1 justify-end overflow-hidden">
+      <!-- 右侧：对齐 Raycast「主动作 (Enter) + 次动作 (Ctrl+Enter) + 动作面板 (Ctrl+K)」三段式直观按钮栏；
+           内边距与负外边距相抵，不改变占位，只为按钮的 2px 焦点环留出不被 overflow 裁掉的空间 -->
+      <div class="flex items-center gap-2 min-w-0 flex-1 justify-end overflow-hidden p-0.5 -m-0.5">
         <RcButton
           v-if="primaryAction"
           :variant="isDestructiveAction(primaryAction) ? 'danger' : 'soft'"
@@ -289,6 +290,7 @@ import {
 import { resolveActionKeyBindings, normalizeEventShortcutKey } from "@/utils/actionKeyBindings.js";
 import { filterIncomingFiles } from "./fileInputFilter.js";
 import { useDeclarativeStack, assertClipboardText, hasOpenConfirm } from "./composables/useDeclarativeStack.js";
+import { useUnsavedFormGuard } from "./composables/useUnsavedFormGuard.js";
 import {
   useKeymap,
   registerKeyHandler,
@@ -947,6 +949,12 @@ const activeActions = computed(() => {
 
 const isFormView = computed(() => currentDescriptor.value?.type === "Form");
 
+const { beginAction, confirmLeave } = useUnsavedFormGuard({
+  getForm: () => (canGoBack.value && isFormView.value ? formRendererRef.value : null),
+  stack,
+  toasts
+});
+
 // 能映射到 Enter / ⌘Enter 的动作（子菜单里的动作只在 ⌘K 面板中出现）
 const directActions = computed(() => activeActions.value.filter((act) => !act._fromSubmenu));
 
@@ -1228,7 +1236,11 @@ watch(() => stack.value.length, () => {
   scheduleFocusRestore();
 });
 
-function handleBack() {
+/** 用户主动返回（Esc、底栏「返回」）；插件自己调用 pop() 不走这里 */
+async function handleBack() {
+  const allowed = confirmLeave();
+  // 不需要问时同步返回，不多等一拍
+  if (allowed !== true && !(await allowed)) return;
   if (pop()) {
     currentSelectedItem.value = null;
   } else {
@@ -1252,6 +1264,8 @@ function failureMessage(err) {
 async function executeAction(action) {
   if (!action) return;
   const { type, props } = action;
+  // 表单的主动作就是提交：多数插件用 SubmitForm，也有的用普通动作（如日历）
+  const endAction = beginAction(type === "Action.SubmitForm" || action === primaryAction.value);
 
   emit("action-executed", { type, props });
 
@@ -1357,6 +1371,8 @@ async function executeAction(action) {
       message: failureMessage(err),
       style: "FAILURE"
     });
+  } finally {
+    endAction();
   }
 }
 
@@ -1735,6 +1751,7 @@ defineExpose({
   triggerPrimaryAction,
   getViewStateSnapshot,
   getPopoutState: getPopoutStateWithSessionPaths,
+  confirmLeave,
   showToast
 });
 </script>

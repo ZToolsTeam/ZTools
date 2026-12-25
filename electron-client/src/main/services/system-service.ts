@@ -8,8 +8,8 @@ import { readHardwareSummaryAsync } from './hardware-summary.js'
 import { readSystemBatteryStatus, type SystemBatteryStatus } from './battery-status.js'
 export { readSystemBatteryStatus, parseMacBatteryStatusOutput, parseWindowsBatteryStatusOutput, type SystemBatteryStatus } from './battery-status.js'
 import { PowerSessionService } from './power-session-service.js'
-import { PowerScheduleService, type PowerScheduleStatus } from './power-schedule-service.js'
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { PowerScheduleService, type PowerScheduleStatus, type PowerScheduleWarningChoice, type PowerScheduleWarningPrompt } from './power-schedule-service.js'
+import { execFile } from 'node:child_process'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -17,6 +17,8 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import type { CallerIdentity } from '../../contracts/capabilities.js'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
+import { t } from '../i18n/index.js'
+import { showPowerScheduleWarningDialog, type WarningBrowserWindowConstructor } from '../windows/power-schedule-warning.js'
 import type {
   SystemDiskUsageParams,
   SystemFileIconParams,
@@ -38,6 +40,55 @@ import { MACOS_NOTIFICATION_DISMISS_LABELS_ZH } from './system-service.zh-data.j
 
 type StaticSystemPath = Exclude<SystemPathName, 'cache' | 'temp'>
 const execFileAsync = promisify(execFile)
+
+/** 宿主内部调用身份（不归属任何插件或窗口）：用于全局防止熄屏切换、定时电源通知等主进程自身发起的操作 */
+const HOST_INTERNAL_CALLER: CallerIdentity = { type: 'main', webContentsId: 0 }
+
+/** system_execute_action 的统一返回体 */
+export interface SystemActionResult {
+  success: boolean
+  action: string
+  message: string
+  state?: unknown
+  errorCode?: string
+  alreadyEmpty?: boolean
+  remaining?: number
+}
+
+/** Windows 清空回收站脚本：先计数，空则直接返回；清空后重新计数确认，状态标记写在最后一行 */
+export const WINDOWS_EMPTY_TRASH_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  '$before = (New-Object -ComObject Shell.Application).Namespace(10).Items().Count',
+  "if ($before -eq 0) { Write-Output 'ALREADY_EMPTY'; exit 0 }",
+  "$clearError = ''",
+  'try { Clear-RecycleBin -Force -ErrorAction Stop } catch { $clearError = [string]$_.Exception.Message }',
+  '$left = (New-Object -ComObject Shell.Application).Namespace(10).Items().Count',
+  "if ($left -eq 0) { Write-Output 'OK' }",
+  "elseif ($clearError) { Write-Output ('CLEAR_FAILED:' + ($clearError -replace '[\\r\\n]+', ' ')) }",
+  "else { Write-Output ('REMAINING:' + $left) }",
+  'exit 0'
+].join('\n')
+
+/** 解析 Windows 清空回收站脚本输出：只有确认为空才算成功，其余情况如实返回原因或剩余数量 */
+export function interpretWindowsEmptyTrashOutput(output: string): Omit<SystemActionResult, 'action'> {
+  const lines = output.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  const status = lines.at(-1) ?? ''
+  if (status === 'OK') return { success: true, message: 'Trash emptied' }
+  if (status === 'ALREADY_EMPTY') return { success: true, message: 'Trash is already empty', alreadyEmpty: true }
+  if (status.startsWith('REMAINING:')) {
+    const remaining = Number.parseInt(status.slice('REMAINING:'.length), 10)
+    return {
+      success: false,
+      errorCode: 'EMPTY_TRASH_INCOMPLETE',
+      message: `Trash was not fully emptied: ${Number.isFinite(remaining) ? remaining : 'unknown number of'} item(s) remain`,
+      ...(Number.isFinite(remaining) ? { remaining } : {})
+    }
+  }
+  if (status.startsWith('CLEAR_FAILED:')) {
+    return { success: false, errorCode: 'EMPTY_TRASH_FAILED', message: `Failed to empty trash: ${status.slice('CLEAR_FAILED:'.length).trim()}` }
+  }
+  return { success: false, errorCode: 'EMPTY_TRASH_FAILED', message: `Failed to empty trash: unconfirmed result (${output.trim().slice(0, 200) || 'empty output'})` }
+}
 
 /** system_list_common_folders 的一项：路径由主进程计算，exists 为调用时实测 */
 export interface CommonFolder {
@@ -474,8 +525,6 @@ export class SystemService {
   readonly #preventSleepCallers = new Set<number>()
   readonly #removeListener: () => void
   #preventSleepId: number | undefined
-  #caffeinateBlockerId: number | undefined
-  #caffeinateProcess: ChildProcess | null = null
   #cpuTimes = currentCpuTimes()
   #winBrewListCache: {
     stdout: string
@@ -507,7 +556,43 @@ export class SystemService {
     private readonly nativeInputAvailableOverride?: boolean
   ) {
     this.#powerSessions = new PowerSessionService(adapter)
-    this.#powerSchedule = new PowerScheduleService(this.power, this.runtimePlatform)
+    // 定时电源的预警与失败通知以宿主内部身份发送系统通知；临近执行前 60 秒优先弹实时倒计时置顶交互弹窗
+    const promptFinalWarning = async ({ action, executeAtMs, formattedTime, signal }: PowerScheduleWarningPrompt): Promise<PowerScheduleWarningChoice> => {
+      if (!process.versions.electron) {
+        throw new Error('Electron dialog unavailable')
+      }
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const electronModule = require('electron') as {
+        BrowserWindow?: WarningBrowserWindowConstructor
+      }
+      const BrowserWindowCtor = electronModule?.BrowserWindow
+      if (typeof BrowserWindowCtor !== 'function') {
+        throw new Error('Electron BrowserWindow unavailable')
+      }
+      const actionLabel = t(`powerSchedule.action.${action}`)
+      return await showPowerScheduleWarningDialog({
+        BrowserWindowCtor,
+        ...(signal ? { signal } : {}),
+        content: {
+          title: t(action === 'restart' ? 'powerSchedule.dialog.titleRestart' : 'powerSchedule.dialog.titleShutdown'),
+          actionLabel,
+          formattedTime,
+          bodyTemplate: t('powerSchedule.dialog.bodyCountdown'),
+          btnProceed: t('powerSchedule.dialog.btnProceed'),
+          btnPostpone: t('powerSchedule.dialog.btnPostpone'),
+          btnCancel: t('powerSchedule.dialog.btnCancel'),
+          executeAtMs,
+          totalSeconds: 60,
+          locale: getResolvedLocale()
+        }
+      })
+    }
+    this.#powerSchedule = new PowerScheduleService(
+      this.power,
+      this.runtimePlatform,
+      ({ title, message }) => this.adapter.showNotification({ title, message, modal: false }, HOST_INTERNAL_CALLER),
+      promptFinalWarning
+    )
     this.#removeListener = registry.onRemoved((webContentsId) => {
       this.#powerSessions.releaseWindow(webContentsId)
       this.#preventSleepCallers.delete(webContentsId)
@@ -521,22 +606,6 @@ export class SystemService {
     this.#removeListener()
     this.#preventSleepCallers.clear()
     this.#syncPreventSleep()
-    this.#stopCaffeinateProcess()
-  }
-
-  #stopCaffeinateProcess(): void {
-    if (this.#caffeinateBlockerId !== undefined) {
-      this.adapter.stopPreventSleep(this.#caffeinateBlockerId)
-      this.#caffeinateBlockerId = undefined
-    }
-    if (this.#caffeinateProcess) {
-      try {
-        this.#caffeinateProcess.kill('SIGTERM')
-      } catch {
-        // ignore
-      }
-      this.#caffeinateProcess = null
-    }
   }
 
   async notify(params: SystemNotifyParams, caller: CallerIdentity): Promise<{ success: true; status: 'notified' }> {
@@ -862,7 +931,7 @@ export class SystemService {
   async executeSystemAction(
     actionKey: string,
     params: Record<string, unknown> = {}
-  ): Promise<{ success: boolean; action: string; message: string; state?: unknown }> {
+  ): Promise<SystemActionResult> {
     const normalized = String(actionKey ?? '').trim().toLowerCase()
     if (!normalized) {
       throw new ZToolsError(errorCodes.invalidRequest, 'actionKey cannot be empty')
@@ -896,15 +965,28 @@ export class SystemService {
             '-e',
             'tell application "Finder" to empty the trash'
           ], { timeout: 15_000 })
-        } else if (this.runtimePlatform === 'win32') {
-          await execFileAsync(windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'), [
-            '-NoProfile',
-            '-NonInteractive',
-            '-Command',
-            'Clear-RecycleBin -Force -ErrorAction SilentlyContinue'
-          ], { timeout: 15_000, windowsHide: true })
+          return { success: true, action: normalized, message: 'Trash emptied' }
         }
-        return { success: true, action: normalized, message: 'Trash emptied' }
+        if (this.runtimePlatform === 'win32') {
+          // 先计数、清空、再计数：不再用 SilentlyContinue 吞掉失败后报成功
+          try {
+            const { stdout } = await execFileAsync(windowsSystemExecutable('WindowsPowerShell\\v1.0\\powershell.exe'), [
+              '-NoProfile',
+              '-NonInteractive',
+              '-Command',
+              WINDOWS_EMPTY_TRASH_SCRIPT
+            ], { timeout: 15_000, windowsHide: true })
+            return { action: normalized, ...interpretWindowsEmptyTrashOutput(String(stdout ?? '')) }
+          } catch (err) {
+            return {
+              success: false,
+              action: normalized,
+              errorCode: 'EMPTY_TRASH_FAILED',
+              message: `Failed to empty trash: ${err instanceof Error ? err.message : String(err)}`
+            }
+          }
+        }
+        return { success: false, action: normalized, errorCode: 'PLATFORM_NOT_SUPPORTED', message: 'Emptying the trash is not supported on this platform' }
       }
 
       case 'eject-all-disks': {
@@ -955,7 +1037,7 @@ export class SystemService {
             state: { showHiddenFiles: next === 'true' }
           }
         }
-        return { success: true, action: normalized, message: 'Toggled hidden files visibility' }
+        return { success: false, action: normalized, errorCode: 'PLATFORM_NOT_SUPPORTED', message: 'Toggling hidden files through this action is only supported on macOS' }
       }
 
       case 'toggle-desktop-icons': {
@@ -988,46 +1070,17 @@ export class SystemService {
             state: { desktopIconsVisible: next === 'true' }
           }
         }
-        return { success: true, action: normalized, message: 'Toggled desktop icons visibility' }
+        return { success: false, action: normalized, errorCode: 'PLATFORM_NOT_SUPPORTED', message: 'Toggling desktop icons is only supported on macOS' }
       }
 
       case 'toggle-caffeinate': {
-        if (this.#caffeinateProcess || this.#caffeinateBlockerId !== undefined) {
-          this.#stopCaffeinateProcess()
-          return {
-            success: true,
-            action: normalized,
-            message: 'Keep awake disabled',
-            state: { caffeinated: false }
-          }
-        }
-        this.#caffeinateBlockerId = this.adapter.startPreventSleep()
-        if (this.runtimePlatform === 'darwin') {
-          try {
-            const child = spawn('/usr/bin/caffeinate', ['-di'], {
-              stdio: 'ignore',
-              detached: false
-            })
-            child.on('exit', () => {
-              if (this.#caffeinateProcess === child) {
-                this.#caffeinateProcess = null
-              }
-            })
-            child.on('error', () => {
-              if (this.#caffeinateProcess === child) {
-                this.#caffeinateProcess = null
-              }
-            })
-            this.#caffeinateProcess = child
-          } catch {
-            // fallback to powerSaveBlocker
-          }
-        }
+        // 与 caffeine 等插件共用同一个全局防止熄屏会话，状态始终一致；启动失败直接抛错
+        const session = this.#powerSessions.execute({ action: 'toggle', scope: 'global', mode: 'display' }, HOST_INTERNAL_CALLER)
         return {
           success: true,
           action: normalized,
-          message: 'Keep awake enabled',
-          state: { caffeinated: true }
+          message: session.active ? 'Keep awake enabled' : 'Keep awake disabled',
+          state: { caffeinated: session.active }
         }
       }
 
@@ -1044,11 +1097,11 @@ export class SystemService {
       }
 
       case 'volume-set': {
-        const rawVol = typeof params.volume === 'number'
-          ? params.volume
-          : typeof params.level === 'number'
-            ? params.level
-            : 50
+        // 音量必须显式给出 0~100 的有限数值（volume，兼容旧字段 level），不再静默回落到 50
+        const rawVol = params.volume !== undefined ? params.volume : params.level
+        if (typeof rawVol !== 'number' || !Number.isFinite(rawVol) || rawVol < 0 || rawVol > 100) {
+          throw new ZToolsError(errorCodes.invalidRequest, 'volume must be a finite number between 0 and 100')
+        }
         const res = await this.setAudioVolume(rawVol, 'output')
         return {
           success: res.success,
@@ -1098,7 +1151,7 @@ export class SystemService {
             state: { wifiEnabled: nextState === 'on' }
           }
         }
-        return { success: true, action: normalized, message: 'Toggled Wi-Fi state' }
+        return { success: false, action: normalized, errorCode: 'PLATFORM_NOT_SUPPORTED', message: 'Toggling Wi-Fi is only supported on macOS' }
       }
 
       case 'hide-other-apps': {

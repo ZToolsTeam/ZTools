@@ -34,13 +34,45 @@ export function newestMtime(target) {
   return newest
 }
 
-/** dist 缺失，或 src / tsconfig 比 dist 入口新，则需要编译 */
+const DIST_ARTIFACT_RE = /\.(?:d\.[cm]?ts|[cm]?js)(?:\.map)?$/
+const SOURCE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.d.ts', '.js', '.mjs', '.cjs']
+
+/** 递归查找 dist 中已无对应源码的残留产物（相对 dist 的 posix 路径） */
+export function findStaleDistFiles(root = packageRoot) {
+  const distDir = path.join(root, 'dist')
+  const srcDir = path.join(root, 'src')
+  if (!fs.existsSync(distDir)) return []
+  const stale = []
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+        continue
+      }
+      const rel = path.relative(distDir, full).split(path.sep).join('/')
+      if (!DIST_ARTIFACT_RE.test(rel)) continue
+      const stem = rel.replace(DIST_ARTIFACT_RE, '')
+      const hasSource = SOURCE_EXTENSIONS.some((ext) => fs.existsSync(path.join(srcDir, `${stem}${ext}`)))
+      if (!hasSource) stale.push(rel)
+    }
+  }
+  walk(distDir)
+  return stale.sort()
+}
+
+/** dist 缺失、src / tsconfig 比 dist 入口新，或 dist 存在无源码对应的残留产物，则需要编译 */
 export function needsBuild(root = packageRoot) {
   const entry = path.join(root, 'dist', 'index.js')
   if (!fs.existsSync(entry)) return { build: true, reason: 'dist is missing' }
   const distTime = fs.statSync(entry).mtimeMs
   const sourceTime = Math.max(newestMtime(path.join(root, 'src')), newestMtime(path.join(root, 'tsconfig.json')))
   if (sourceTime > distTime) return { build: true, reason: 'source is newer than dist' }
+  const staleFiles = findStaleDistFiles(root)
+  if (staleFiles.length > 0) {
+    return { build: true, reason: 'dist contains stale files without matching source', staleFiles }
+  }
   return { build: false, reason: 'dist is up to date' }
 }
 
@@ -54,8 +86,8 @@ export function findTsc(root = packageRoot, repo = repoRoot) {
   return candidates.find((candidate) => fs.existsSync(candidate)) || ''
 }
 
-export function ensureDist({ root = packageRoot, repo = repoRoot, run = spawnSync, log = console.log } = {}) {
-  const decision = needsBuild(root)
+export function ensureDist({ root = packageRoot, repo = repoRoot, run = spawnSync, log = console.log, force = false } = {}) {
+  const decision = force ? { build: true, reason: 'forced clean rebuild' } : needsBuild(root)
   if (!decision.build) return { built: false, reason: decision.reason }
   const tsc = findTsc(root, repo)
   if (!tsc) {
@@ -65,6 +97,8 @@ export function ensureDist({ root = packageRoot, repo = repoRoot, run = spawnSyn
     )
   }
   log(`[declarative-ui] ${decision.reason}, building dist...`)
+  // 先清空旧 dist，避免删除源码文件后残留过期产物污染导出与运行时
+  fs.rmSync(path.join(root, 'dist'), { recursive: true, force: true })
   const result = run(process.execPath, [tsc, '-p', path.join(root, 'tsconfig.json')], { cwd: root, stdio: 'inherit' })
   if (result.error) throw result.error
   if (result.status !== 0) {
@@ -83,7 +117,7 @@ export function ensureDist({ root = packageRoot, repo = repoRoot, run = spawnSyn
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    ensureDist()
+    ensureDist({ force: process.argv.includes('--force') })
   } catch (error) {
     console.error(error instanceof Error ? error.message : error)
     process.exitCode = 1

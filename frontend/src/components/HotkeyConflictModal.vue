@@ -544,7 +544,7 @@ defineExpose({ show, close })
   background: var(--rc-surface-hover);
 }
 .conflict-suggestion-btn:disabled {
-  opacity: 0.6;
+  opacity: var(--rc-disabled-opacity);
   cursor: not-allowed;
 }
 </style>

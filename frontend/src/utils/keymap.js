@@ -241,6 +241,15 @@ export function isModalOpen() {
   return false
 }
 
+/**
+ * 用键盘操作时焦点所在的元素，没有则返回 null。
+ * 菜单、确认框关闭后把焦点还给它；鼠标点开的不还，方向键和回车才能继续归页面处理。
+ */
+export function getKeyboardFocusedElement() {
+  const focused = document.activeElement
+  return focused?.matches(':focus-visible') ? focused : null
+}
+
 const SELECT_OPEN_KEYS = new Set(['Enter', 'ArrowUp', 'ArrowDown', ' '])
 
 /** 按键是否应交给下拉选择框（antd Select，RcSelect 的底层）处理 */

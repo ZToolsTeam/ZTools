@@ -12,12 +12,15 @@ import {
 export { normalizedAccelerator } from '../../contracts/hotkey-rules.js'
 import {
   isValidElectronAccelerator,
+  isValidPinnedCustomKey,
+  OPEN_PINNED_CUSTOM_TARGET,
   type TriggerConflictParams,
   type TriggerListParams,
   type TriggerRegisterParams,
   type TriggerSetEnabledParams
 } from '../../contracts/method-params.js'
 import type { PluginOpenParams } from '../../contracts/method-params.js'
+import { isHostCaller } from '../ipc/plugin-principal.js'
 import type { EventService } from './event-service.js'
 import { JsonFileStore, type JsonObject } from './json-file-store.js'
 import type { PluginStateProvider } from './plugin-state-service.js'
@@ -73,6 +76,8 @@ export interface TriggerServiceOptions {
   events: Pick<EventService, 'publishHost'> & Partial<Pick<EventService, 'onSubscriptionChanged'>>
   toggleMainWindow(): void
   openPlugin(params: PluginOpenParams): Promise<unknown>
+  openPinnedCustom?(pinKey: string): Promise<void>
+  resolvePinnedCustomLabel?(pinKey: string): string | null
   forwardHotkeyToRecorder?(accelerator: string): Promise<boolean> | boolean
   store?: TriggerDocumentStore
   state?: PluginStateProvider
@@ -280,18 +285,40 @@ function isRetiredTrigger(trigger: StoredTrigger): boolean {
   )
 }
 
-function triggerOwnerName(trigger: StoredTrigger): string {
-  if (Object.hasOwn(SYSTEM_TRIGGER_NAME_KEYS, trigger.id)) {
-    return t(SYSTEM_TRIGGER_NAME_KEYS[trigger.id] as string)
+function pinnedCustomKeyOf(trigger: StoredTrigger): string | undefined {
+  if (trigger.action.mode !== 'builtin' || trigger.action.target !== OPEN_PINNED_CUSTOM_TARGET) {
+    return undefined
   }
-  return trigger.pluginId.toLowerCase() === 'system'
-    ? t('trigger.owner.systemShortcut')
-    : t('trigger.owner.plugin', { pluginId: trigger.pluginId })
+  const pinKey = trigger.action.params.pinKey
+  return isValidPinnedCustomKey(pinKey) ? pinKey : undefined
+}
+
+function extractFallbackPinnedCustomLabel(pinKey: string): string {
+  if (pinKey.startsWith('file:')) {
+    const raw = pinKey.slice('file:'.length).replace(/[\\/]+$/, '')
+    if (!raw) return ''
+    const segments = raw.split(/[\\/]/).filter(Boolean)
+    const last = segments.at(-1) ?? raw
+    const stripped = /\.(?:exe|lnk|app)$/i.test(last)
+      ? last.replace(/\.(?:exe|lnk|app)$/i, '')
+      : last
+    return (stripped || last).slice(0, 128)
+  }
+  if (pinKey.startsWith('system-tool:')) {
+    return pinKey.slice('system-tool:'.length).trim().slice(0, 128)
+  }
+  return ''
 }
 
 function hasRuntimeAction(trigger: StoredTrigger): boolean {
   if (trigger.action.mode === 'window') return isIdentifier(trigger.action.target)
-  return trigger.action.mode === 'builtin' && trigger.action.target === 'toggle_main_window'
+  if (trigger.action.mode === 'builtin') {
+    if (trigger.action.target === 'toggle_main_window') return true
+    if (trigger.action.target === OPEN_PINNED_CUSTOM_TARGET) {
+      return trigger.pluginId === 'system' && pinnedCustomKeyOf(trigger) !== undefined
+    }
+  }
+  return false
 }
 
 /**
@@ -563,26 +590,48 @@ export class TriggerService {
       const affected = [...this.#triggers.values()].filter((trigger) =>
         trigger.pluginId.toLowerCase() === pluginId.toLowerCase()
       )
-      if (affected.length === 0) return
-      const registrations = affected
-        .map((trigger) => ({ trigger, accelerator: this.#registered.get(trigger.id) }))
-        .filter((item): item is { trigger: StoredTrigger; accelerator: string } => item.accelerator !== undefined)
-      for (const { trigger, accelerator } of registrations) {
-        this.#unregister(trigger.id, accelerator)
-      }
-      const next = new Map(this.#triggers)
-      for (const trigger of affected) next.delete(trigger.id)
-      await this.#syncMouseHookConfig(next, false)
-      try {
-        await this.#persist(next)
-      } catch (error) {
-        await this.#syncMouseHookConfig(this.#triggers, false)
-        for (const { trigger, accelerator } of registrations) this.#restore(trigger.id, accelerator)
-        throw error
-      }
-      this.#replaceTriggers(next)
-      await this.#syncKeyboardConfig()
+      await this.#removeTriggersInQueue(affected)
     })
+  }
+
+  /**
+   * 取消固定栏 1 自定义快捷项后自动清理绑定到该 pinKey 的孤儿全局快捷键触发器。
+   */
+  unregisterByPinKey(pinKey: string): Promise<{ removedIds: string[] }> {
+    if (!isValidPinnedCustomKey(pinKey)) {
+      return Promise.resolve({ removedIds: [] })
+    }
+    return this.#serialize(async () => {
+      const affected = [...this.#triggers.values()].filter((trigger) =>
+        trigger.action.mode === 'builtin' &&
+        trigger.action.target === OPEN_PINNED_CUSTOM_TARGET &&
+        trigger.action.params.pinKey === pinKey
+      )
+      return { removedIds: await this.#removeTriggersInQueue(affected) }
+    })
+  }
+
+  async #removeTriggersInQueue(affected: readonly StoredTrigger[]): Promise<string[]> {
+    if (affected.length === 0) return []
+    const registrations = affected
+      .map((trigger) => ({ trigger, accelerator: this.#registered.get(trigger.id) }))
+      .filter((item): item is { trigger: StoredTrigger; accelerator: string } => item.accelerator !== undefined)
+    for (const { trigger, accelerator } of registrations) {
+      this.#unregister(trigger.id, accelerator)
+    }
+    const next = new Map(this.#triggers)
+    for (const trigger of affected) next.delete(trigger.id)
+    await this.#syncMouseHookConfig(next, false)
+    try {
+      await this.#persist(next)
+    } catch (error) {
+      await this.#syncMouseHookConfig(this.#triggers, false)
+      for (const { trigger, accelerator } of registrations) this.#restore(trigger.id, accelerator)
+      throw error
+    }
+    this.#replaceTriggers(next)
+    await this.#syncKeyboardConfig()
+    return affected.map((trigger) => trigger.id)
   }
 
   setEnabled(params: TriggerSetEnabledParams, caller: CallerIdentity): Promise<{ success: true; data: string }> {
@@ -683,7 +732,7 @@ export class TriggerService {
       }
       const result = activeConflicts.map((trigger) => ({
           pluginId: trigger.pluginId,
-          pluginName: triggerOwnerName(trigger),
+          pluginName: this.#triggerOwnerName(trigger),
           triggerId: trigger.id,
           key: acceleratorOf(trigger) as string
         }))
@@ -1072,7 +1121,38 @@ export class TriggerService {
     return accelerator !== undefined && this.#registered.get(trigger.id) === accelerator
   }
 
+  #triggerOwnerName(trigger: StoredTrigger): string {
+    if (Object.hasOwn(SYSTEM_TRIGGER_NAME_KEYS, trigger.id)) {
+      return t(SYSTEM_TRIGGER_NAME_KEYS[trigger.id] as string)
+    }
+    if (trigger.action.mode === 'builtin' && trigger.action.target === OPEN_PINNED_CUSTOM_TARGET) {
+      const pinKey = pinnedCustomKeyOf(trigger)
+      const resolvedName = pinKey ? (this.options.resolvePinnedCustomLabel?.(pinKey)?.trim() ?? '') : ''
+      const paramLabel = typeof trigger.action.params.label === 'string'
+        ? trigger.action.params.label.trim()
+        : ''
+      const fallbackName = pinKey ? extractFallbackPinnedCustomLabel(pinKey) : ''
+      const displayName = resolvedName || paramLabel || fallbackName
+      return displayName
+        ? t('trigger.owner.customQuickLaunch', { name: displayName })
+        : t('trigger.owner.customQuickLaunchFallback')
+    }
+    return trigger.pluginId.toLowerCase() === 'system'
+      ? t('trigger.owner.systemShortcut')
+      : t('trigger.owner.plugin', { pluginId: trigger.pluginId })
+  }
+
   #requireSupported(trigger: StoredTrigger, caller?: CallerIdentity): void {
+    // 0. open_pinned_custom 仅限宿主主窗口以 system 身份注册且必须携带受控 pinKey
+    if (trigger.action.mode === 'builtin' && trigger.action.target === OPEN_PINNED_CUSTOM_TARGET) {
+      if ((caller && !isHostCaller(caller)) || trigger.pluginId !== 'system') {
+        throw new ZToolsError(errorCodes.permissionDenied, t('trigger.error.customQuickLaunchHostOnly'))
+      }
+      if (!isValidPinnedCustomKey(trigger.action.params.pinKey)) {
+        throw new ZToolsError(errorCodes.invalidRequest, t('trigger.error.invalidPinKey'))
+      }
+    }
+
     // 1. 插件调用方严格权限收敛：仅允许普通 hotkey 且动作只能打开自己的窗口
     if (caller?.type === 'plugin') {
       if (trigger.type !== 'hotkey') {
@@ -1156,7 +1236,7 @@ export class TriggerService {
         ) {
           throw new ZToolsError(
             errorCodes.triggerConflict,
-            t('trigger.conflict.mouseSingleActive', { owner: triggerOwnerName(trigger) })
+            t('trigger.conflict.mouseSingleActive', { owner: this.#triggerOwnerName(trigger) })
           )
         }
       }
@@ -1181,7 +1261,7 @@ export class TriggerService {
       ) {
         throw new ZToolsError(
           errorCodes.triggerConflict,
-          t('trigger.conflict.hotkeyOccupied', { accelerator, owner: triggerOwnerName(trigger) })
+          t('trigger.conflict.hotkeyOccupied', { accelerator, owner: this.#triggerOwnerName(trigger) })
         )
       }
     }
@@ -1498,6 +1578,22 @@ export class TriggerService {
     }
     if (trigger.action.mode === 'builtin' && trigger.action.target === 'toggle_main_window') {
       this.options.toggleMainWindow()
+    } else if (trigger.action.mode === 'builtin' && trigger.action.target === OPEN_PINNED_CUSTOM_TARGET) {
+      const pinKey = pinnedCustomKeyOf(trigger)
+      if (!pinKey) {
+        this.#publishActionFailure(trigger, new Error(t('trigger.error.invalidPinKey')))
+        return
+      }
+      if (!this.options.openPinnedCustom) {
+        this.#publishActionFailure(trigger, new Error(t('trigger.error.customQuickLaunchUnavailable')))
+        return
+      }
+      try {
+        void Promise.resolve(this.options.openPinnedCustom(pinKey))
+          .catch((error: unknown) => this.#publishActionFailure(trigger, error))
+      } catch (error) {
+        this.#publishActionFailure(trigger, error)
+      }
     } else if (trigger.action.mode === 'window') {
       try {
         void this.options.openPlugin({

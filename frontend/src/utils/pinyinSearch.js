@@ -72,7 +72,8 @@ const READING_RE = /^[a-z]+$/
 const PINYIN_QUERY_RE = /^[a-z0-9]+$/
 /** 超过这个长度的查询只做原文匹配（拼音展开对长句没有意义） */
 const MAX_PINYIN_QUERY_LENGTH = 64
-const TOKEN_CACHE_LIMIT = 5000
+/** 每段名称、关键词、说明各占一条，几十个插件加几百个程序就有几千条，要留足余量；超出后每次只淘汰最旧的一条，不会整表清空造成卡顿 */
+const TOKEN_CACHE_LIMIT = 20000
 
 const NO_TEXT_MATCH = Object.freeze({
   tier: MATCH_TIERS.NONE,
@@ -137,7 +138,8 @@ function tokenize(text) {
       const all = readingsOfChar(c.ch)
       const contextual = String(context?.[index] || '').toLowerCase()
       const primary = READING_RE.test(contextual) ? contextual : all[0]
-      const readings = primary ? [primary, ...all.filter((r) => r !== primary)] : []
+      // 多数字的语境读音就是首选读音，直接共用同一个数组（只读），缓存条目再多也不重复占内存
+      const readings = primary === all[0] ? all : primary ? [primary, ...all.filter((r) => r !== primary)] : []
       tokens.push({ start: c.start, end: c.start + c.ch.length, readings, han: true })
     })
     hanRun = []

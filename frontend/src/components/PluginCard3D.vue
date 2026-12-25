@@ -35,6 +35,7 @@ const emit = defineEmits([
   'open',
   'open-app',
   'download',
+  'uninstall',
   'toggle-favorite'
 ])
 
@@ -84,15 +85,11 @@ const installError = computed(() =>
   pluginsStore.getInstallError(props.plugin.pluginId)
 )
 
-const handleUninstall = async (e) => {
+const handleUninstall = (e) => {
   e?.stopPropagation()
   e?.preventDefault()
-  const pluginId = props.plugin.pluginId
-  try {
-    await pluginsStore.uninstallPlugin(pluginId)
-  } catch (err) {
-    console.error('[PluginCard3D] 卸载下架插件失败:', err)
-  }
+  // 确认框与结果提示由页面负责，和动作面板里的卸载走同一处
+  emit('uninstall', props.plugin.pluginId)
 }
 
 const hasUpdate = computed(() => props.updateInfo?.hasUpdate && !props.updateInfo?.incompatible)
@@ -422,11 +419,6 @@ const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed, showImgOverlay, 
   color: var(--rc-warning);
 }
 
-.card-fav-btn:focus-visible {
-  outline: none;
-  border-color: var(--rc-accent);
-}
-
 .card-compact:hover {
   background: var(--rc-card-hover-bg);
   border-color: var(--rc-card-hover-border);
@@ -435,10 +427,9 @@ const { pluginGlyph, fallbackGlyph, displayIconUrl, iconFailed, showImgOverlay, 
 
 .card-compact:focus-visible,
 .card-compact.is-focused {
-  outline: none;
   background: var(--rc-state-selected-bg);
   border-color: var(--rc-state-selected-border);
-  box-shadow: var(--rc-focus-ring);
+  box-shadow: var(--rc-current-ring);
 }
 
 /* 标题：固定单行显示，超出宽度省略 */

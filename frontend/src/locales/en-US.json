@@ -158,6 +158,8 @@
     "pluginUnsupportedPlatform": "This plugin is not supported on your OS",
     "loadDeclarativeFailed": "Failed to load extension",
     "launchPluginFailed": "Failed to launch plugin, please retry",
+    "commandRunning": "Running {name}…",
+    "commandStuck": "{name} has not finished after {minutes} minutes. Stopped waiting; you can run it again",
     "launchPluginFailedShort": "Failed to launch plugin",
     "badges": {
       "math": "Calculator",
@@ -225,6 +227,52 @@
       "orderStale": "Pinned list changed; synced latest order",
       "reorderFailed": "Failed to reorder pins",
       "fileSearchUnavailable": "File search is unavailable, please retry"
+    },
+    "actionSetHotkey": "Set Hotkey",
+    "quickLaunch": {
+      "panelAria": "Quick launch sections",
+      "sections": {
+        "custom": "Apps / Files / Folders",
+        "plugins": "Plugins",
+        "actions": "Quick Actions"
+      },
+      "empty": {
+        "custom": "Drop apps, files, or folders here, or use the button on the right",
+        "plugins": "No pinned plugins yet — pick frequently used plugins on the right",
+        "actions": "No pinned quick actions yet — pick one-click commands on the right"
+      },
+      "emptyAction": {
+        "custom": "Add Item",
+        "plugins": "Pick Plugin",
+        "actions": "Pick Action"
+      },
+      "addTile": "Add",
+      "addHeader": "Add",
+      "scrollAllHint": "Scroll to view all",
+      "dragLockedHint": "Cannot drop across sections",
+      "dropHint": "Drop to pin into Quick Launch",
+      "footStatusCount": "{count} pinned",
+      "footStatusEmpty": "Type to search plugins, commands, and files",
+      "customMenu": {
+        "addFile": "Add App or File",
+        "addFolder": "Add Folder"
+      },
+      "picker": {
+        "pluginsTitle": "Pin a Plugin",
+        "actionsTitle": "Pin a Quick Action",
+        "searchPlaceholder": "Search unpinned items...",
+        "empty": "No more items to add",
+        "emptySearch": "No matching items found",
+        "closeAria": "Close picker"
+      },
+      "feedback": {
+        "addedCount": "Added {count} shortcut(s)",
+        "addedWithSkipped": "Added {added}, skipped {skipped}",
+        "allSkipped": "Selected item(s) already pinned or unsupported",
+        "addFailed": "Failed to add shortcut(s)",
+        "dropEmpty": "No pinnable local path detected",
+        "bridgeUnavailable": "Adding local files is unavailable in this host"
+      }
     }
   },
   "search": {
@@ -289,6 +337,9 @@
     "actionViewDetails": "View Details",
     "actionUninstallPlugin": "Uninstall Plugin",
     "uninstallSuccess": "Plugin uninstalled",
+    "uninstallConfirmTitle": "Uninstall {name}?",
+    "catalogUnavailableTitle": "Couldn't load the plugin catalog. Showing built-in plugins only.",
+    "catalogUnavailableDesc": "Check your network and retry to see all plugins.",
     "uninstallFailed": "Uninstall failed: {reason}",
     "updateComplete": "Plugin updated",
     "installFailed": "Install failed: {reason}",
@@ -678,6 +729,7 @@
         "unavailable": "Unable to read login item status",
         "devUnsupported": "Launch at login is unavailable in development builds; install a release build to use it",
         "requiresApproval": "Please allow ZTools in System Settings Login Items; it will not auto-start until approved",
+        "disabledBySystem": "Disabled in Windows startup settings; toggle on to re-enable launch at login",
         "notFound": "Login item not found; please re-enable and verify the app installation path",
         "notRegistered": "Auto-start is disabled",
         "requiresApprovalToast": "Login item awaiting system approval",
@@ -783,6 +835,11 @@
       "pluginFeature": {
         "label": "Feature Shortcuts",
         "desc": "Assign global hotkeys to built-in plugin features (e.g. screenshot, OCR)",
+        "configuredCount": "{count} configured"
+      },
+      "customQuickLaunch": {
+        "label": "Custom App / File / Folder Shortcuts",
+        "desc": "Assign global hotkeys to pinned apps, files, folders, or system tools in Launcher",
         "configuredCount": "{count} configured"
       },
       "commonTitle": "Common Shortcuts",
@@ -972,6 +1029,12 @@
       "ok": "Confirm",
       "cancel": "Cancel"
     },
+    "discard": {
+      "title": "Discard unsaved changes?",
+      "message": "What you just typed will be lost if you leave.",
+      "confirm": "Discard",
+      "cancel": "Keep Editing"
+    },
     "colorPicker": {
       "inProgress": "Screen color picker is already active; finish or press Esc to cancel",
       "unsupported": "Interactive screen color picker is not supported in this client",
@@ -1100,6 +1163,34 @@
       "statusInactiveTitle": "Shortcut is occupied by another app or currently unavailable",
       "statusDisabled": "Disabled",
       "statusDisabledTitle": "This shortcut trigger is disabled"
+    },
+    "customQuickLaunchModal": {
+      "title": "Custom App / File / Folder Shortcuts",
+      "searchPlaceholder": "Search pinned apps, files, folders, or system tools...",
+      "emptySearch": "No matching custom shortcuts found",
+      "emptyList": "No pinned apps, files, or folders yet — add items in the first section of Launcher",
+      "typeApp": "App",
+      "typeFolder": "Folder",
+      "typeFile": "File",
+      "typeSystemTool": "System Tool",
+      "typeOrphan": "Removed",
+      "statusActive": "Active",
+      "statusActiveTitle": "Global shortcut is registered and active",
+      "statusInactive": "Occupied",
+      "statusInactiveTitle": "Shortcut is occupied by another app or currently unavailable",
+      "statusDisabled": "Disabled",
+      "statusDisabledTitle": "This shortcut is currently disabled",
+      "statusUnavailable": "Target Missing",
+      "statusUnavailableTitle": "Original file, folder, or system tool no longer exists; clear or re-pin it",
+      "toggleEnableAria": "Toggle shortcut enabled state",
+      "toggleSuccess": "Shortcut state updated",
+      "toggleFailed": "Failed to update shortcut state: {reason}",
+      "conflictTargets": "Shortcut conflicts with \"{names}\"",
+      "cleanupPartialWarning": "New shortcut is active, but some legacy shortcuts could not be cleaned up; retry clearing if needed",
+      "setFailed": "Failed to set shortcut: {reason}",
+      "setSuccess": "Shortcut saved",
+      "clearSuccess": "Shortcut cleared",
+      "clearFailed": "Failed to clear shortcut"
     }
   },
   "pluginCatalog": {

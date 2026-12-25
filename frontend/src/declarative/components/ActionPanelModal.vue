@@ -3,6 +3,7 @@
     v-if="visible"
     class="action-panel-scrim"
     :class="isAnchored ? 'is-anchored' : `is-${placement}`"
+    @mousedown.self.prevent
     @click.self="emit('close')"
   >
     <div
@@ -78,7 +79,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick, onUnmounted } from "vue";
+import { ref, computed, watch, nextTick, onBeforeUnmount, onUnmounted } from "vue";
 import ShortcutKeys from '@/components/base/ShortcutKeys.vue'
 import DeclarativeIcon from "./DeclarativeIcon.vue";
 import { isDestructiveAction, resolveActionTitle } from "../uiText.js";
@@ -481,6 +482,37 @@ function processPanelKeyEvent(e, precomputedCombo) {
   return false;
 }
 
+// 取消面板（Esc、点遮罩、再按一次快捷键）后焦点要回到打开前的位置，否则会随面板移除落到 body，之后的按键全部丢失。
+// 遮罩上按下鼠标时不让焦点离开面板（见模板），归还时原来的输入框才能从 relatedTarget 认出焦点来自面板
+let focusBeforeOpen = null;
+
+/** 鼠标点按钮打开时焦点停在按钮上，还给它会让方向键和回车落到按钮上；浏览器不认识 :focus-visible 时按键盘聚焦处理 */
+function isMouseFocused(el) {
+  try {
+    return !el.matches(":focus-visible");
+  } catch {
+    return false;
+  }
+}
+
+function rememberFocus() {
+  const active = document.activeElement;
+  const hasFocus = Boolean(active) && active !== document.body && active !== document.documentElement;
+  focusBeforeOpen = hasFocus && !isMouseFocused(active) ? active : null;
+}
+
+function restoreFocus() {
+  const target = focusBeforeOpen;
+  focusBeforeOpen = null;
+  if (!target || !target.isConnected) return;
+  const active = document.activeElement;
+  const panel = panelRef.value;
+  // 点遮罩时焦点会落到包着面板的可聚焦容器上，同样算没有去处；落在别处说明已有人接手，不抢
+  const isUnclaimed =
+    !active || active === document.body || Boolean(panel && (panel.contains(active) || active.contains(panel)));
+  if (isUnclaimed) target.focus?.({ preventScroll: true });
+}
+
 // 注册 ACTION_PANEL 模态作用域处理器，并紧接在 immediate watch 中按 visible 同步控制激活/停用
 const unregisterKeymap = registerKeyHandler(
   KEYMAP_SCOPES.ACTION_PANEL,
@@ -490,8 +522,10 @@ const unregisterKeymap = registerKeyHandler(
 
 watch(
   () => [props.visible, props.anchor],
-  ([val]) => {
+  ([val], [wasVisible] = []) => {
     if (val) {
+      // 面板开着只换锚点时焦点已在面板里，不能覆盖原来的记录
+      if (!wasVisible) rememberFocus();
       lastPointerPos = { x: null, y: null };
       lockedPointerPos = null;
       unregisterKeymap.activate();
@@ -502,6 +536,7 @@ watch(
         (showSearch.value ? searchInputRef.value : panelRef.value)?.focus();
       });
     } else {
+      restoreFocus();
       measuredAnchoredPos.value = null;
       unregisterKeymap.deactivate();
       itemRefs.clear();
@@ -509,6 +544,9 @@ watch(
   },
   { immediate: true }
 );
+
+// 宿主用 v-if 控制时关闭即卸载，不会再触发上面的监听
+onBeforeUnmount(restoreFocus);
 
 onUnmounted(() => {
   unregisterKeymap();
@@ -535,6 +573,8 @@ function handleKeyDown(e) {
 }
 
 function executeAction(action) {
+  // 动作可能跳转页面、弹确认框或切换视图，焦点该去哪由宿主决定，这里不再归还
+  focusBeforeOpen = null;
   emit("trigger", action);
   emit("close");
 }

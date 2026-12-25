@@ -1,12 +1,9 @@
-import { execFile } from 'node:child_process'
 import path from 'node:path'
-import { promisify } from 'node:util'
 import { errorCodes, ZToolsError } from '../../../contracts/errors.js'
 import type { ProcessDiscoveryAdapter, ProcessSummary } from '../../services/process-service.js'
+import { runCommand as runDecodedCommand } from '../../services/host-plugins/shared-utils.js'
 
-const execFileAsync = promisify(execFile)
 const MAX_PROCESS_COUNT = 10_000
-const PROCESS_LIST_BUFFER_BYTES = 4 * 1024 * 1024
 
 function parseCsvLine(line: string): string[] {
   const fields: string[] = []
@@ -65,18 +62,13 @@ export class WindowsProcessDiscoveryAdapter implements ProcessDiscoveryAdapter {
   async list(signal: AbortSignal): Promise<ProcessSummary[]> {
     const systemRoot = process.env.SystemRoot ?? 'C:\\Windows'
     const taskList = path.join(systemRoot, 'System32', 'tasklist.exe')
-    try {
-      const { stdout } = await execFileAsync(taskList, ['/FO', 'CSV', '/NH'], {
-        encoding: 'utf8',
-        maxBuffer: PROCESS_LIST_BUFFER_BYTES,
-        windowsHide: true,
-        timeout: 10_000,
-        signal
-      })
-      return parseWindowsTaskListOutput(stdout)
-    } catch (error) {
-      if (signal.aborted) throw error
+    const res = await runDecodedCommand(taskList, ['/FO', 'CSV', '/NH'], 10_000, signal)
+    if (signal.aborted) {
+      throw signal.reason ?? new ZToolsError(errorCodes.cancelled, 'Cancelled')
+    }
+    if (res.exitCode !== 0) {
       throw new ZToolsError(errorCodes.processError, 'Failed to read process list')
     }
+    return parseWindowsTaskListOutput(res.stdout)
   }
 }

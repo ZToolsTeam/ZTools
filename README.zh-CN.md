@@ -7,13 +7,22 @@
 <p align="center">面向 Windows 与 macOS 的免费开源桌面效率启动器与插件工具箱（macOS 端 Raycast 开源平替 · 双端 uTools 开源平替）</p>
 
 <p align="center">
+  <a href="https://github.com/ZToolsTeam/ZTools/actions/workflows/ci-oss-verify.yml"><img src="https://github.com/ZToolsTeam/ZTools/actions/workflows/ci-oss-verify.yml/badge.svg" alt="CI 状态"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
+  <img src="https://img.shields.io/badge/Platforms-Windows%2010%2F11%20%7C%20macOS%2013%2B-555555.svg" alt="支持平台: Windows 10/11 | macOS 13+">
+</p>
+
+<p align="center">
   <a href="README.md">English</a> | <strong>简体中文</strong>
 </p>
 
 <p align="center">
   <a href="https://www.ztools.cn">官网</a> ·
-  <a href="https://github.com/ZToolsTeam/ZTools/releases">版本下载</a> ·
+  <a href="https://www.ztools.cn/download.html">官网下载</a> ·
+  <a href="https://www.ztools.cn/plugins.html">插件市场</a> ·
+  <a href="https://github.com/ZToolsTeam/ZTools/releases">GitHub Releases</a> ·
   <a href="https://github.com/ZToolsTeam/ZTools-extensions">插件源码</a> ·
+  <a href="https://gitee.com/ztools-team/ZTools">Gitee 镜像</a> ·
   <a href="https://github.com/ZToolsTeam/ZTools/issues">问题反馈</a>
 </p>
 
@@ -54,15 +63,16 @@ ZTools 把应用搜索、快捷启动和插件工具放进同一个桌面入口�
 
 ## 下载与使用
 
-在 [GitHub Releases](https://github.com/ZToolsTeam/ZTools/releases) 选择版本，从 **Assets** 下载对应文件：
+可前往 [ZTools 官网下载页](https://www.ztools.cn/download.html) 或 [GitHub Releases](https://github.com/ZToolsTeam/ZTools/releases) 获取官方安装包。Windows 与 macOS 按平台独立发版，请在对应平台 Release 的 **Assets** 中选择文件：
 
-| 平台 | 文件 |
-| --- | --- |
-| Windows x64 | `windows-x64.exe` 安装包，或 `windows-x64-portable.zip` 免安装包 |
-| macOS（Intel / Apple Silicon） | `darwin-universal.dmg` |
+| 平台 | 发布标签 | 安装文件 |
+| --- | --- | --- |
+| Windows x64 | `win-v<X.Y.Z.W>` | `ZTools-<ver>-windows-x64.exe` 安装包，或 `ZTools-<ver>-windows-x64-portable.zip` 免安装包 |
+| macOS（Intel / Apple Silicon） | `mac-v<X.Y.Z.W>` | `ZTools-<ver>-darwin-universal.dmg` |
 
 - 每个文件都附有 `.sha256` 校验文件。
 - **Source code** 压缩包只是源码，不能直接安装。
+- 国内用户可通过 [Gitee 镜像](https://gitee.com/ztools-team/ZTools) 浏览和克隆源码，或在 [官网插件市场](https://www.ztools.cn/plugins.html) 浏览已上架插件。
 
 ## 快速开始
 

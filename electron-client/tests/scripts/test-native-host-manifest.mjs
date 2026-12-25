@@ -234,9 +234,3 @@ test('签名、吊销、回滚、冻结表与空信任态完整状态机校验',
     'MANIFEST_REVOKED'
   )
 })
-
-test('docs/native-trust-evidence 历史归档目录保持可读（仅作为历史审计基线）', () => {
-  const evidenceRoot = path.join(repoRoot, 'docs', 'native-trust-evidence')
-  if (!fs.existsSync(evidenceRoot)) return
-  assert.equal(fs.existsSync(path.join(evidenceRoot, 'C24-frozen-inputs-v1.json')), true)
-})

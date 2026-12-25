@@ -299,7 +299,7 @@ defineExpose({ show, hide, visible, focusedIndex })
 }
 
 .menu-item.disabled {
-  opacity: 0.45;
+  opacity: var(--rc-disabled-opacity);
   cursor: not-allowed;
 }
 

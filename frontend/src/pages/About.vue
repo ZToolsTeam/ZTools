@@ -1,6 +1,7 @@
 <script setup>
 import { ExternalLinkIcon, RotateCwIcon } from '@lucide/vue'
 import { ref, shallowRef, computed, onMounted, onUnmounted } from 'vue'
+import { Switch } from 'ant-design-vue'
 import { formatVersionForDisplay } from '@/utils/versionDisplay'
 import { RcButton, RcCard } from '@/components/base'
 import BrandMark from '@/components/BrandMark.vue'
@@ -65,8 +66,7 @@ onMounted(async () => {
   }
 })
 
-function handleToggleAutoWebOta(event) {
-  const checked = Boolean(event?.target?.checked)
+function handleToggleAutoWebOta(checked) {
   autoWebOta.value = checked
   setAutoWebOtaEnabled(checked)
 }
@@ -239,11 +239,12 @@ function handleOpenLink(url) {
           <div v-if="isOnline && webOtaEnabled" class="flex items-center justify-between py-3 px-4">
             <span class="text-[var(--rc-text-secondary)]">{{ t('about.autoWebOta') }}</span>
             <label class="inline-flex items-center gap-2 cursor-pointer text-[var(--rc-text-primary)]">
-              <input
-                type="checkbox"
+              <Switch
+                size="small"
                 :checked="autoWebOta"
+                :aria-label="t('about.autoWebOta')"
                 @change="handleToggleAutoWebOta"
-              >
+              />
               <span class="text-xs text-[var(--rc-text-secondary)]">{{ autoWebOta ? t('about.autoWebOtaOn') : t('about.autoWebOtaOff') }}</span>
             </label>
           </div>

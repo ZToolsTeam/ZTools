@@ -1,5 +1,6 @@
 import type { Stats } from 'node:fs'
 import fs from 'node:fs/promises'
+import path from 'node:path'
 import type { CallerIdentity } from '../../contracts/capabilities.js'
 import type { ConfigService } from '../services/config-service.js'
 import type { JsonObject } from '../services/json-file-store.js'
@@ -17,6 +18,7 @@ import {
   MAX_PINNED_ENTRIES,
   PLUGIN_ID_PATTERN,
   SYSTEM_TOOL_ID_PATTERN,
+  isAbsoluteForPlatform,
   parsePinnedEntry,
   parseSuperPanelConfig,
   resolvePinKey,
@@ -37,6 +39,7 @@ export interface SuperPanelDataServiceOptions {
   syncPinnedIconTargets?: (targets: readonly string[]) => void
   refreshStalePinnedIcons?: (targets: readonly string[]) => Promise<boolean>
   onChanged?: () => void
+  onPinRemoved?: (pinKey: string) => void | Promise<void>
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -100,6 +103,13 @@ export interface SetPinResult {
   success: true
   pinned: boolean
   pinKey: string
+  pinnedEntries: ResolvedPinnedEntry[]
+}
+
+export interface PinLocalPathsResult {
+  success: true
+  added: string[]
+  skipped: Array<{ path: string; reason: string }>
   pinnedEntries: ResolvedPinnedEntry[]
 }
 
@@ -192,7 +202,10 @@ export class SuperPanelDataService {
   readonly #syncPinnedIconTargets: ((targets: readonly string[]) => void) | undefined
   readonly #refreshStalePinnedIcons: ((targets: readonly string[]) => Promise<boolean>) | undefined
   readonly #onChanged: (() => void) | undefined
+  readonly #onPinRemoved: ((pinKey: string) => void | Promise<void>) | undefined
   readonly #fileIconCache = new Map<string, string>()
+  readonly #pinnedLabelCache = new Map<string, string>()
+  readonly #systemToolLabelCache = new Map<string, string>()
   #configWriteQueue: Promise<void> = Promise.resolve()
   #systemToolsWarming = false
   #systemToolsStaleRefreshed = false
@@ -223,6 +236,9 @@ export class SuperPanelDataService {
     this.#syncPinnedIconTargets = options.syncPinnedIconTargets
     this.#refreshStalePinnedIcons = options.refreshStalePinnedIcons
     this.#onChanged = options.onChanged
+    this.#onPinRemoved = options.onPinRemoved
+    // 后台轻量预热固定项名称缓存，保证冷启动直接打开快捷键设置页时可即时回显冲突名称
+    void this.#warmPinnedLabelCache()
   }
 
   stop(): void {
@@ -232,6 +248,28 @@ export class SuperPanelDataService {
     this.#systemToolsStaleRefreshed = false
     this.#pinnedStaleRefreshed = false
     this.#fileIconCache.clear()
+    this.#pinnedLabelCache.clear()
+    this.#systemToolLabelCache.clear()
+  }
+
+  /** 按 pinKey 同步查询已固定文件项或系统工具的展示名称（供热键冲突提示回显） */
+  getPinnedEntryLabel(pinKey: string): string | null {
+    if (typeof pinKey !== 'string' || pinKey.length === 0 || pinKey.length > MAX_PIN_KEY_LENGTH || pinKey.includes('\0')) {
+      return null
+    }
+    const cachedFileLabel = this.#pinnedLabelCache.get(pinKey)
+    if (cachedFileLabel) return cachedFileLabel
+    if (pinKey.startsWith('system-tool:')) {
+      const cachedToolLabel = this.#systemToolLabelCache.get(pinKey)
+      if (cachedToolLabel) return cachedToolLabel
+      const toolId = pinKey.slice('system-tool:'.length)
+      if (SYSTEM_TOOL_ID_PATTERN.test(toolId)) {
+        const i18nKey = `systemTools.${toolId}.name`
+        const localized = t(i18nKey)
+        if (localized && localized !== i18nKey) return localized
+      }
+    }
+    return null
   }
 
   readonly #pluginState: PluginStateProvider
@@ -318,6 +356,136 @@ export class SuperPanelDataService {
     return this.#enqueueConfigWrite(async () => {
       const state = await this.#loadMigratedStateInLock()
       return this.#applySetPinInLock(state, targetEntry, pinned)
+    })
+  }
+
+  /**
+   * 批量固定本地文件/文件夹/应用程序路径（来自原生对话框或宿主拖放）：
+   * 逐条执行绝对路径、lstat 非符号链接与 realpath 复核，单条非法不中断整批。
+   */
+  async pinLocalPaths(rawPaths: readonly string[]): Promise<PinLocalPathsResult> {
+    this.#assertActive()
+    const skipped: Array<{ path: string; reason: string }> = []
+    const candidates: Array<{ rawPath: string; entry: Extract<PinnedEntry, { kind: 'file' }> }> = []
+
+    for (const rawPath of rawPaths) {
+      if (
+        typeof rawPath !== 'string' ||
+        rawPath.length === 0 ||
+        rawPath.length > 32_768 ||
+        rawPath.includes('\0') ||
+        !isAbsoluteForPlatform(rawPath, this.#platform)
+      ) {
+        skipped.push({ path: typeof rawPath === 'string' ? rawPath : '', reason: 'invalid_path' })
+        continue
+      }
+
+      const inputStat = await fs.lstat(rawPath).catch(() => undefined)
+      this.#assertActive()
+      if (!inputStat) {
+        skipped.push({ path: rawPath, reason: 'not_found' })
+        continue
+      }
+      if (inputStat.isSymbolicLink()) {
+        skipped.push({ path: rawPath, reason: 'symlink_forbidden' })
+        continue
+      }
+
+      const realPath = await fs.realpath(rawPath).catch(() => '')
+      this.#assertActive()
+      if (!realPath) {
+        skipped.push({ path: rawPath, reason: 'not_found' })
+        continue
+      }
+      const realStat = await fs.lstat(realPath).catch(() => undefined)
+      this.#assertActive()
+      if (!realStat) {
+        skipped.push({ path: rawPath, reason: 'not_found' })
+        continue
+      }
+      if (realStat.isSymbolicLink()) {
+        skipped.push({ path: rawPath, reason: 'symlink_forbidden' })
+        continue
+      }
+      if (!realStat.isFile() && !realStat.isDirectory()) {
+        skipped.push({ path: rawPath, reason: 'unsupported_type' })
+        continue
+      }
+
+      const isAppBundle = this.#platform === 'darwin' && /\.app$/i.test(realPath) && realStat.isDirectory()
+      const isDir = isAppBundle ? false : realStat.isDirectory()
+      const isApplication =
+        isAppBundle ||
+        (this.#platform === 'win32' && !realStat.isDirectory() && /\.(?:exe|lnk|appref-ms)$/i.test(realPath))
+      const pathApi = this.#platform === 'win32' ? path.win32 : path.posix
+      const baseName = pathApi.basename(realPath) || realPath
+      const strippedName = /\.(?:exe|lnk|app)$/i.test(baseName)
+        ? baseName.replace(/\.(?:exe|lnk|app)$/i, '')
+        : baseName
+      const name = (strippedName || baseName).slice(0, 512)
+
+      candidates.push({
+        rawPath,
+        entry: {
+          kind: 'file',
+          path: realPath,
+          name,
+          isDir,
+          isApplication
+        }
+      })
+    }
+
+    return this.#enqueueConfigWrite(async () => {
+      const state = await this.#loadMigratedStateInLock()
+      const currentEntries = state.config.pinnedEntries
+      const existingKeys = new Set<string>(
+        currentEntries.map((item) => resolvePinKey(item, this.#platform))
+      )
+      const nextEntries = [...currentEntries]
+      const added: string[] = []
+
+      for (const candidate of candidates) {
+        const pinKey = resolvePinKey(candidate.entry, this.#platform)
+        if (existingKeys.has(pinKey)) {
+          skipped.push({ path: candidate.rawPath, reason: 'already_pinned' })
+          continue
+        }
+        if (nextEntries.length >= MAX_PINNED_ENTRIES) {
+          skipped.push({ path: candidate.rawPath, reason: 'limit_reached' })
+          continue
+        }
+        existingKeys.add(pinKey)
+        nextEntries.push(candidate.entry)
+        added.push(pinKey)
+      }
+
+      if (added.length > 0) {
+        const nextSource: Record<string, unknown> = {
+          ...state.source,
+          pinnedSchemaVersion: CURRENT_PINNED_SCHEMA_VERSION,
+          pinnedEntries: nextEntries
+        }
+        delete nextSource.pinnedLocalApps
+        await this.config.set('user_settings.json', 'super_panel', JSON.stringify(nextSource), false)
+        this.#syncPinnedLabelCache(nextEntries)
+        const pinnedEntries = await this.#resolvePinnedEntries(nextEntries)
+        this.#notifyChanged()
+        return {
+          success: true,
+          added,
+          skipped,
+          pinnedEntries
+        }
+      }
+
+      this.#syncPinnedLabelCache(nextEntries)
+      return {
+        success: true,
+        added,
+        skipped,
+        pinnedEntries: await this.#resolvePinnedEntries(nextEntries)
+      }
     })
   }
 
@@ -475,7 +643,10 @@ export class SuperPanelDataService {
     const baseItems: SuperPanelItem[] = []
     for (const target of response.targets.slice(0, 256)) {
       const item = this.#systemToolItem(target)
-      if (item) baseItems.push(item)
+      if (item) {
+        baseItems.push(item)
+        this.#systemToolLabelCache.set(item.id, item.name)
+      }
     }
 
     if (this.systemTools.getCachedIcons && this.systemTools.warmMissingIcons) {
@@ -597,9 +768,29 @@ export class SuperPanelDataService {
     } catch {
       // 损坏的 super_panel 分组由 parseSuperPanelConfig 安全回退为默认值
     }
+    const parsedConfig = parseSuperPanelConfig(source, this.#platform)
+    this.#syncPinnedLabelCache(parsedConfig.pinnedEntries)
     return {
       source,
-      config: parseSuperPanelConfig(source, this.#platform)
+      config: parsedConfig
+    }
+  }
+
+  async #warmPinnedLabelCache(): Promise<void> {
+    if (this.#stopped) return
+    try {
+      await this.#readRawSuperPanelState()
+    } catch {
+      // 冷启动静默预热缓存失败不影响主流程
+    }
+  }
+
+  #syncPinnedLabelCache(entries: readonly PinnedEntry[]): void {
+    this.#pinnedLabelCache.clear()
+    for (const entry of entries) {
+      if (entry.kind === 'file') {
+        this.#pinnedLabelCache.set(resolvePinKey(entry, this.#platform), entry.name)
+      }
     }
   }
 
@@ -715,6 +906,7 @@ export class SuperPanelDataService {
       }
       delete nextSource.pinnedLocalApps
       await this.config.set('user_settings.json', 'super_panel', JSON.stringify(nextSource), false)
+      this.#syncPinnedLabelCache(nextEntries)
       if (entry.kind === 'plugin') {
         await this.#pluginState.update(entry.pluginId, (current) => {
           current.pinned = true
@@ -740,6 +932,7 @@ export class SuperPanelDataService {
     delete nextSource.pinnedLocalApps
     if (removed) {
       await this.config.set('user_settings.json', 'super_panel', JSON.stringify(nextSource), false)
+      this.#syncPinnedLabelCache(nextEntries)
     }
     if (entry.kind === 'plugin' && removed) {
       await this.#pluginState.update(entry.pluginId, (current) => {
@@ -749,6 +942,7 @@ export class SuperPanelDataService {
     }
     if (removed) {
       this.#notifyChanged()
+      this.#notifyPinRemoved(pinKey)
     }
     return {
       success: true,
@@ -852,6 +1046,20 @@ export class SuperPanelDataService {
       this.#onChanged?.()
     } catch (error) {
       console.warn('通知悬浮条固定变更失败:', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  #notifyPinRemoved(pinKey: string): void {
+    if (!this.#onPinRemoved) return
+    try {
+      const result = this.#onPinRemoved(pinKey)
+      if (result && typeof (result as Promise<void>).catch === 'function') {
+        void (result as Promise<void>).catch((error: unknown) => {
+          console.warn('通知取消固定联动清理失败:', error instanceof Error ? error.message : String(error))
+        })
+      }
+    } catch (error) {
+      console.warn('通知取消固定联动清理失败:', error instanceof Error ? error.message : String(error))
     }
   }
 }

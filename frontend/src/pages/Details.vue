@@ -2,7 +2,7 @@
 import { RcButton } from '@/components/base'
 import { confirmDialog } from '@/utils/confirmDialog'
 import { ArrowLeftIcon, RotateCwIcon, TriangleAlertIcon } from '@lucide/vue'
-import { ref, watch, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, nextTick } from 'vue'
+import { ref, watch, inject, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import PluginDetailHeader from './details-components/PluginDetailHeader.vue'
@@ -51,6 +51,9 @@ const {
   createShortcut: apiCreateShortcut
 } = usePluginDetailsApi()
 
+// 滚动容器归主布局管，这里只问当前位置是不是返回时恢复的
+const mainScroll = inject('mainScroll', null)
+
 const plugin = ref({})
 const loading = ref(true)
 const isPageActive = ref(true)
@@ -67,7 +70,7 @@ const { checkPluginCompat } = useVersionCompat()
 // 留言数（由官方版的「评价与留言」卡片加载后回报；开源版没有留言）
 const loadedCommentsCount = ref(0)
 
-const isFavorite = ref(false)
+const isFavorite = computed(() => pluginsStore.isFavorite(pluginId.value))
 const hasUpdate = ref(false)
 const updateInfo = ref(null)
 const creatingShortcut = ref(false)
@@ -208,7 +211,6 @@ const sectionContext = computed(() => ({
 function resetDetailsState() {
   plugin.value = {}
   error.value = ''
-  isFavorite.value = false
   hasUpdate.value = false
   updateInfo.value = null
   downloadProgress.value = 0
@@ -221,9 +223,48 @@ function resetDetailsState() {
   scrollToCommentsPending = false
 }
 
+// 详情来自目录条目；目录不可用时来自已安装插件的 plugin.json，其中的 screenshots 只有相对路径，这里只保留可展示的 https 地址
+const toDisplayDetail = (detail) => {
+  const source = detail || {}
+  const baseUrl = resolveCatalogScreenshotBaseUrl(source)
+  const normalizedI18n = normalizeCatalogI18nScreenshots(source.i18n, { baseUrl })
+  const next = {
+    ...source,
+    screenshots: normalizeCatalogScreenshots(source.screenshots, { baseUrl })
+  }
+  if (normalizedI18n) next.i18n = normalizedI18n
+  else delete next.i18n
+  return next
+}
+
+// 目录条目经接口整理后一定带 downloadUrl（已下架的为空串）；没有这个字段，说明目录不可用、
+// 接口改用已安装插件的 plugin.json 作答，里面没有截图地址、大小和安装量
+const isCatalogDetail = (detail) => Boolean(detail) && Object.hasOwn(detail, 'downloadUrl')
+
+// 目录里已有该插件时先显示出来，不让首屏等远程返回；当前系统不支持的不预览，由请求结果决定显示什么
+const showPreview = async (pid, isCurrent) => {
+  let entry = pluginsStore.getCatalogEntry(pid)
+  if (!entry) {
+    // 冷启动直接进入详情页时内存里还没有目录，改读本地快照
+    try {
+      await pluginsStore.ensureLocalCatalog()
+    } catch (e) {
+      console.warn('[Details] 读取本地插件目录失败，等待详情接口返回:', e)
+      return
+    }
+    // 等待期间可能切换了插件，或者详情已经先返回
+    if (!isCurrent() || !loading.value || plugin.value.pluginId) return
+    entry = pluginsStore.getCatalogEntry(pid)
+  }
+  if (!entry || !isPluginSupportedOnCurrentPlatform(entry)) return
+  plugin.value = toDisplayDetail(entry)
+  loading.value = false
+}
+
 const load = async () => {
   const pid = routePluginId.value
   const requestId = ++loadRequestId
+  const isCurrent = () => requestId === loadRequestId
   resetDetailsState()
 
   if (!pid) {
@@ -247,7 +288,6 @@ const load = async () => {
       // 内置插件的截图来自随客户端分发的本地副本，没有就不显示
       screenshots: Array.isArray(localBuiltin.screenshots) ? localBuiltin.screenshots : []
     }
-    isFavorite.value = pluginsStore.isFavorite(pid)
     loading.value = false
 
     // 后台静默预热内置声明式插件脚本，使随后点击“打开”进入具体插件页时零延迟直出
@@ -261,6 +301,8 @@ const load = async () => {
         console.warn('[Details] 同步本地已安装插件列表失败:', fetchErr)
       })
     }
+    // 内置插件同样可以绑快捷键；更新随客户端走，不用查
+    if (isInstalled.value) void fetchPluginHotkey(pid, () => isCurrent() && isInstalled.value)
     track('detail_view', pid)
     return
   }
@@ -268,129 +310,111 @@ const load = async () => {
   loading.value = true
 
   try {
+    // 详情请求立即发出；用 allSettled 包住，下面等本地安装列表时它先失败也不会变成未处理的拒绝
+    const detailRequest = Promise.allSettled([getPluginDetails(pid)])
+
     // 确保 Store 中有最新的本地插件列表
     // 只在首次访问时加载（installedSet 为空）
     // 从列表页跳转或安装完成后，信任 eventsStore 维护的 installedSet 状态
     if (pluginsStore.installedSet.size === 0) {
       await pluginsStore.fetchInstalledPlugins()
+      if (!isCurrent()) return
     }
 
-    // 并行请求：详情
-    const results = await Promise.allSettled([getPluginDetails(pid)])
-    if (requestId !== loadRequestId) return
+    // 先显示目录里已有的内容，请求返回后再更新
+    const previewReady = showPreview(pid, isCurrent)
+    const installedState = loadInstalledState(pid, isCurrent)
+    const [detail] = await detailRequest
 
-    // 1. 插件详情
-    if (results[0].status === 'fulfilled') {
-      // 目录不可用时详情来自已安装插件的 plugin.json，其中的 screenshots 只有相对路径，这里只保留可展示的 https 地址
-      const detailValue = results[0].value || {}
-      const detailBaseUrl = resolveCatalogScreenshotBaseUrl(detailValue)
-      const normalizedDetailI18n = normalizeCatalogI18nScreenshots(detailValue.i18n, {
-        baseUrl: detailBaseUrl
-      })
-      plugin.value = {
-        ...detailValue,
-        ...(normalizedDetailI18n ? { i18n: normalizedDetailI18n } : {}),
-        screenshots: normalizeCatalogScreenshots(detailValue.screenshots, { baseUrl: detailBaseUrl })
-      }
-      if (!normalizedDetailI18n && Object.hasOwn(plugin.value, 'i18n')) {
-        delete plugin.value.i18n
-      }
+    // 断网、超时等拿不到新目录时保留已显示的内容；目录明确没有这个插件时不能再展示旧内容
+    const catalogUnavailable =
+      !isCatalogDetail(detail.value) &&
+      !detail.value?.notInCatalog &&
+      detail.reason?.code !== 'PLUGIN_NOT_IN_CATALOG'
+    // 断网时请求可能比读本地目录更早返回，等它读完再判断有没有可以保留的内容
+    if (catalogUnavailable) await previewReady
+    if (!isCurrent()) return
+
+    if (catalogUnavailable && plugin.value.pluginId) {
+      console.warn('[Details] 插件目录暂不可用，继续显示本地目录中的内容:', detail.reason || '')
+    } else if (detail.status === 'rejected') {
+      throw detail.reason
+    } else {
+      plugin.value = toDisplayDetail(detail.value)
       if (!isPluginSupportedOnCurrentPlatform(plugin.value)) {
         error.value = t('details.platformUnsupported')
-        loading.value = false
         return
       }
-    } else {
-      throw results[0].reason
-    }
-
-    // 2. 从 Store 获取收藏状态
-    isFavorite.value = pluginsStore.isFavorite(pid)
-
-    // 3. 如果插件已安装，检查是否有更新
-    if (pluginsStore.installedSet.has(pid)) {
-      // 优先使用 Store 中已有的更新信息（列表页批量检查的结果）
-      const cachedUpdate = pluginsStore.updateMap[pid]
-      if (cachedUpdate && cachedUpdate.hasUpdate) {
-        if (cachedUpdate.incompatible) {
-          // 不兼容：显示"需升级"而非"更新"
-          hasUpdate.value = false
-          updateInfo.value = cachedUpdate
-        } else {
-          hasUpdate.value = true
-          updateInfo.value = cachedUpdate
-        }
-      } else {
-        // Store 中没有，单独向后端查询
-        try {
-          const localPlugin = pluginsStore.installedPlugins.find(
-            (p) => String(p.pluginId) === pid
-          )
-          const localVersion =
-            localPlugin?.version || localPlugin?.currentVersion || ''
-
-          // 安装完成事件会先更新 installedSet，完整本地信息稍后才刷新。
-          // 此时不能用猜测版本检查更新，否则刚安装的最新版会被误判为需更新。
-          if (localVersion) {
-            const updateResult = await checkPluginUpdate(pid, {
-              current_version: localVersion
-            })
-            if (updateResult && updateResult.hasUpdate) {
-              // 检查兼容性
-              const compat = await checkPluginCompat(updateResult)
-              if (compat.compatible) {
-                hasUpdate.value = true
-                updateInfo.value = updateResult
-              } else {
-                hasUpdate.value = false
-                updateInfo.value = {
-                  ...updateResult,
-                  incompatible: true,
-                  incompatReason: compat.reason
-                }
-              }
-            } else {
-              hasUpdate.value = false
-              updateInfo.value = null
-            }
-          }
-        } catch (e) {
-          console.warn('[Details] 更新检测失败，跳过:', e)
-        }
-      }
-    } else {
-      hasUpdate.value = false
-      updateInfo.value = null
     }
 
     // 埋点：详情页访问
     track('detail_view', pid)
 
-    // 4. 如果插件已安装，查询快捷键绑定
-    if (pluginsStore.installedSet.has(pid)) {
-      try {
-        await fetchPluginHotkey(pid)
-      } catch (e) {
-        console.warn('[Details] 查询插件快捷键失败，跳过:', e)
-      }
-    }
+    // 没有预览时等更新与快捷键一起就绪再显示，避免主按钮从「打开」跳成「更新」
+    await installedState
   } catch (e) {
-    if (requestId !== loadRequestId) return
+    if (!isCurrent()) return
+    plugin.value = {}
     error.value = resolveErrorMessage(e, 'common.unknownError')
     toastError(t('details.loadFailedToast', { reason: error.value }))
   } finally {
-    if (requestId === loadRequestId) {
+    if (isCurrent()) {
       loading.value = false
     }
   }
 }
 
-// 查询插件快捷键绑定
-const fetchPluginHotkey = async (pid) => {
-  hotkeyText.value = ''
+// 已安装插件的可用更新与快捷键：只取决于本机安装状态，与详情请求同时进行；失败只记日志，不影响页面显示
+const loadInstalledState = async (pid, isCurrent) => {
+  // 查询期间插件可能被卸载，晚到的结果同样作废
+  const isValid = () => isCurrent() && pluginsStore.installedSet.has(pid)
+  if (!isValid()) return
+  await Promise.all([loadPluginUpdate(pid, isValid), fetchPluginHotkey(pid, isValid)])
+}
+
+const loadPluginUpdate = async (pid, isValid) => {
+  // 优先使用 Store 中已有的更新信息（列表页批量检查的结果）；不兼容时显示"需升级"而非"更新"
+  const cachedUpdate = pluginsStore.updateMap[pid]
+  if (cachedUpdate?.hasUpdate) {
+    hasUpdate.value = !cachedUpdate.incompatible
+    updateInfo.value = cachedUpdate
+    return
+  }
+
+  // Store 中没有，单独查询
+  try {
+    const localPlugin = pluginsStore.installedPlugins.find(
+      (p) => String(p.pluginId) === pid
+    )
+    const localVersion =
+      localPlugin?.version || localPlugin?.currentVersion || ''
+
+    // 安装完成事件会先更新 installedSet，完整本地信息稍后才刷新。
+    // 此时不能用猜测版本检查更新，否则刚安装的最新版会被误判为需更新。
+    if (!localVersion) return
+    const updateResult = await checkPluginUpdate(pid, {
+      current_version: localVersion
+    })
+    if (!updateResult?.hasUpdate) return
+
+    // 检查兼容性
+    const compat = await checkPluginCompat(updateResult)
+    if (!isValid()) return
+    hasUpdate.value = Boolean(compat.compatible)
+    updateInfo.value = compat.compatible
+      ? updateResult
+      : { ...updateResult, incompatible: true, incompatReason: compat.reason }
+  } catch (e) {
+    console.warn('[Details] 更新检测失败，跳过:', e)
+  }
+}
+
+// 查询插件快捷键绑定；拿到结果才替换，重查失败时保留原来的显示
+const fetchPluginHotkey = async (pid, isValid) => {
   if (!window.ztools?.trigger) return
   try {
     const result = await window.ztools.trigger.list(pid)
+    if (!isValid()) return
     const triggers = result?.data || result || []
     if (Array.isArray(triggers)) {
       // 查找 hotkey 类型、window 动作模式的触发器
@@ -401,9 +425,7 @@ const fetchPluginHotkey = async (pid) => {
           t.type === 'hotkey' &&
           (t.action?.mode === 'window' || t.actionMode === 'window')
       )
-      if (hotkeyTrigger?.config?.key) {
-        hotkeyText.value = hotkeyTrigger.config.key
-      }
+      hotkeyText.value = hotkeyTrigger?.config?.key || ''
     }
   } catch (e) {
     console.warn('[Details] 查询插件快捷键失败:', e)
@@ -417,10 +439,12 @@ const commentsListeners = {
   },
   loaded: async () => {
     commentsReady.value = true
-    if (!scrollToCommentsPending) return
+    const shouldScrollToComments = scrollToCommentsPending
     scrollToCommentsPending = false
     await nextTick()
-    scrollCommentsToTop()
+    if (shouldScrollToComments) scrollCommentsToTop()
+    // 返回到这里时留言还没加载，页面不够高、放不回离开前的位置，现在补上
+    else mainScroll?.finishRestore()
   }
 }
 
@@ -447,13 +471,16 @@ const showComments = () => {
   scrollCommentsToTop()
 }
 
-// 通用深链锚点：支持 route.query.section === 'comments' 自动平滑滚动到留言区
+// 通用深链锚点：支持 route.query.section === 'comments' 自动平滑滚动到留言区。
+// 目录里已有的插件不经过加载状态就显示，接连打开两个插件的留言时要靠插件 ID 的变化触发
 watch(
-  [() => loading.value, () => route.query.section, () => isPageActive.value, () => route.name],
+  [() => loading.value, () => route.query.section, () => isPageActive.value, () => route.name, routePluginId],
   async ([isLoading, section, active, name]) => {
     if (!active || isLoading || !hasCommentsSection) return
     if (name && name !== ROUTES.DETAILS.name) return
     if (section !== 'comments') return
+    // 从插件或设置页返回时已经回到离开前的位置，不再跳去留言区
+    if (mainScroll?.isRestored()) return
     await nextTick()
     showComments()
   },
@@ -520,9 +547,7 @@ const toggleFavorite = async () => {
     }
 
     await pluginsStore.toggleFavorite(pid)
-    // 从 Store 更新收藏状态
-    isFavorite.value = pluginsStore.isFavorite(pid)
-    toastSuccess(isFavorite.value ? t('market.favoriteAdded') : t('market.favoriteRemoved'))
+    toastSuccess(pluginsStore.isFavorite(pid) ? t('market.favoriteAdded') : t('market.favoriteRemoved'))
   } catch (e) {
     if (!onAuthRequired(e)) {
       toastError(t('market.operationFailed', { reason: resolveErrorMessage(e, 'common.unknownError') }))
@@ -739,12 +764,19 @@ watch(
 )
 
 onActivated(() => {
+  const isReturning = !isPageActive.value
   isPageActive.value = true
   if (route.name && route.name !== ROUTES.DETAILS.name) return
   const normalized = String(route.params.pluginId || '')
   if (normalized !== currentDetailsPluginId.value) {
     currentDetailsPluginId.value = normalized
     load()
+    return
+  }
+  // 可能刚在设置页改过快捷键；同一个插件不会重新加载，绑定单独重查
+  if (isReturning && isInstalled.value) {
+    const requestId = loadRequestId
+    void fetchPluginHotkey(normalized, () => requestId === loadRequestId && isInstalled.value)
   }
 })
 
@@ -778,19 +810,23 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- 加载中骨架屏 -->
-    <div v-if="loading" class="skeleton-container">
+    <!-- 加载中骨架屏：与「插件详情」卡片同结构、同尺寸（头部、介绍、截图），内容到达时不跳动 -->
+    <div v-if="loading" class="skeleton-container detail-card detail-overview" aria-hidden="true">
       <div class="skeleton-header">
-        <div class="skeleton-icon"></div>
-        <div class="skeleton-info">
-          <div class="skeleton-title"></div>
-          <div class="skeleton-subtitle"></div>
-        </div>
+        <span class="skeleton-block skeleton-icon"></span>
+        <span class="skeleton-info">
+          <span class="skeleton-block skeleton-title"></span>
+          <span class="skeleton-block skeleton-meta"></span>
+        </span>
+        <span class="skeleton-actions">
+          <span class="skeleton-block skeleton-action"></span>
+          <span class="skeleton-block skeleton-action is-icon-only"></span>
+        </span>
       </div>
-      <div class="skeleton-stats">
-        <div v-for="i in 5" :key="i" class="skeleton-stat"></div>
+      <span class="skeleton-block skeleton-text"></span>
+      <div class="skeleton-shots">
+        <span v-for="i in 2" :key="i" class="skeleton-block skeleton-shot"></span>
       </div>
-      <div class="skeleton-content"></div>
     </div>
 
     <!-- 错误状态 -->
@@ -906,78 +942,83 @@ onBeforeUnmount(() => {
   color: var(--rc-text-primary);
 }
 
-/* 骨架屏 */
-.skeleton-container {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.skeleton-header {
-  display: flex;
-  align-items: flex-start;
-  gap: 16px;
-  padding: 16px;
-  background: var(--rc-surface);
-  border: 1px solid var(--rc-border);
-  border-radius: var(--rc-radius-lg);
-}
-
-.skeleton-icon {
-  width: 72px;
-  height: 72px;
-  border-radius: var(--rc-radius-xl);
-  background: linear-gradient(90deg, var(--rc-surface-subtle) 25%, var(--rc-surface-active) 50%, var(--rc-surface-subtle) 75%);
-  background-size: 200% 100%;
-  animation: shimmer 1.5s infinite;
-}
-
-.skeleton-info {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.skeleton-title {
-  width: 40%;
-  height: 24px;
-  border-radius: var(--rc-radius-sm);
-  background: linear-gradient(90deg, var(--rc-surface-subtle) 25%, var(--rc-surface-active) 50%, var(--rc-surface-subtle) 75%);
-  background-size: 200% 100%;
-  animation: shimmer 1.5s infinite;
-}
-
-.skeleton-subtitle {
-  width: 60%;
-  height: 16px;
+/* 骨架屏：外框沿用 .detail-card / .detail-overview，这里只有占位块的尺寸 */
+.skeleton-block {
+  display: block;
   border-radius: var(--rc-radius-xs);
   background: linear-gradient(90deg, var(--rc-surface-subtle) 25%, var(--rc-surface-active) 50%, var(--rc-surface-subtle) 75%);
   background-size: 200% 100%;
   animation: shimmer 1.5s infinite;
 }
 
-.skeleton-stats {
+.skeleton-header {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.skeleton-icon {
+  flex-shrink: 0;
+  width: 64px;
+  height: 64px;
+  /* 与 RcSquircle 一致：圆角为边长的 28% */
+  border-radius: 28%;
+}
+
+/* 占位条比文字矮，上下外边距补足到标题 28px、元信息 20px 的行高 */
+.skeleton-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.skeleton-title {
+  width: 40%;
+  max-width: 200px;
+  height: 18px;
+  margin: 5px 0;
+}
+
+.skeleton-meta {
+  width: 70%;
+  max-width: 340px;
+  height: 12px;
+  margin: 4px 0;
+}
+
+.skeleton-actions {
+  flex-shrink: 0;
+  display: flex;
+  gap: 8px;
+}
+
+.skeleton-action {
+  width: 76px;
+  height: 32px;
+  border-radius: var(--rc-radius-md);
+}
+
+.skeleton-action.is-icon-only {
+  width: 32px;
+}
+
+.skeleton-text {
+  width: 80%;
+  height: 12px;
+  margin: 4px 0;
+}
+
+.skeleton-shots {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 12px;
-  padding: 0 24px;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 16px;
 }
 
-.skeleton-stat {
-  height: 60px;
-  border-radius: var(--rc-radius-lg);
-  background: linear-gradient(90deg, var(--rc-surface-subtle) 25%, var(--rc-surface-active) 50%, var(--rc-surface-subtle) 75%);
-  background-size: 200% 100%;
-  animation: shimmer 1.5s infinite;
-}
-
-.skeleton-content {
-  height: 300px;
-  border-radius: var(--rc-radius-lg);
-  background: linear-gradient(90deg, var(--rc-surface-subtle) 25%, var(--rc-surface-active) 50%, var(--rc-surface-subtle) 75%);
-  background-size: 200% 100%;
-  animation: shimmer 1.5s infinite;
+.skeleton-shot {
+  aspect-ratio: 16 / 10;
+  border-radius: var(--rc-radius-md);
 }
 
 @keyframes shimmer {
@@ -1065,10 +1106,21 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-/* 响应式 */
+/* 窄窗口下截图与头部的排布跟随真实内容 */
+@media (max-width: 640px) {
+  .skeleton-shots {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (max-width: 600px) {
-  .skeleton-stats {
-    grid-template-columns: repeat(2, 1fr);
+  .skeleton-header {
+    flex-direction: column;
+  }
+
+  .skeleton-info {
+    align-items: center;
+    align-self: stretch;
   }
 }
 </style>

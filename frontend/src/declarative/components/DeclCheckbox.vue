@@ -67,7 +67,9 @@ function handleClick(e) {
   background: var(--rc-surface);
   color: var(--rc-accent-contrast);
   cursor: pointer;
-  transition: background-color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease, box-shadow var(--rc-dur-fast) ease;
+  /* 勾选后的填充色和焦点环同色，留 1px 间隙才看得出是一圈环 */
+  outline-offset: 1px;
+  transition: background-color var(--rc-dur-fast) ease, border-color var(--rc-dur-fast) ease;
 }
 
 .decl-checkbox:hover:not(:disabled) {
@@ -89,13 +91,8 @@ function handleClick(e) {
 }
 
 .decl-checkbox:disabled {
-  opacity: 0.4;
+  opacity: var(--rc-disabled-opacity);
   cursor: not-allowed;
-}
-
-.decl-checkbox:focus-visible {
-  outline: none;
-  box-shadow: var(--rc-focus-ring);
 }
 
 .decl-checkbox-glyph {

@@ -1,7 +1,7 @@
-import { execFile } from 'node:child_process'
 import path from 'node:path'
 import { errorCodes, ZToolsError } from '../../contracts/errors.js'
 import type { ProcessTerminatePidParams } from '../../contracts/method-params.js'
+import { runCommand as runDecodedCommand } from './host-plugins/shared-utils.js'
 
 /**
  * 按 pid 结束本机任意进程（process_terminate_pid）。
@@ -98,13 +98,10 @@ function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-function defaultRunTaskkill(args: readonly string[], signal: AbortSignal): Promise<{ ok: boolean }> {
+async function defaultRunTaskkill(args: readonly string[], signal: AbortSignal): Promise<{ ok: boolean }> {
   const taskkill = path.win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe')
-  return new Promise((resolve) => {
-    execFile(taskkill, [...args], { encoding: 'utf8', timeout: 5_000, windowsHide: true, signal }, (error) => {
-      resolve({ ok: !error })
-    })
-  })
+  const res = await runDecodedCommand(taskkill, [...args], 5_000, signal)
+  return { ok: res.exitCode === 0 }
 }
 
 type Liveness = 'alive' | 'exited' | 'denied'

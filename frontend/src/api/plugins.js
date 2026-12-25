@@ -137,7 +137,7 @@ export async function getMarketPlugins(params = {}) {
 /**
  * 获取插件详情：先查静态目录，再回退本地已安装插件
  * @param {string} pluginId - 插件标识符
- * @returns {Promise<Object>} 插件详情对象
+ * @returns {Promise<Object>} 插件详情对象；目录读到了但没有收录、改用本机清单作答时带 notInCatalog: true
  */
 export async function getPluginDetails(pluginId) {
   let catalogError
@@ -153,7 +153,12 @@ export async function getPluginDetails(pluginId) {
     (p) => String(p?.pluginId) === String(pluginId)
   )
   if (!local) throw catalogError || createNotInCatalogError(pluginId)
-  return { ...local, id: local.pluginId, pluginId: local.pluginId }
+  return {
+    ...local,
+    id: local.pluginId,
+    pluginId: local.pluginId,
+    ...(catalogError ? {} : { notInCatalog: true })
+  }
 }
 
 /**

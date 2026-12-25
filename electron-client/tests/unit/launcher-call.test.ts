@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   handleLauncherCall,
   normalizeDashboardRoute,
+  normalizeLauncherHeight,
   type LauncherCallTarget
 } from '../../src/main/windows/launcher-controller.js'
 
@@ -81,5 +82,66 @@ test('悬浮条展开到工作台：可附带目标页面，路由按不可信�
     assert.equal(normalizeDashboardRoute(`/${'a'.repeat(512)}`), null)
     assert.equal(normalizeDashboardRoute('/'), '/')
     assert.equal(normalizeDashboardRoute(''), null)
+  })
+})
+
+test('悬浮条动态高度：normalizeLauncherHeight 与 handleLauncherCall resize_height 边界校验', async (t) => {
+  await t.test('正常区间、下限 400、上限 min(620, floor(workArea.height * 0.75))', () => {
+    assert.deepEqual(normalizeLauncherHeight(473, 1080), { height: 473, maxHeight: 620 })
+    assert.deepEqual(normalizeLauncherHeight(473.6, 1080), { height: 474, maxHeight: 620 })
+    assert.deepEqual(normalizeLauncherHeight(120, 1080), { height: 400, maxHeight: 620 })
+    assert.deepEqual(normalizeLauncherHeight(900, 1080), { height: 620, maxHeight: 620 })
+    // 矮屏 720px -> 75% = 540px
+    assert.deepEqual(normalizeLauncherHeight(601, 720), { height: 540, maxHeight: 540 })
+    // 极矮屏 480px -> max(400, min(620, 360)) = 400
+    assert.deepEqual(normalizeLauncherHeight(500, 480), { height: 400, maxHeight: 400 })
+  })
+
+  await t.test('[破坏性] NaN/Infinity/0/负数/非数字/非对象载荷一律拒绝', () => {
+    for (const bad of [NaN, Infinity, -Infinity, 0, -1, -480, '480', null, undefined, {}, []]) {
+      assert.equal(normalizeLauncherHeight(bad, 1080), null, String(bad))
+    }
+    const badPayloads: unknown[] = [
+      undefined,
+      null,
+      480,
+      '480',
+      [],
+      {},
+      { height: NaN },
+      { height: Infinity },
+      { height: -Infinity },
+      { height: 0 },
+      { height: -100 },
+      { height: '480' }
+    ]
+    for (const payload of badPayloads) {
+      const target = createTarget()
+      const res = handleLauncherCall(target, 'resize_height', payload)
+      assert.equal(res.success, false, JSON.stringify(payload))
+      assert.equal(target.calls.length, 0)
+    }
+  })
+
+  await t.test('合法 resize_height 委托给 target.resizeHeight 或使用默认回退钳制', () => {
+    const received: unknown[] = []
+    const target = createTarget()
+    target.resizeHeight = (height) => {
+      received.push(height)
+      return { success: true, height: 537, maxHeight: 620 }
+    }
+    assert.deepEqual(handleLauncherCall(target, 'resize_height', { height: 537 }), {
+      success: true,
+      height: 537,
+      maxHeight: 620
+    })
+    assert.deepEqual(received, [537])
+
+    const fallbackTarget = createTarget()
+    assert.deepEqual(handleLauncherCall(fallbackTarget, 'resize_height', { height: 700 }), {
+      success: true,
+      height: 620,
+      maxHeight: 620
+    })
   })
 })

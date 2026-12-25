@@ -105,3 +105,43 @@ test('plugin session manager prepares one session per normalized plugin id', asy
   ])
   assert.deepEqual(created.map(({ handles }) => handles), [['ztools'], ['ztools']])
 })
+
+test('ztools 协议登记为可缓存脚本编译结果的标准安全协议，且没有绕过 CSP 的特权', () => {
+  // 单元测试环境里 electron 包只导出可执行文件路径，这里替换成只记录登记参数的替身后重新加载协议模块
+  const Module = require('node:module') as {
+    _load: (request: string, parent: unknown, isMain: boolean) => unknown
+  }
+  const originalLoad = Module._load
+  const registered: Electron.CustomScheme[] = []
+  const modulePath = require.resolve('../../src/main/protocol/ztools-protocol.js')
+  const cachedModule = require.cache[modulePath]
+  Module._load = function (request: string, parent: unknown, isMain: boolean) {
+    if (request === 'electron') {
+      return {
+        net: {},
+        protocol: {
+          registerSchemesAsPrivileged: (schemes: Electron.CustomScheme[]) => registered.push(...schemes)
+        }
+      }
+    }
+    return originalLoad.call(this, request, parent, isMain)
+  }
+  delete require.cache[modulePath]
+  try {
+    const fresh = require(modulePath) as typeof import('../../src/main/protocol/ztools-protocol.js')
+    fresh.registerZToolsScheme()
+  } finally {
+    Module._load = originalLoad
+    if (cachedModule) require.cache[modulePath] = cachedModule
+    else delete require.cache[modulePath]
+  }
+
+  assert.equal(registered.length, 1)
+  assert.equal(registered[0]?.scheme, 'ztools')
+  const privileges = registered[0]?.privileges
+  // Electron 要求 codeCache 与 standard 同时为 true 才生效
+  assert.equal(privileges?.standard, true)
+  assert.equal(privileges?.codeCache, true)
+  assert.equal(privileges?.secure, true)
+  assert.ok(!privileges?.bypassCSP)
+})

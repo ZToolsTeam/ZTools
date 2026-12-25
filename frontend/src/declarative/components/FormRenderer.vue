@@ -287,7 +287,50 @@ function getDropdownGroups(field) {
   return groups;
 }
 
+// 未保存的输入只看用户亲手打的字：勾选和下拉点一下就能重来，插件动作填进来的内容也不算。
+// 两份记录都是「字段 id → 用户改动前的文字」，改回原样就不算改过
+const TEXT_FIELD_TYPES = new Set(["Form.TextField", "Form.PasswordField", "Form.TextArea"]);
+/** 最近一次提交之后的改动 */
+const editedText = new Map();
+/** 已经提交、还没确认保存成功的改动 */
+const submittedText = new Map();
+/** 用户最后打字的输入框 */
+let lastEditedInput = null;
+
+/** 是否有打过字、还没保存的字段；保存进行中（saving）时，已经交出去的改动不算 */
+function hasUnsavedText(saving = false) {
+  return formFields.value.some((field) => {
+    const id = field.props?.id;
+    const before = (saving ? undefined : submittedText.get(id)) ?? editedText.get(id);
+    return before !== undefined && String(fieldText(field)) !== before;
+  });
+}
+
+/** 提交了：现有改动转为等待结果，之后再打的字另外记 */
+function markSubmitted() {
+  for (const [id, before] of editedText) {
+    if (!submittedText.has(id)) submittedText.set(id, before);
+  }
+  editedText.clear();
+}
+
+/** 提交的改动已经保存好 */
+function markSaved() {
+  submittedText.clear();
+}
+
+/** 把焦点放回用户最后打字的输入框；它已经不在表单里时聚焦首个输入框 */
+function focusLastEdited() {
+  if (lastEditedInput && formRootRef.value?.contains(lastEditedInput)) lastEditedInput.focus();
+  else focusFirstField();
+}
+
 function updateFieldValue(field, value) {
+  if (TEXT_FIELD_TYPES.has(field.type)) {
+    if (!editedText.has(field.props.id)) editedText.set(field.props.id, String(fieldText(field)));
+    // 打字时焦点就在这个输入框里
+    lastEditedInput = document.activeElement;
+  }
   formValues.value[field.props.id] = value;
   if (field.props?.onChange) {
     field.props.onChange(value);
@@ -374,7 +417,11 @@ function submitForm() {
 defineExpose({
   getValues: () => ({ ...formValues.value }),
   submitForm,
-  focusFirstField
+  focusFirstField,
+  focusLastEdited,
+  hasUnsavedText,
+  markSubmitted,
+  markSaved
 });
 </script>
 
@@ -430,13 +477,8 @@ defineExpose({
   border-color: var(--rc-btn-secondary-border-hover);
 }
 
-.decl-form-field-action-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--rc-focus-ring);
-}
-
 .decl-form-field-action-btn:disabled {
-  opacity: 0.45;
+  opacity: var(--rc-disabled-opacity);
   cursor: not-allowed;
 }
 </style>

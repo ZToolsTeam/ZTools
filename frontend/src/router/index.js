@@ -5,6 +5,7 @@ import MyPage from '../pages/MyPage.vue'
 import Details from '../pages/Details.vue'
 import DeclarativePage from '../pages/DeclarativePage.vue'
 import { rootRoutes, layoutRoutes, preloadRouteLoaders, track } from '@edition'
+import { isLauncherWindowContext } from '@/utils/windowContext'
 
 // 标记是否为首次进入应用（仅首次导航时判断跳转）
 let isFirstVisit = true
@@ -117,15 +118,7 @@ const router = createRouter({
 
 // 极客悬浮窗模式嗅探：优先直接进入 /launcher
 router.beforeEach((to, from, next) => {
-  if (typeof window !== 'undefined') {
-    const isLauncherMode =
-      window.__ztoolsWindowMode === 'launcher' ||
-      window.location.search.includes('mode=launcher') ||
-      window.location.hash.includes('launcher')
-    if (isLauncherMode && to.path !== '/launcher') {
-      return next('/launcher')
-    }
-  }
+  if (to.path !== '/launcher' && isLauncherWindowContext()) return next('/launcher')
   next()
 })
 
