@@ -1335,7 +1335,7 @@ test('pruneMacosLocales 仅保留 en / zh_CN / zh-Hans 本地化目录且不破�
 })
 
 test('minifyMainOutput 原地压缩 out/main、out/contracts、out/preload 且保留 CommonJS 可执行性与 .map 文件', (t) => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-minify-main-'))
+  const tmpRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ztools-minify-main-')))
   t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }))
   const clientRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
   const esbuild = createRequire(path.join(clientRoot, '..', 'frontend', 'package.json'))('esbuild')
