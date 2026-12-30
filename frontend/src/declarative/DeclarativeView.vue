@@ -122,11 +122,11 @@
           v-else-if="!isPopout"
           type="button"
           class="decl-foot-link"
-          :title="t('declarative.footer.backToWorkspaceTitle')"
+          :title="isLauncher ? t('declarative.footer.backToLauncherTitle') : t('declarative.footer.backToWorkspaceTitle')"
           data-decl-exit
           @click="emit('exit')"
         >
-          <span>{{ t('declarative.footer.backToWorkspace') }}</span>
+          <span>{{ isLauncher ? t('declarative.footer.backToLauncher') : t('declarative.footer.backToWorkspace') }}</span>
           <ShortcutKeys combo="Escape" />
         </button>
         <span
@@ -337,6 +337,10 @@ const props = defineProps({
     default: false
   },
   isPopout: {
+    type: Boolean,
+    default: false
+  },
+  isLauncher: {
     type: Boolean,
     default: false
   },

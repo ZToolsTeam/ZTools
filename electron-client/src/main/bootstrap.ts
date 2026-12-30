@@ -79,9 +79,14 @@ import { ApplicationLifecycle, runCleanupActions } from './application-lifecycle
 import { createAndAttachElectronReferenceRuntime } from './platform/electron-reference-runtime.js'
 import { closeDesktopNotifications, showDesktopNotification } from './platform/desktop-notification.js'
 import { parseDevRuntimeOptions } from './runtime/dev-options.js'
+import {
+  buildDataRootInfo,
+  resolveStartupCustomDataRoot,
+  resolveStartupRuntimePaths,
+  writeConfiguredDataRoot
+} from './runtime/data-root-config.js'
 import { resolveRuntimeAppVersion } from './runtime/runtime-app-version.js'
 import { RuntimeLock } from './runtime/runtime-lock.js'
-import { resolveRuntimePaths } from './runtime/runtime-paths.js'
 import { PluginStateService } from './services/plugin-state-service.js'
 import { isPluginNotInstalled } from './services/declarative-launch.js'
 import { SystemToolsService } from './services/system-tools-service.js'
@@ -113,17 +118,21 @@ const runtimeAppVersion = resolveRuntimeAppVersion({
 const initialLaunchIntent = parseLaunchIntent(process.argv)
 const healthCheckRequested = process.argv.some((argument) => argument === '--health-check')
 const normalizedRequestedDataRoot = devRuntimeOptions.requestedDataRoot
-const runtimePaths = resolveRuntimePaths({
+const appDataRootPath = app.getPath('appData')
+const resolvedInstallRoot = app.isPackaged ? path.dirname(app.getPath('exe')) : app.getAppPath()
+const customDataRootResult = !normalizedRequestedDataRoot
+  ? resolveStartupCustomDataRoot(appDataRootPath, process.platform, resolvedInstallRoot)
+  : { businessDataRoot: null }
+const { runtimePaths, dataRootSource } = resolveStartupRuntimePaths({
   mode: app.isPackaged ? 'production' : 'development',
-  appDataRoot: app.getPath('appData'),
-  installRoot: app.isPackaged ? path.dirname(app.getPath('exe')) : app.getAppPath(),
-  ...(normalizedRequestedDataRoot
-    ? {
-        businessDataRoot: normalizedRequestedDataRoot,
-        productRoot: path.dirname(normalizedRequestedDataRoot)
-      }
-    : { businessDataRoot: path.join(app.getPath('appData'), 'ZTools', 'DataV2') })
+  appDataRoot: appDataRootPath,
+  installRoot: resolvedInstallRoot,
+  requestedDataRoot: normalizedRequestedDataRoot,
+  customBusinessDataRoot: customDataRootResult.businessDataRoot
 })
+if (customDataRootResult.fallbackWarning) {
+  console.warn('[DataRoot]', customDataRootResult.fallbackWarning)
+}
 if (!app.isPackaged && !normalizedRequestedDataRoot) {
   runtimePaths.browserProfileRoot = app.getPath('sessionData')
   runtimePaths.cacheRoot = path.join(app.getPath('userData'), 'Cache')
@@ -1489,6 +1498,32 @@ if (!app.requestSingleInstanceLock()) {
         refreshMacosApplicationMenu()
       },
       onTrayStatePossiblyChanged: syncTrayState,
+      dataRootController: {
+        getInfo: () => buildDataRootInfo({
+          appDataRoot: appDataRootPath,
+          currentPath: runtimePaths.businessDataRoot,
+          source: dataRootSource,
+          fallbackWarning: customDataRootResult.fallbackWarning
+        }),
+        setCustomPath: (nextPath: string | null) => {
+          const result = writeConfiguredDataRoot(appDataRootPath, nextPath, process.platform, runtimePaths.installRoot)
+          if (!result.ok) return { ok: false as const, reason: result.reason }
+          return {
+            ok: true as const,
+            info: buildDataRootInfo({
+              appDataRoot: appDataRootPath,
+              currentPath: runtimePaths.businessDataRoot,
+              source: dataRootSource,
+              fallbackWarning: customDataRootResult.fallbackWarning
+            })
+          }
+        },
+        relaunchApp: () => {
+          if (applicationLifecycle.cancellationRequested) return
+          app.relaunch()
+          app.quit()
+        }
+      },
       initialWakeHotkey,
       reloadMainWindow: async () => {
         if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Main window is unavailable')

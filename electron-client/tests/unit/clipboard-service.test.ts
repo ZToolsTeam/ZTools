@@ -1223,8 +1223,8 @@ test('原生目标或发键权限拒绝经完整服务保留原因，准备失�
 })
 
 test('文件剪贴板指纹未变化时轮询绝不重复调用 readFiles，仅在变化后读取一次', async () => {
-  const registry = new FakeRegistry()
-  const events = new EventService(registry as unknown as WindowRegistry)
+  const events = new EventService(new FakeRegistry() as unknown as WindowRegistry)
+  const registry = { getWebContents: (id: number) => (id === caller.webContentsId ? {} : undefined) } as unknown as WindowRegistry
   const clipboard = new FakeClipboard()
   const fileClipboard = new FakeFileClipboard()
   let readFilesCount = 0
@@ -1252,5 +1252,144 @@ test('文件剪贴板指纹未变化时轮询绝不重复调用 readFiles，仅�
   } finally {
     await service.stop()
     events.stop()
+  }
+})
+
+// ── Windows：粘贴到前台应用（hideAndInput 焦点等待与恢复） ──────────
+
+function createWindowsPasteHarness(options: {
+  ownHandle?: bigint
+  foregroundSequence: Array<bigint | Error>
+  restoreError?: Error
+}) {
+  const log: string[] = []
+  const clipboard = new FakeClipboard()
+  const events = new EventService(new FakeRegistry() as unknown as WindowRegistry)
+  const registry = { getWebContents: (id: number) => (id === caller.webContentsId ? {} : undefined) } as unknown as WindowRegistry
+  const { files } = createFiles()
+  const ownHandle = options.ownHandle ?? 0x1001n
+  const ownBuf = Buffer.alloc(8)
+  ownBuf.writeBigUInt64LE(ownHandle, 0)
+  const window = {
+    isDestroyed: () => false,
+    blur: () => { log.push('window.blur') },
+    hide: () => { log.push('window.hide') },
+    show: () => { log.push('window.show') },
+    focus: () => { log.push('window.focus') },
+    getNativeWindowHandle: () => ownBuf
+  }
+  let fgCalls = 0
+  let injectAt = 0
+  let restoreAt = 0
+  const input = {
+    getForegroundWindow: async () => {
+      const idx = Math.min(fgCalls++, options.foregroundSequence.length - 1)
+      const value = options.foregroundSequence[idx]!
+      log.push(`fg:${value instanceof Error ? 'err' : value.toString(16)}`)
+      if (value instanceof Error) throw value
+      return value
+    },
+    restoreForegroundWindow: async (handle: bigint) => {
+      restoreAt = Date.now()
+      log.push(`restore:${handle.toString(16)}`)
+      if (options.restoreError) throw options.restoreError
+    },
+    injectKeyPress: async () => {},
+    injectKeyCombo: async (keys: string) => {
+      injectAt = Date.now()
+      log.push(`inject:${keys}`)
+    },
+    injectText: async (text: string) => {
+      injectAt = Date.now()
+      log.push(`text:${text}`)
+    },
+    injectMouseMove: async () => {},
+    injectMouseClick: async () => {},
+    injectMouseWheel: async () => {}
+  }
+  const macResolver = {
+    isTrusted: () => false,
+    preparePaste: async () => 0,
+    hideApplication: () => {},
+    showApplication: () => {},
+    sendPaste: async () => {},
+    stop: async () => {},
+    resolveWindow: () => window
+  }
+  const service = new ClipboardService(
+    files,
+    events,
+    clipboard,
+    createImages(),
+    new FakeFileClipboard(),
+    10,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    registry as unknown as WindowRegistry,
+    input,
+    macResolver
+  )
+  return { log, clipboard, events, service, getRestoreToInjectMs: () => injectAt - restoreAt }
+}
+
+test('Windows hideAndPasteText 在隐藏过渡期跳过自身窗口句柄，稳定后激活目标并等待再发送 CTRL+V', async () => {
+  const harness = createWindowsPasteHarness({
+    ownHandle: 0x1001n,
+    foregroundSequence: [
+      0x1001n,
+      new ZToolsError(errorCodes.notSupported, 'No available external target window'),
+      0x2002n
+    ]
+  })
+  try {
+    assert.deepEqual(
+      await harness.service.hideAndPasteText({ text: 'hello world' }, caller, new AbortController().signal),
+      { success: true }
+    )
+    assert.equal(harness.clipboard.text, 'hello world')
+    assert.deepEqual(harness.log, ['window.blur', 'window.hide', 'fg:1001', 'fg:err', 'fg:2002', 'restore:2002', 'inject:CTRL+V'])
+    assert.ok(harness.getRestoreToInjectMs() >= 45, `激活目标与发送 CTRL+V 间应保留稳定等待，实际 ${harness.getRestoreToInjectMs()}ms`)
+  } finally {
+    await harness.service.stop()
+    harness.events.stop()
+  }
+})
+
+test('Windows hideAndPasteText 在 SetForegroundWindow 失败但目标已在前台时仍继续发送 CTRL+V', async () => {
+  const harness = createWindowsPasteHarness({
+    ownHandle: 0x1001n,
+    foregroundSequence: [0x2002n, 0x2002n],
+    restoreError: new ZToolsError(errorCodes.nativeHostProtocol, 'SetForegroundWindow failed')
+  })
+  try {
+    assert.deepEqual(
+      await harness.service.hideAndPasteText({ text: 'already-fg' }, caller, new AbortController().signal),
+      { success: true }
+    )
+    assert.deepEqual(harness.log, ['window.blur', 'window.hide', 'fg:2002', 'restore:2002', 'fg:2002', 'inject:CTRL+V'])
+  } finally {
+    await harness.service.stop()
+    harness.events.stop()
+  }
+})
+
+test('Windows hideAndPasteText 若超时仍未切出自身窗口则报错并恢复显示 ZTools，绝不向自身误发 CTRL+V', async () => {
+  const harness = createWindowsPasteHarness({
+    ownHandle: 0x1001n,
+    foregroundSequence: [0x1001n]
+  })
+  try {
+    await assert.rejects(
+      harness.service.hideAndPasteText({ text: 'safe-copy' }, caller, new AbortController().signal),
+      (error: unknown) => error instanceof ZToolsError && error.code === errorCodes.clipboardError && error.details?.hostCode === 'PASTE_TARGET_UNAVAILABLE'
+    )
+    assert.equal(harness.clipboard.text, 'safe-copy')
+    assert.ok(!harness.log.some(item => item.startsWith('inject:')), '不得向 ZTools 自身发送 CTRL+V')
+    assert.ok(harness.log.includes('window.show') && harness.log.includes('window.focus'))
+  } finally {
+    await harness.service.stop()
+    harness.events.stop()
   }
 })

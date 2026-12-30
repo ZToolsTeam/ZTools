@@ -46,6 +46,10 @@ type PreloadMethod =
   | 'plugin_data_restore'
   | 'update_check'
   | 'update_get_version'
+  | 'system_get_data_root_info'
+  | 'system_set_data_root'
+  | 'system_open_data_root'
+  | 'system_relaunch_app'
   | 'update_download_start'
   | 'update_install_start'
   | 'update_cancel'
@@ -782,6 +786,10 @@ const bridge = Object.freeze({
       plugin_data_restore: (request: unknown) => invokeMethod('plugin_data_restore', request),
       update_check: (request: unknown) => invokeMethod('update_check', request),
       update_get_version: (request: unknown) => invokeMethod('update_get_version', request),
+      system_get_data_root_info: (request: unknown) => invokeMethod('system_get_data_root_info', request),
+      system_set_data_root: (request: unknown) => invokeMethod('system_set_data_root', request),
+      system_open_data_root: (request: unknown) => invokeMethod('system_open_data_root', request),
+      system_relaunch_app: (request: unknown) => invokeMethod('system_relaunch_app', request),
       update_download_start: (request: unknown) => invokeMethod('update_download_start', request),
       update_install_start: (request: unknown) => invokeMethod('update_install_start', request),
       update_cancel: (request: unknown) => invokeMethod('update_cancel', request),

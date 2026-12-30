@@ -8,6 +8,7 @@
   "menu.preferences": "Preferences...",
   "menu.view": "View",
   "dialog.ok": "OK",
+  "dialog.selectDataRootTitle": "Select Plugins & Data Directory",
   "dialog.close.title": "Quit ZTools",
   "dialog.close.messageDock": "Do you want to quit ZTools or hide it to the Dock?",
   "dialog.close.messageTray": "Do you want to quit ZTools or minimize it to the system tray?",

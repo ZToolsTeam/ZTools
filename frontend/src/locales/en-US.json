@@ -20,6 +20,7 @@
     "favorite": "Favorite",
     "unfavorite": "Unfavorite",
     "moreActions": "More actions",
+    "delete": "Delete",
     "clear": "Clear",
     "saving": "Saving…",
     "loading": "Loading…",
@@ -258,11 +259,16 @@
         "addFolder": "Add Folder"
       },
       "picker": {
-        "pluginsTitle": "Pin a Plugin",
+        "pluginsTitle": "Pin an Installed Plugin",
         "actionsTitle": "Pin a Quick Action",
         "searchPlaceholder": "Search unpinned items...",
+        "pluginsSearchPlaceholder": "Search installed unpinned plugins...",
         "empty": "No more items to add",
+        "pluginsEmpty": "No more installed plugins to add",
         "emptySearch": "No matching items found",
+        "pluginsEmptySearch": "No matching installed plugin found. Install it from the Marketplace first.",
+        "goMarketSearchBtn": "Search \"{query}\" in Marketplace",
+        "goMarketBtn": "Browse Marketplace",
         "closeAria": "Close picker"
       },
       "feedback": {
@@ -752,6 +758,26 @@
         "minimizeDesc": "Continue running in the background after closing the window",
         "windowCloseSaveFailed": "Failed to save window close setting",
         "windowCloseSaved": "Window close setting saved"
+      },
+      "dataRoot": {
+        "label": "Plugins & Data Directory",
+        "defaultDesc": "Current: {path} (old data is kept when changing directory; plugins must be re-downloaded in the new directory)",
+        "pendingRestart": "Current: {path} (changed to {nextPath}; click Restart Now or fully quit to apply. Old data is kept; plugins must be re-downloaded)",
+        "fallbackDesc": "Current: {path} (custom directory is unavailable, fell back to default: {reason})",
+        "portableDesc": "Current: {path} (portable mode via portable.mode)",
+        "cliDesc": "Current: {path} (controlled by --data-root)",
+        "changeBtn": "Change",
+        "openBtn": "Open",
+        "resetBtn": "Reset",
+        "restartBtn": "Restart Now",
+        "savedToast": "Directory updated. Click Restart Now to apply (old data is kept; plugins must be re-downloaded).",
+        "unchangedToast": "Already using the default directory; no restart needed.",
+        "restartingToast": "Restarting app to apply the new directory…",
+        "restartFailed": "Failed to restart app: {reason}",
+        "resetToast": "Reset to default directory. Click Restart Now or fully quit to apply.",
+        "saveFailed": "Failed to set directory: {reason}",
+        "openFailed": "Failed to open directory: {reason}",
+        "unavailable": "Custom plugins & data directory is unavailable in this environment"
       }
     },
     "shortcuts": {
@@ -930,6 +956,8 @@
       "backTitle": "Go back (Esc)",
       "backToWorkspace": "Workspace",
       "backToWorkspaceTitle": "Back to Workspace (Esc)",
+      "backToLauncher": "Launcher",
+      "backToLauncherTitle": "Back to Launcher (Esc)",
       "popoutWindow": "Pop out",
       "popoutClearSearch": "Clear search",
       "popoutHintTitle": "Pressing Esc in a pop-out window only clears the search box",

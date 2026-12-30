@@ -22,6 +22,20 @@
         @keydown.right="handleSearchArrow($event, 'sub')"
       />
 
+      <!-- 全局搜索框一键清空按钮（有输入内容时出现，清空后保留焦点） -->
+      <button
+        v-if="showSearchClearBtn"
+        type="button"
+        data-decl-role="search-clear-btn"
+        class="inline-flex items-center justify-center w-6 h-6 rounded-full text-[var(--rc-text-muted)] hover:text-[var(--rc-text-primary)] hover:bg-[var(--rc-surface-hover)] transition-colors flex-shrink-0 cursor-pointer"
+        :title="t('common.clear')"
+        :aria-label="t('common.clear')"
+        @mousedown.prevent
+        @click="handleSearchClear"
+      >
+        <CircleXIcon class="w-4 h-4" aria-hidden="true" />
+      </button>
+
       <!-- 内嵌紧凑型分段控制器 (SegmentedControl，仅在无右侧下拉框且非工作台双栏模式时展示，防顶栏重复) -->
       <div
         v-if="!searchBarAccessory && !workbenchPanelData && segmentedControlData?.options && segmentedControlData.options.length > 0"
@@ -70,6 +84,46 @@
 
       <!-- 加载微动效 -->
       <SpinnerIcon v-if="descriptor.props?.isLoading" class="w-4 h-4 text-[var(--rc-text-muted)] flex-shrink-0" aria-hidden="true" />
+    </div>
+
+    <!-- 可选：紧贴搜索栏下方的横向快捷搜索胶囊条（如「最近搜索」） -->
+    <div
+      v-if="quickChipsData && quickChipsData.items.length > 0"
+      data-decl-role="recent-searches-bar"
+      class="decl-recent-searches-bar px-4 py-1.5 border-b border-[var(--rc-card-border)] bg-[var(--rc-surface-subtle)] flex items-center gap-1.5 text-[length:var(--rc-fs-caption)] flex-shrink-0 min-w-0"
+    >
+      <span v-if="quickChipsData.label" class="text-[var(--rc-text-muted)] whitespace-nowrap flex-shrink-0 mr-0.5">
+        {{ cleanUiText(quickChipsData.label) }}
+      </span>
+      <div class="flex items-center gap-1.5 overflow-x-auto flex-nowrap min-w-0 flex-1">
+        <div
+          v-for="chip in quickChipsData.items"
+          :key="chip"
+          role="button"
+          tabindex="0"
+          class="decl-recent-chip inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--rc-card-border)] bg-[var(--rc-card-bg)] text-[var(--rc-text-secondary)] hover:border-[var(--rc-accent)] hover:text-[var(--rc-accent)] transition-colors cursor-pointer max-w-[180px] flex-shrink-0"
+          @click="handleQuickChipSelect(chip)"
+          @keydown.enter.prevent="handleQuickChipSelect(chip)"
+          @keydown.space.prevent="handleQuickChipSelect(chip)"
+        >
+          <span class="truncate">{{ chip }}</span>
+          <button
+            v-if="typeof quickChipsData.onDelete === 'function'"
+            type="button"
+            class="decl-recent-chip-del opacity-60 hover:opacity-100 leading-none px-0.5 cursor-pointer flex-shrink-0"
+            :aria-label="`${t('common.delete')} ${chip}`"
+            @click.stop="handleQuickChipDelete(chip)"
+          >×</button>
+        </div>
+      </div>
+      <button
+        v-if="typeof quickChipsData.onClear === 'function'"
+        type="button"
+        class="ml-1 text-[var(--rc-text-muted)] hover:text-[var(--rc-danger)] whitespace-nowrap cursor-pointer px-1 flex-shrink-0"
+        @click="handleQuickChipClear"
+      >
+        {{ cleanUiText(quickChipsData.clearLabel || t('common.clear')) }}
+      </button>
     </div>
 
     <!-- 第一段 Row 2：单行极简全局状态条（左摘要 + 右 1~2 个全局动作，遵循黄金法则 1/2/3）；只有文字时高 30，右侧有 28px 控件时高 37 -->
@@ -520,8 +574,8 @@
                   />
                   <DeclarativeIcon
                     v-if="item.props?.icon"
-                    :icon="item.props.icon"
-                    :size="15"
+                    :icon="resolveRowIcon(item)"
+                    :size="rowIconSize(resolveRowIcon(item), 15)"
                     class="decl-row-icon"
                   />
                   <div class="flex flex-col justify-center min-w-0 flex-1 overflow-hidden">
@@ -718,8 +772,8 @@
               </span>
               <DeclarativeIcon
                 v-if="fItem.props?.icon"
-                :icon="fItem.props.icon"
-                :size="16"
+                :icon="resolveRowIcon(fItem)"
+                :size="rowIconSize(resolveRowIcon(fItem), 16)"
                 class="decl-row-icon"
               />
               <div class="flex flex-col justify-center min-w-0 flex-1 overflow-hidden">
@@ -839,6 +893,7 @@
 </template>
 
 <script setup>
+import { CircleXIcon } from '@lucide/vue'
 import { SpinnerIcon } from '@/utils/appIcons'
 import { RcSelect } from '@/components/base'
 import { ref, computed, watch, onMounted, nextTick } from "vue";
@@ -848,6 +903,8 @@ import DeclCheckbox from "./DeclCheckbox.vue";
 import DeclEmptyState from "./DeclEmptyState.vue";
 import ListAccessory from "./ListAccessory.vue";
 import { cleanUiText, displayText, resolveActionTitle, isDestructiveAction } from "../uiText.js";
+import { normalizeIconName } from "../icons.js";
+import { resolveColoredFileTypeIcon } from "@/utils/fileTypeIcon";
 import { SHELL_SHORTCUTS } from "@/utils/shellShortcuts.js";
 import { shortcutLabel } from "@/utils/platform.js";
 import { useAppI18n } from "@/i18n";
@@ -1325,16 +1382,20 @@ function getRowActions(item) {
   return own.length > 0 ? own : listFallbackActions.value;
 }
 
-function isRowStopAction(action) {
+function isRowStopIcon(action) {
   if (!action) return false;
-  if (isDestructiveAction(action)) return true;
   const icon = String(action.props?.icon || "").toLowerCase();
   return icon === "stop" || icon === "stop-circle" || icon === "x-circle";
 }
 
+function isRowStopAction(action) {
+  if (!action) return false;
+  return isDestructiveAction(action) || isRowStopIcon(action);
+}
+
 function isRowKeepVisible(item) {
   const actions = getRowActions(item);
-  return actions.length > 0 && isRowStopAction(actions[0]);
+  return actions.length > 0 && isRowStopIcon(actions[0]);
 }
 
 /** 布局一右侧 Detail 面板获焦，支持 ↑/↓/PageUp/PageDown 滚动 */
@@ -1512,6 +1573,40 @@ const filterBarData = computed(() => {
   return fb ? (fb.props || fb) : null;
 });
 
+const quickChipsData = computed(() => {
+  const qc = filterBarData.value?.quickChips;
+  if (!qc || !Array.isArray(qc.items)) return null;
+  const seen = new Set();
+  const items = [];
+  for (const raw of qc.items) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    items.push(trimmed);
+    if (items.length >= 8) break;
+  }
+  return { ...qc, items };
+});
+
+function handleQuickChipSelect(chip) {
+  if (typeof quickChipsData.value?.onSelect === "function") {
+    void quickChipsData.value.onSelect(chip);
+  }
+}
+
+function handleQuickChipDelete(chip) {
+  if (typeof quickChipsData.value?.onDelete === "function") {
+    void quickChipsData.value.onDelete(chip);
+  }
+}
+
+function handleQuickChipClear() {
+  if (typeof quickChipsData.value?.onClear === "function") {
+    void quickChipsData.value.onClear();
+  }
+}
+
 // 存在右侧勾选列表 / 工作台面板时，底部黄金三键已承担批量执行主动作；通过语义字段过滤顶栏重复的批量主动作按钮
 const REDUNDANT_BATCH_ACTION_ROLES = new Set([
   "batch-primary",
@@ -1618,12 +1713,65 @@ function handleSearchInput(e) {
   dispatchSearchTextChange(val);
 }
 
+const showSearchClearBtn = computed(() => {
+  const raw = isSearchComposing.value
+    ? localSearchText.value
+    : (props.descriptor.props?.searchText ?? localSearchText.value);
+  return String(raw ?? "").length > 0;
+});
+
+function handleSearchClear() {
+  isSearchComposing.value = false;
+  localSearchText.value = "";
+  if (searchInputRef.value) {
+    searchInputRef.value.value = "";
+  }
+  dispatchSearchTextChange("");
+  nextTick(() => {
+    searchInputRef.value?.focus();
+  });
+}
+
 function currentSearchValue() {
   return String(props.descriptor.props?.searchText ?? localSearchText.value ?? "");
 }
 
 function hasSearchText() {
   return currentSearchValue().trim().length > 0;
+}
+
+function rowIconSize(icon, defaultSize) {
+  const src = typeof icon === "string"
+    ? icon
+    : (icon && typeof icon === "object" && typeof icon.source === "string" ? icon.source : "");
+  return src.trim().toLowerCase().startsWith("data:image/") ? 26 : defaultSize;
+}
+
+const FILE_EXT_TITLE_RE = /(?:^|[\\/])([^\\/:*?"<>|]+\.[a-z0-9]{1,8})$/i;
+
+// 对默认单色 Icon.Folder / Icon.Document（无显式 tintColor、非自定义图片）按文件名自动升级为彩色语义图标
+function resolveRowIcon(item) {
+  const icon = item?.props?.icon;
+  if (!icon) return icon;
+  if (typeof icon === "object" && icon.tintColor) return icon;
+  const rawSrc = typeof icon === "string" ? icon : (typeof icon?.source === "string" ? icon.source : "");
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return icon;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("data:") || lower.startsWith("http://") || lower.startsWith("https://")) return icon;
+
+  const key = normalizeIconName(trimmed);
+  if (key === "folder") {
+    return resolveColoredFileTypeIcon("", true);
+  }
+  if (key === "document") {
+    const title = String(item?.props?.title ?? "").trim();
+    const m = title.match(FILE_EXT_TITLE_RE);
+    if (m && m[1]) {
+      return resolveColoredFileTypeIcon(m[1], false);
+    }
+  }
+  return icon;
 }
 
 // subList 行是否受保护：插件显式写 checkable: false，或给出 lockedReason

@@ -8,6 +8,7 @@
   "menu.preferences": "偏好设置...",
   "menu.view": "显示",
   "dialog.ok": "确定",
+  "dialog.selectDataRootTitle": "选择插件与数据存储目录",
   "dialog.close.title": "退出 ZTools",
   "dialog.close.messageDock": "要退出应用还是隐藏到 Dock？",
   "dialog.close.messageTray": "要退出应用还是最小化到系统托盘？",

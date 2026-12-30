@@ -11,6 +11,7 @@
         <div class="flex-1 flex flex-col overflow-hidden p-2">
           <DeclarativeView
             ref="declarativeViewRef"
+            is-launcher
             :key="`${activeDeclarativePlugin.pluginId}:${activeDeclarativePlugin.featureCode || ''}`"
             :rootComponent="activeDeclarativePlugin.command"
             @exit="exitDeclarative"
@@ -82,6 +83,7 @@
           :columns="PINNED_GRID_COLUMNS"
           @execute="executeItem"
           @unpin="handleTogglePin"
+          @open-market="openPluginMarketFromLauncher"
           @pin-candidate="handlePinCandidate"
           @reorder-section="handleSectionDragReorder"
           @apply-pinned-entries="handleApplyPinnedEntries"
@@ -2069,6 +2071,11 @@ function expandToDashboard(target) {
     if (route) router.push(route)
     else if (router.currentRoute.value.path === '/launcher') router.push('/')
   }
+}
+
+function openPluginMarketFromLauncher(keyword) {
+  const q = String(keyword || '').trim()
+  expandToDashboard(q ? routeUtils.toListWithSearch(q) : { name: 'list' })
 }
 
 function hideLauncher() {

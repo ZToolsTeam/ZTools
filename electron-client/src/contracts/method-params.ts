@@ -1954,6 +1954,9 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
       }
       return
     case 'update_get_version':
+    case 'system_get_data_root_info':
+    case 'system_open_data_root':
+    case 'system_relaunch_app':
     case 'update_cancel':
     case 'update_web_status':
     case 'update_web_apply_pending':
@@ -1961,6 +1964,15 @@ export function validateMethodParams(method: AllowedMethod, params: unknown): vo
     case 'update_web_confirm_health':
     case 'builtin_restart_explorer':
       rejectUnknownKeys(params, [])
+      return
+    case 'system_set_data_root':
+      rejectUnknownKeys(params, ['path', 'pick'])
+      if (params.path !== undefined && params.path !== null && typeof params.path !== 'string') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'Invalid path')
+      }
+      if (params.pick !== undefined && typeof params.pick !== 'boolean') {
+        throw new ZToolsError(errorCodes.invalidRequest, 'Invalid pick flag')
+      }
       return
     case 'update_download_start':
       validateUpdatePackage(params, true)

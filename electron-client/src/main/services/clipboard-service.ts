@@ -88,9 +88,42 @@ export interface ClipboardInputAdapter extends NativeInputInjectionAdapter {}
 
 export interface ClipboardHostWindow {
   isDestroyed(): boolean
+  blur?(): void
   hide(): void
   show(): void
   focus(): void
+  getNativeWindowHandle?(): Buffer
+}
+
+const WINDOWS_HIDE_INITIAL_DELAY_MS = 30
+const WINDOWS_FOREGROUND_POLL_INTERVAL_MS = 15
+const WINDOWS_FOREGROUND_WAIT_TIMEOUT_MS = 500
+const WINDOWS_PASTE_SETTLE_DELAY_MS = 60
+
+function readNativeWindowHandle(window: ClipboardHostWindow): bigint | null {
+  if (typeof window.getNativeWindowHandle !== 'function') return null
+  try {
+    const buf = window.getNativeWindowHandle()
+    if (buf.length >= 8) return buf.readBigUInt64LE(0)
+    if (buf.length >= 4) return BigInt(buf.readUInt32LE(0))
+  } catch { /* ignore handle read errors and fall back to best-effort polling */ }
+  return null
+}
+
+function readAllOwnWindowHandles(primary: ClipboardHostWindow): Set<bigint> {
+  const handles = new Set<bigint>()
+  const primaryHandle = readNativeWindowHandle(primary)
+  if (primaryHandle !== null) handles.add(primaryHandle)
+  try {
+    if (typeof BrowserWindow?.getAllWindows === 'function') {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win || win.isDestroyed()) continue
+        const h = readNativeWindowHandle(win)
+        if (h !== null) handles.add(h)
+      }
+    }
+  } catch { /* ignore */ }
+  return handles
 }
 
 /**
@@ -844,6 +877,64 @@ export class ClipboardService {
     }
   }
 
+  async #waitForExternalForegroundWindow(
+    input: ClipboardInputAdapter,
+    ownHandles: ReadonlySet<bigint>,
+    signal: AbortSignal
+  ): Promise<{ handle: bigint; elapsedMs: number; attempts: number }> {
+    const startedAt = Date.now()
+    const deadline = startedAt + WINDOWS_FOREGROUND_WAIT_TIMEOUT_MS
+    let firstAttempt = true
+    let attempts = 0
+    let lastHandle: bigint | null = null
+    let lastError: unknown
+    while (true) {
+      if (signal.aborted) throw new ZToolsError(errorCodes.callerDestroyed, 'Input operation cancelled')
+      await waitFor(firstAttempt ? WINDOWS_HIDE_INITIAL_DELAY_MS : WINDOWS_FOREGROUND_POLL_INTERVAL_MS, signal)
+      firstAttempt = false
+      attempts += 1
+      try {
+        const handle = await input.getForegroundWindow(signal)
+        lastHandle = handle
+        if (handle !== 0n && !ownHandles.has(handle)) {
+          return { handle, elapsedMs: Date.now() - startedAt, attempts }
+        }
+        lastError = new ZToolsError(
+          errorCodes.clipboardError,
+          'Content copied, but could not switch focus back to the previous app; please press Ctrl+V manually',
+          { hostCode: 'PASTE_TARGET_UNAVAILABLE' }
+        )
+      } catch (error) {
+        if (signal.aborted || (error instanceof ZToolsError && error.code === errorCodes.callerDestroyed)) {
+          throw error
+        }
+        if (error instanceof ZToolsError && error.code === errorCodes.notSupported) {
+          lastHandle = 0n
+          lastError = error
+        } else {
+          throw error
+        }
+      }
+      if (Date.now() >= deadline) {
+        console.warn('[ClipboardService] Windows paste target unavailable', {
+          ownHandles: [...ownHandles].map(h => `0x${h.toString(16)}`),
+          lastHandle: lastHandle !== null ? `0x${lastHandle.toString(16)}` : null,
+          attempts,
+          elapsedMs: Date.now() - startedAt,
+          lastErrorCode: lastError instanceof ZToolsError ? lastError.code : undefined,
+          lastErrorMessage: lastError instanceof Error ? lastError.message : String(lastError)
+        })
+        throw lastError instanceof Error
+          ? lastError
+          : new ZToolsError(
+            errorCodes.clipboardError,
+            'Content copied, but could not switch focus back to the previous app; please press Ctrl+V manually',
+            { hostCode: 'PASTE_TARGET_UNAVAILABLE' }
+          )
+      }
+    }
+  }
+
   async #hideAndInput<T>(
     caller: CallerIdentity,
     signal: AbortSignal,
@@ -851,17 +942,41 @@ export class ClipboardService {
   ): Promise<T> {
     const input = this.input
     const contents = this.registry?.getWebContents(caller.webContentsId)
-    const window = contents ? BrowserWindow.fromWebContents(contents) : null
+    const window = contents
+      ? (this.macPaste?.resolveWindow ? this.macPaste.resolveWindow(contents) : BrowserWindow.fromWebContents(contents))
+      : null
     if (!input || !window || window.isDestroyed()) {
       return this.unsupported('clipboard.hideAndInput')
     }
     if (signal.aborted) throw new ZToolsError(errorCodes.callerDestroyed, 'Input operation cancelled')
+    const ownHandles = readAllOwnWindowHandles(window)
+    // 先主动失焦再隐藏，促使 Windows 立即将前台焦点交还给 Z 序下一层的上一个应用
+    try { window.blur?.() } catch { /* blur 失败不阻塞 hide */ }
     window.hide()
     try {
-      await new Promise<void>((resolve) => setImmediate(resolve))
-      const target = await input.getForegroundWindow(signal)
-      await input.restoreForegroundWindow(target, signal)
-      return await action(target, input)
+      const { handle: target, elapsedMs, attempts } = await this.#waitForExternalForegroundWindow(input, ownHandles, signal)
+      let restoreFallback = false
+      try {
+        await input.restoreForegroundWindow(target, signal)
+      } catch (restoreError) {
+        if (signal.aborted || (restoreError instanceof ZToolsError && restoreError.code === errorCodes.callerDestroyed)) {
+          throw restoreError
+        }
+        const current = await input.getForegroundWindow(signal).catch(() => 0n)
+        if (current !== target) throw restoreError
+        restoreFallback = true
+      }
+      await waitFor(WINDOWS_PASTE_SETTLE_DELAY_MS, signal)
+      const result = await action(target, input)
+      console.info('[ClipboardService] Windows paste dispatched', {
+        webContentsId: caller.webContentsId,
+        targetHandle: `0x${target.toString(16)}`,
+        ownHandleCount: ownHandles.size,
+        attempts,
+        elapsedMs,
+        restoreFallback
+      })
+      return result
     } catch (error) {
       if (!window.isDestroyed()) {
         window.show()

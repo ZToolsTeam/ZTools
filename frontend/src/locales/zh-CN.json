@@ -20,6 +20,7 @@
     "favorite": "收藏",
     "unfavorite": "取消收藏",
     "moreActions": "更多操作",
+    "delete": "删除",
     "clear": "清空",
     "saving": "保存中…",
     "loading": "加载中…",
@@ -258,11 +259,16 @@
         "addFolder": "添加文件夹"
       },
       "picker": {
-        "pluginsTitle": "添加插件到快捷启动",
+        "pluginsTitle": "添加已安装插件到快捷启动",
         "actionsTitle": "添加极速动作到快捷启动",
         "searchPlaceholder": "搜索未固定条目...",
+        "pluginsSearchPlaceholder": "搜索已安装且未固定的插件...",
         "empty": "没有可添加的条目",
+        "pluginsEmpty": "暂无可添加的已安装插件",
         "emptySearch": "未找到匹配的条目",
+        "pluginsEmptySearch": "未找到匹配的已安装插件，请先在插件市场安装",
+        "goMarketSearchBtn": "去插件市场搜索「{query}」",
+        "goMarketBtn": "去插件市场浏览",
         "closeAria": "关闭选择浮层"
       },
       "feedback": {
@@ -752,6 +758,26 @@
         "minimizeDesc": "关闭窗口后在后台继续运行",
         "windowCloseSaveFailed": "关闭窗口设置保存失败",
         "windowCloseSaved": "关闭窗口设置已保存"
+      },
+      "dataRoot": {
+        "label": "插件与数据目录",
+        "defaultDesc": "当前目录：{path}（更改目录后旧目录数据不会自动删除，新目录需重新下载插件）",
+        "pendingRestart": "当前目录：{path}（已修改为：{nextPath}，点击「立即重启」或完全退出后生效；旧目录数据不会删除，新目录需重新下载插件）",
+        "fallbackDesc": "当前目录：{path}（自定义目录暂不可用，已回退到默认目录：{reason}）",
+        "portableDesc": "当前目录：{path}（便携模式，由 portable.mode 控制）",
+        "cliDesc": "当前目录：{path}（由启动参数 --data-root 控制）",
+        "changeBtn": "更改目录",
+        "openBtn": "打开目录",
+        "resetBtn": "恢复默认",
+        "restartBtn": "立即重启",
+        "savedToast": "已更新插件与数据目录，点击「立即重启」即可生效（旧目录数据保留，新目录需重新下载插件）",
+        "unchangedToast": "已恢复为当前默认目录，无需重启",
+        "restartingToast": "正在重启应用以应用新目录…",
+        "restartFailed": "重启应用失败：{reason}",
+        "resetToast": "已恢复默认目录，点击「立即重启」或完全退出后生效",
+        "saveFailed": "设置插件与数据目录失败：{reason}",
+        "openFailed": "打开目录失败：{reason}",
+        "unavailable": "当前环境不支持自定义插件与数据目录"
       }
     },
     "shortcuts": {
@@ -930,6 +956,8 @@
       "backTitle": "返回上一级 (Esc)",
       "backToWorkspace": "返回工作台",
       "backToWorkspaceTitle": "返回工作台 (Esc)",
+      "backToLauncher": "返回悬浮条",
+      "backToLauncherTitle": "返回悬浮条 (Esc)",
       "popoutWindow": "独立窗口",
       "popoutClearSearch": "只清空搜索",
       "popoutHintTitle": "独立窗口里按 Esc 只清空搜索框，不会关闭窗口",

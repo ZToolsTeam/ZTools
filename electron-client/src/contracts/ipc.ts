@@ -13,7 +13,8 @@ export const INFINITE_TIMEOUT = 'infinite' as const
 const userDialogMethods = new Set([
   'window_show_open_dialog',
   'window_show_save_dialog',
-  'window_show_select_folder_dialog'
+  'window_show_select_folder_dialog',
+  'system_set_data_root'
 ])
 
 /** 交互式全屏遮罩操作（放大镜取色 / 屏幕框选）：允许用户从容交互，默认 3 分钟超时 */

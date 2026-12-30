@@ -875,6 +875,21 @@ export interface IpcRouterOptions {
   onTrayStatePossiblyChanged?: () => void
   /** 宿主关键子进程 pid（Electron 子进程、侧车、Native Host），结束进程时受保护；缺省按 app.getAppMetrics 等组装 */
   protectedProcessPids?: () => Promise<Iterable<number>> | Iterable<number>
+  /** 自定义插件与数据目录控制器（仅 main 可调用） */
+  dataRootController?: {
+    getInfo: () => {
+      readonly currentPath: string
+      readonly configuredPath: string | null
+      readonly defaultPath: string
+      readonly source: 'default' | 'custom' | 'portable' | 'cli'
+      readonly pendingRestart: boolean
+      readonly fallbackWarning?: string | undefined
+    }
+    setCustomPath: (nextPath: string | null) =>
+      | { ok: true; info: ReturnType<NonNullable<IpcRouterOptions['dataRootController']>['getInfo']> }
+      | { ok: false; reason: string }
+    relaunchApp?: () => void
+  }
   /** 仅非打包开发态生效：允许展示并运行数据目录中预置的 draft 草稿插件 */
   devAllowDrafts?: boolean
   /** 仅非打包开发态生效：本地预置 CommonLibs V2 工具池的额外开发公钥文件路径 */
@@ -2777,6 +2792,79 @@ export class IpcRouter {
           appVersion: services.appVersion,
           webVersion: services.webResources?.version ?? services.webVersion
         }
+      },
+      async system_get_data_root_info() {
+        const controller = options.dataRootController
+        if (!controller) {
+          return {
+            success: true,
+            currentPath: services.dataRoot,
+            configuredPath: null,
+            defaultPath: services.dataRoot,
+            source: 'default' as const,
+            pendingRestart: false
+          }
+        }
+        return { success: true, ...controller.getInfo() }
+      },
+      async system_set_data_root(params, caller) {
+        const controller = options.dataRootController
+        if (!controller) {
+          throw new ZToolsError(errorCodes.notSupported, 'Data root configuration is unavailable')
+        }
+        const current = controller.getInfo()
+        if (current.source === 'portable' || current.source === 'cli') {
+          throw new ZToolsError(
+            errorCodes.notSupported,
+            'Data root is controlled by portable.mode or CLI arguments and cannot be changed here'
+          )
+        }
+        const input = (params || {}) as { path?: string | null; pick?: boolean }
+        let targetPath: string | null = input.path ?? null
+        if (input.pick) {
+          const picked = (await windows.showOpenDialog(
+            {
+              title: t('dialog.selectDataRootTitle'),
+              properties: ['openDirectory', 'createDirectory']
+            },
+            caller
+          )) as { canceled?: boolean; filePath?: string; filePaths?: Array<string | { path?: string }> }
+          const firstEntry = picked.filePaths?.[0]
+          const selectedDir = typeof picked.filePath === 'string' && picked.filePath.trim()
+            ? picked.filePath
+            : typeof firstEntry === 'string'
+              ? firstEntry
+              : typeof firstEntry?.path === 'string'
+                ? firstEntry.path
+                : ''
+          if (picked.canceled || !selectedDir) {
+            return { success: true, cancelled: true, ...current }
+          }
+          targetPath = selectedDir
+        }
+        const updated = controller.setCustomPath(targetPath)
+        if (!updated.ok) {
+          throw new ZToolsError(errorCodes.permissionDenied, updated.reason)
+        }
+        return { success: true, cancelled: false, ...updated.info }
+      },
+      async system_open_data_root() {
+        const currentPath = options.dataRootController?.getInfo().currentPath ?? services.dataRoot
+        const err = await electronShell.openPath(currentPath)
+        if (err) {
+          throw new ZToolsError(errorCodes.internalError, err)
+        }
+        return { success: true }
+      },
+      async system_relaunch_app() {
+        const relaunch = options.dataRootController?.relaunchApp
+        if (!relaunch) {
+          throw new ZToolsError(errorCodes.notSupported, 'App relaunch is unavailable')
+        }
+        setTimeout(() => {
+          relaunch()
+        }, 100)
+        return { success: true }
       },
       async update_download_start(params, _caller, signal) {
         return services.update.download(params as UpdatePackageParams, signal)

@@ -258,12 +258,22 @@ export interface WizardStepItem {
   onSelect?: () => void;
 }
 
+export interface QuickChipsBarProps {
+  label?: string;
+  items: string[];
+  clearLabel?: string;
+  onSelect?: (value: string) => void | Promise<void>;
+  onDelete?: (value: string) => void | Promise<void>;
+  onClear?: () => void | Promise<void>;
+}
+
 export interface FilterBarProps extends BaseProps {
   title?: string;
   wizardSteps?: WizardStepItem[];
   groups?: FilterBarGroup[];
   actions?: FilterBarAction[];
   summaryText?: string;
+  quickChips?: QuickChipsBarProps;
 }
 
 export type ViewNode = ViewDescriptor<any> | any;

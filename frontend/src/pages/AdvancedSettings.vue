@@ -132,6 +132,133 @@ const autostartDescription = computed(() => ({
   'not-found': t('settings.general.autostart.notFound'),
   'not-registered': t('settings.general.autostart.notRegistered')
 })[autostartStatus.value] || t('settings.general.autostart.defaultDesc'))
+
+const dataRootInfo = ref(null)
+const dataRootBusy = ref(false)
+const canChangeDataRoot = computed(() =>
+  Boolean(dataRootInfo.value) &&
+  dataRootInfo.value.source !== 'portable' &&
+  dataRootInfo.value.source !== 'cli'
+)
+const dataRootDescription = computed(() => {
+  const info = dataRootInfo.value
+  if (!info) return t('settings.general.dataRoot.unavailable')
+  if (info.source === 'portable') return t('settings.general.dataRoot.portableDesc', { path: info.currentPath })
+  if (info.source === 'cli') return t('settings.general.dataRoot.cliDesc', { path: info.currentPath })
+  if (info.pendingRestart) {
+    return t('settings.general.dataRoot.pendingRestart', {
+      path: info.currentPath,
+      nextPath: info.configuredPath || info.defaultPath
+    })
+  }
+  if (info.fallbackWarning) {
+    return t('settings.general.dataRoot.fallbackDesc', {
+      path: info.currentPath,
+      reason: info.fallbackWarning
+    })
+  }
+  return t('settings.general.dataRoot.defaultDesc', { path: info.currentPath })
+})
+
+const callHostDataRoot = async (method, params = {}, options = undefined) => {
+  const transport = window.__ztoolsElectron?.transport
+  if (typeof transport?.call === 'function') {
+    const res = await transport.call(method, params, options)
+    return res?.data && typeof res.data === 'object' ? res.data : res
+  }
+  if (typeof transport?.methods?.[method] === 'function') {
+    const req = options?.timeout !== undefined
+      ? { params, timeoutMs: options.timeout === Infinity ? 'infinite' : options.timeout }
+      : params
+    const res = await transport.methods[method](req)
+    if (res?.success === false) {
+      throw new Error(res?.error?.message || res?.message || method)
+    }
+    return res?.data && typeof res.data === 'object' ? res.data : res
+  }
+  return null
+}
+
+const loadDataRootInfo = async () => {
+  try {
+    const res = await callHostDataRoot('system_get_data_root_info', {})
+    if (!isUnmounted && res && typeof res.currentPath === 'string') {
+      dataRootInfo.value = res
+    }
+  } catch (e) {
+    console.warn('[AdvancedSettings] 读取插件与数据目录失败:', e)
+  }
+}
+
+const handleChangeDataRoot = async () => {
+  if (dataRootBusy.value || !canChangeDataRoot.value) return
+  dataRootBusy.value = true
+  try {
+    const res = await callHostDataRoot('system_set_data_root', { pick: true }, { timeout: Infinity })
+    if (!res) {
+      error(t('settings.general.dataRoot.unavailable'))
+      return
+    }
+    if (!res.cancelled && typeof res.currentPath === 'string') {
+      dataRootInfo.value = res
+      if (res.pendingRestart) {
+        success(t('settings.general.dataRoot.savedToast'))
+      } else {
+        success(t('settings.general.dataRoot.unchangedToast'))
+      }
+    }
+  } catch (e) {
+    error(t('settings.general.dataRoot.saveFailed', { reason: e?.message || String(e) }))
+  } finally {
+    dataRootBusy.value = false
+  }
+}
+
+const handleOpenDataRoot = async () => {
+  try {
+    const res = await callHostDataRoot('system_open_data_root', {})
+    if (!res) error(t('settings.general.dataRoot.unavailable'))
+  } catch (e) {
+    error(t('settings.general.dataRoot.openFailed', { reason: e?.message || String(e) }))
+  }
+}
+
+const handleRelaunchForDataRoot = async () => {
+  if (dataRootBusy.value) return
+  dataRootBusy.value = true
+  try {
+    const res = await callHostDataRoot('system_relaunch_app', {})
+    if (!res) {
+      error(t('settings.general.dataRoot.unavailable'))
+      return
+    }
+    success(t('settings.general.dataRoot.restartingToast'))
+  } catch (e) {
+    error(t('settings.general.dataRoot.restartFailed', { reason: e?.message || String(e) }))
+  } finally {
+    dataRootBusy.value = false
+  }
+}
+
+const handleResetDataRoot = async () => {
+  if (dataRootBusy.value || !canChangeDataRoot.value) return
+  dataRootBusy.value = true
+  try {
+    const res = await callHostDataRoot('system_set_data_root', { path: null })
+    if (!res) {
+      error(t('settings.general.dataRoot.unavailable'))
+      return
+    }
+    if (typeof res.currentPath === 'string') {
+      dataRootInfo.value = res
+      success(t('settings.general.dataRoot.resetToast'))
+    }
+  } catch (e) {
+    error(t('settings.general.dataRoot.saveFailed', { reason: e?.message || String(e) }))
+  } finally {
+    dataRootBusy.value = false
+  }
+}
 const refreshAutostartStatus = async () => {
   try {
     const status = await window.ztools?.config?.get('system.autostartStatus', '')
@@ -293,6 +420,7 @@ const loadSettings = async () => {
   try {
     await Promise.all([
       loadAutostart(),
+      loadDataRootInfo(),
       // 空串表示用户已关闭全局唤醒，按原样显示「点击设置」，不能套默认值
       (async () => {
         try {
@@ -1219,6 +1347,53 @@ onBeforeUnmount(() => {
                   data-testid="autostart-switch"
                   @change="saveAutostart"
                 />
+              </div>
+
+              <!-- 插件与数据目录 -->
+              <div class="setting-item" data-testid="data-root-row">
+                <div class="setting-info">
+                  <div class="setting-text">
+                    <span class="setting-label">{{ t('settings.general.dataRoot.label') }}</span>
+                    <span class="setting-desc" data-testid="data-root-desc">{{ dataRootDescription }}</span>
+                  </div>
+                </div>
+                <div class="flex items-center gap-1.5 flex-shrink-0">
+                  <RcButton
+                    v-if="dataRootInfo?.pendingRestart"
+                    size="small"
+                    type="primary"
+                    :disabled="dataRootBusy"
+                    data-testid="data-root-restart-btn"
+                    @click="handleRelaunchForDataRoot"
+                  >
+                    {{ t('settings.general.dataRoot.restartBtn') }}
+                  </RcButton>
+                  <RcButton
+                    size="small"
+                    :disabled="!canChangeDataRoot || dataRootBusy"
+                    data-testid="data-root-change-btn"
+                    @click="handleChangeDataRoot"
+                  >
+                    {{ t('settings.general.dataRoot.changeBtn') }}
+                  </RcButton>
+                  <RcButton
+                    size="small"
+                    :disabled="!dataRootInfo"
+                    data-testid="data-root-open-btn"
+                    @click="handleOpenDataRoot"
+                  >
+                    {{ t('settings.general.dataRoot.openBtn') }}
+                  </RcButton>
+                  <RcButton
+                    v-if="dataRootInfo?.source === 'custom' || dataRootInfo?.configuredPath"
+                    size="small"
+                    :disabled="!canChangeDataRoot || dataRootBusy"
+                    data-testid="data-root-reset-btn"
+                    @click="handleResetDataRoot"
+                  >
+                    {{ t('settings.general.dataRoot.resetBtn') }}
+                  </RcButton>
+                </div>
               </div>
 
               <!-- 托盘图标（Windows 通知区域 / macOS 菜单栏） -->

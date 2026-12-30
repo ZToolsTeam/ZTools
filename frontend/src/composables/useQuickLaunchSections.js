@@ -12,7 +12,7 @@ import { computed, unref } from 'vue'
 import { resolvePinKey } from '@/composables/useCommandSearch'
 
 export const QUICK_LAUNCH_SECTION_IDS = Object.freeze(['custom', 'plugins', 'actions'])
-export const QUICK_LAUNCH_COLUMNS = 8
+export const QUICK_LAUNCH_COLUMNS = 6
 
 /** 窗口固定骨架高度（搜索栏 60px + 发丝线 1px + 底栏 42px） */
 export const QUICK_LAUNCH_SHELL_CHROME_HEIGHT = 103

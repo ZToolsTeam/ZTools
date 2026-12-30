@@ -101,11 +101,11 @@
           }"
           :data-nav-index="item.navIndex"
           :data-nav-group="section.id"
-          :data-nav-cols="columns"
+          :data-nav-cols="section.id === 'actions' ? 3 : columns"
           :data-pin-key="item.pinKey || ''"
           role="button"
           tabindex="-1"
-          :title="item.available === false ? t('launcher.unavailableSuffix', { name: item.name || item.title }) : (item.name || item.title)"
+          :title="resolveTileTooltip(item)"
           @pointerdown="handleTilePointerDown($event, section.id, item)"
           @click="handleTileClick(item)"
         >
@@ -126,12 +126,21 @@
             <img
               v-if="section.id === 'custom' && usesNativeTileIcon(item) && isTileImageIcon(item.icon) && !failedTileIconKeys.has(tileIconKey(item, idx))"
               :src="item.icon"
-              width="24"
-              height="24"
+              width="28"
+              height="28"
               class="launcher-ql-app-icon"
               alt=""
               draggable="false"
               @error="markTileIconFailed(tileIconKey(item, idx))"
+            />
+            <img
+              v-else-if="section.id === 'custom' && resolveCustomTileFileIcon(item)"
+              :src="resolveCustomTileFileIcon(item)"
+              width="28"
+              height="28"
+              class="launcher-ql-app-icon"
+              alt=""
+              draggable="false"
             />
             <RcSquircle
               v-else
@@ -150,7 +159,7 @@
             </span>
           </div>
 
-          <span class="launcher-ql-name">{{ item.name || item.title }}</span>
+          <span class="launcher-ql-name">{{ formatLauncherTileName(item, section.id) }}</span>
           <span v-if="item.available === false" class="launcher-ql-unavailable-tag">{{ t('launcher.unavailableTag') }}</span>
         </div>
 
@@ -242,7 +251,7 @@
             v-model="pickerQuery"
             type="text"
             class="launcher-ql-picker-input"
-            :placeholder="t('launcher.quickLaunch.picker.searchPlaceholder')"
+            :placeholder="pickerSectionId === 'plugins' ? t('launcher.quickLaunch.picker.pluginsSearchPlaceholder') : t('launcher.quickLaunch.picker.searchPlaceholder')"
             autocomplete="off"
             spellcheck="false"
             data-testid="ql-picker-input"
@@ -251,7 +260,26 @@
 
         <div class="launcher-ql-picker-list custom-scrollbar" data-testid="ql-picker-list">
           <div v-if="filteredPickerItems.length === 0" class="launcher-ql-picker-empty">
-            {{ pickerQuery.trim() ? t('launcher.quickLaunch.picker.emptySearch') : t('launcher.quickLaunch.picker.empty') }}
+            <div>
+              {{
+                pickerSectionId === 'plugins'
+                  ? (pickerQuery.trim() ? t('launcher.quickLaunch.picker.pluginsEmptySearch') : t('launcher.quickLaunch.picker.pluginsEmpty'))
+                  : (pickerQuery.trim() ? t('launcher.quickLaunch.picker.emptySearch') : t('launcher.quickLaunch.picker.empty'))
+              }}
+            </div>
+            <button
+              v-if="pickerSectionId === 'plugins'"
+              type="button"
+              class="launcher-ql-picker-market-btn"
+              data-testid="ql-picker-go-market-btn"
+              @click="handleOpenMarket(pickerQuery.trim())"
+            >
+              {{
+                pickerQuery.trim()
+                  ? t('launcher.quickLaunch.picker.goMarketSearchBtn', { query: pickerQuery.trim() })
+                  : t('launcher.quickLaunch.picker.goMarketBtn')
+              }}
+            </button>
           </div>
           <button
             v-for="(cand, cIdx) in filteredPickerItems"
@@ -319,6 +347,7 @@
 import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { RcSquircle } from '@/components/base'
 import { resolveItemGlyph, resolveKeywordGlyph } from '@/utils/brandIcons'
+import { resolveColoredFileTypeIcon } from '@/utils/fileTypeIcon'
 import { canPinItem, isValidImageDataUrl, resolvePinKey } from '@/composables/useCommandSearch'
 import { classifyPinnedItemSection, QUICK_LAUNCH_COLUMNS } from '@/composables/useQuickLaunchSections'
 import { useSectionTileDrag } from '@/composables/useSectionTileDrag'
@@ -352,7 +381,8 @@ const emit = defineEmits([
   'reorder-section',
   'apply-pinned-entries',
   'feedback',
-  'overlay-change'
+  'overlay-change',
+  'open-market'
 ])
 
 const { t } = useAppI18n()
@@ -436,6 +466,55 @@ function usesNativeTileIcon(item) {
     item?.type === 'system-tool' ||
     (item?.type === 'file' && !item?.isDir && /\.(exe|lnk)$/i.test(String(item?.fileName || item?.name || item?.path || '')))
   )
+}
+
+function resolveCustomTileFileIcon(item) {
+  if (!item || item.isApplication || item.type === 'system-tool') return ''
+  const isLocalFile = item.type === 'file' || Boolean(item.isDir) || Boolean(item.path)
+  if (!isLocalFile) return ''
+  return resolveColoredFileTypeIcon(item.path || item.fileName || item.name || item.title || '', Boolean(item.isDir))
+}
+
+function displayWidth(text) {
+  let w = 0
+  for (const ch of text) {
+    w += ch.charCodeAt(0) > 127 ? 2 : 1
+  }
+  return w
+}
+
+function formatLauncherTileName(item, sectionId) {
+  const raw = String(item?.name || item?.title || '').trim()
+  if (!raw || sectionId === 'actions') return raw
+  // 极速动作横卡完整显示；自定义/插件 6 列宽卡仅对超长文件名做中段省略（保留前缀 + 核心末尾/扩展名）
+  if (displayWidth(raw) <= 26) return raw
+  const dot = raw.lastIndexOf('.')
+  const hasExt = dot > 0 && raw.length - dot <= 8
+  const ext = hasExt ? raw.slice(dot) : ''
+  const stem = hasExt ? raw.slice(0, dot) : raw
+  const sepIdx = Math.max(stem.lastIndexOf('_'), stem.lastIndexOf('-'))
+  let tail = ''
+  if (sepIdx > 4 && stem.length - sepIdx <= 8) {
+    tail = stem.slice(sepIdx) + ext
+  } else {
+    tail = stem.slice(-Math.min(5, Math.floor(stem.length / 2))) + ext
+  }
+  const headBudget = Math.max(5, 22 - displayWidth(tail))
+  let head = ''
+  let w = 0
+  for (const ch of stem) {
+    const cw = ch.charCodeAt(0) > 127 ? 2 : 1
+    if (w + cw > headBudget) break
+    head += ch
+    w += cw
+  }
+  if (head.length + tail.length - ext.length >= stem.length) return raw
+  return `${head}…${tail}`
+}
+
+function resolveTileTooltip(item) {
+  const name = String(item?.name || item?.title || '').trim()
+  return item?.available === false ? t('launcher.unavailableSuffix', { name }) : name
 }
 
 function tileIconKey(item, idx) {
@@ -697,6 +776,11 @@ function selectPickerCandidate(cand) {
   closeOverlays()
 }
 
+function handleOpenMarket(keyword) {
+  closeOverlays()
+  emit('open-market', String(keyword || '').trim())
+}
+
 function handlePickerKeydown(event) {
   if (event.key === 'Escape') {
     event.preventDefault()
@@ -952,25 +1036,29 @@ defineExpose({
 }
 
 .launcher-ql-grid {
-  --ql-tile-h: 58px;
+  --ql-tile-h: 70px;
   --ql-grid-pad: 4px;
   display: grid;
-  grid-template-columns: repeat(8, minmax(0, 1fr));
-  grid-auto-rows: var(--ql-tile-h);
-  gap: 6px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-auto-rows: minmax(var(--ql-tile-h), auto);
+  gap: 8px;
   box-sizing: border-box;
   padding: var(--ql-grid-pad);
   margin: calc(var(--ql-grid-pad) * -1);
-  max-height: calc(var(--ql-tile-h) + var(--ql-grid-pad) * 2);
-  overflow: hidden;
   outline: none;
 }
 
+.launcher-ql-section[data-section-id='actions'] .launcher-ql-grid {
+  --ql-tile-h: 48px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .launcher-ql-grid.is-two-rows {
-  max-height: calc(var(--ql-tile-h) * 2 + 6px + var(--ql-grid-pad) * 2);
+  max-height: none;
 }
 
 .launcher-ql-grid.is-scrollable {
+  max-height: 240px;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
@@ -979,14 +1067,15 @@ defineExpose({
 .launcher-ql-tile {
   position: relative;
   height: 100%;
+  min-height: var(--ql-tile-h);
   min-width: 0;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 6px 4px 5px;
+  gap: 6px;
+  padding: 10px 6px 8px;
   border-radius: var(--rc-radius-md);
   border: 1px solid var(--rc-card-border);
   background: var(--rc-surface-subtle);
@@ -1032,8 +1121,8 @@ defineExpose({
 
 .launcher-ql-icon-box {
   position: relative;
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
@@ -1045,8 +1134,8 @@ defineExpose({
 }
 
 .launcher-ql-app-icon {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   flex-shrink: 0;
   object-fit: contain;
 }
@@ -1072,14 +1161,31 @@ defineExpose({
   height: 8px;
 }
 
+.launcher-ql-section[data-section-id='actions'] .launcher-ql-tile {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+}
+
 .launcher-ql-name {
+  width: 100%;
   max-width: 100%;
   font-size: var(--rc-fs-caption);
-  line-height: 14px;
+  line-height: 13.5px;
   color: var(--rc-text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  text-align: center;
+  text-wrap: balance;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.launcher-ql-section[data-section-id='actions'] .launcher-ql-name {
+  text-align: left;
+  font-size: var(--rc-fs-small);
+  line-height: 16px;
 }
 
 .launcher-ql-unavailable-tag {
@@ -1301,6 +1407,30 @@ defineExpose({
   text-align: center;
   font-size: var(--rc-fs-small);
   color: var(--rc-text-faint);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.launcher-ql-picker-market-btn {
+  padding: 6px 14px;
+  border-radius: var(--rc-radius-md);
+  border: 1px solid var(--rc-accent);
+  background: var(--rc-accent-subtle);
+  color: var(--rc-accent-text);
+  font-size: var(--rc-fs-caption);
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: opacity var(--rc-dur-fast) ease;
+}
+
+.launcher-ql-picker-market-btn:hover {
+  opacity: 0.9;
 }
 
 .launcher-ql-picker-row {
