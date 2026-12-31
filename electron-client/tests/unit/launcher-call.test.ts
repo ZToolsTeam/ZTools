@@ -86,15 +86,20 @@ test('悬浮条展开到工作台：可附带目标页面，路由按不可信�
 })
 
 test('悬浮条动态高度：normalizeLauncherHeight 与 handleLauncherCall resize_height 边界校验', async (t) => {
-  await t.test('正常区间、下限 400、上限 min(620, floor(workArea.height * 0.75))', () => {
+  await t.test('正常区间、下限 60（支持紧凑悬浮条与 1~2 栏固定）、上限 min(620, floor(workArea.height * 0.75))', () => {
+    assert.deepEqual(normalizeLauncherHeight(60, 1080), { height: 60, maxHeight: 620 })
+    assert.deepEqual(normalizeLauncherHeight(62, 1080), { height: 62, maxHeight: 620 })
+    assert.deepEqual(normalizeLauncherHeight(205, 1080), { height: 205, maxHeight: 620 })
     assert.deepEqual(normalizeLauncherHeight(473, 1080), { height: 473, maxHeight: 620 })
     assert.deepEqual(normalizeLauncherHeight(473.6, 1080), { height: 474, maxHeight: 620 })
-    assert.deepEqual(normalizeLauncherHeight(120, 1080), { height: 400, maxHeight: 620 })
+    assert.deepEqual(normalizeLauncherHeight(30, 1080), { height: 60, maxHeight: 620 })
     assert.deepEqual(normalizeLauncherHeight(900, 1080), { height: 620, maxHeight: 620 })
     // 矮屏 720px -> 75% = 540px
     assert.deepEqual(normalizeLauncherHeight(601, 720), { height: 540, maxHeight: 540 })
-    // 极矮屏 480px -> max(400, min(620, 360)) = 400
-    assert.deepEqual(normalizeLauncherHeight(500, 480), { height: 400, maxHeight: 400 })
+    // 极矮屏 480px -> 75% = 360px
+    assert.deepEqual(normalizeLauncherHeight(500, 480), { height: 360, maxHeight: 360 })
+    // 极端矮屏 60px -> max(60, min(620, 45)) = 60
+    assert.deepEqual(normalizeLauncherHeight(500, 60), { height: 60, maxHeight: 60 })
   })
 
   await t.test('[破坏性] NaN/Infinity/0/负数/非数字/非对象载荷一律拒绝', () => {

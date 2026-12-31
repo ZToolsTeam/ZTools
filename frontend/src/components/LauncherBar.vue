@@ -5,53 +5,29 @@
     @mousedown="keepSearchFocus"
   >
     <!-- 悬浮搜索条主体：克制的中性面板，橙色只用于标志、选中标记与匹配高亮 -->
-    <div class="launcher-panel" :class="{ 'uses-native-corners': nativeCorners }">
-      <!-- 声明式运行时形态（激活官方扩展或第三方 V2 声明式扩展时直接在悬浮条内打开） -->
-      <template v-if="activeDeclarativePlugin && activeDeclarativePlugin.command">
-        <div class="flex-1 flex flex-col overflow-hidden p-2">
-          <DeclarativeView
-            ref="declarativeViewRef"
-            is-launcher
-            :key="`${activeDeclarativePlugin.pluginId}:${activeDeclarativePlugin.featureCode || ''}`"
-            :rootComponent="activeDeclarativePlugin.command"
-            @exit="exitDeclarative"
-          />
-        </div>
-      </template>
-
-      <!-- 动态加载中或加载异常兜底态 -->
-      <template v-else-if="loadingDeclarative || declarativeLoadError">
-        <div class="launcher-empty flex-1">
-          <template v-if="loadingDeclarative">
-            <p class="launcher-empty-title">{{ t('launcher.loadingDeclarative') }}</p>
-            <p class="launcher-empty-desc">{{ t('launcher.loadingDeclarativeDesc') }}</p>
-          </template>
-          <template v-else>
-            <p class="launcher-empty-title">{{ t('launcher.openFailedTitle') }}</p>
-            <p class="launcher-empty-desc">{{ declarativeLoadError }}</p>
-            <RcButton variant="primary" size="sm" class="launcher-primary-btn" kbd="Escape" @click="exitDeclarative">
-              {{ t('launcher.backToSearch') }}
-            </RcButton>
-          </template>
-        </div>
-      </template>
-
-      <template v-else>
-        <!-- 1. 搜索栏 -->
-        <div class="launcher-head">
+    <div class="launcher-panel" :class="{ 'uses-native-corners': nativeCorners, 'is-compact-bar': isEmptyCompactMode }">
+      <!-- 1. 搜索栏（搜索框前方图标区域为窗口拖拽热区） -->
+      <div class="launcher-head">
+        <div
+          class="launcher-drag-handle"
+          :title="t('launcher.dragHandleTitle')"
+          data-testid="launcher-drag-handle"
+        >
           <BrandMark :size="22" />
-          <label for="launcherQuery" class="sr-only">{{ t('common.search') }}</label>
-          <input
-            id="launcherQuery"
-            ref="inputRef"
-            v-model="query"
-            type="text"
-            :placeholder="t('launcher.placeholder')"
-            class="launcher-input"
-            autocomplete="off"
-            spellcheck="false"
-            @mousedown="resetPinnedFocus"
-          />
+        </div>
+        <label for="launcherQuery" class="sr-only">{{ t('common.search') }}</label>
+        <input
+          id="launcherQuery"
+          ref="inputRef"
+          v-model="query"
+          type="text"
+          :placeholder="t('launcher.placeholder')"
+          class="launcher-input"
+          autocomplete="off"
+          spellcheck="false"
+          @mousedown="resetPinnedFocus"
+        />
+        <div class="launcher-head-actions">
           <button
             v-if="query"
             type="button"
@@ -71,11 +47,14 @@
             {{ t('launcher.workbenchBtn') }}
           </button>
         </div>
+      </div>
+
+      <template v-if="!isEmptyCompactMode">
         <div class="launcher-hairline" aria-hidden="true"></div>
 
-        <!-- 1.5 空输入态：纯净独占三栏快捷启动面板（无底部旧最近使用列表） -->
+        <!-- 1.5 空输入固定模式（可配置显隐三栏）与 2. 搜索结果 / 空输入最近搜索列表 -->
         <LauncherQuickLaunchPanel
-          v-if="isEmptyQuickLaunchMode"
+          v-if="isEmptyPinnedMode"
           ref="quickLaunchPanelRef"
           :sections="quickLaunchSections"
           :focused-nav-index="pinnedFocusIndex"
@@ -90,7 +69,6 @@
           @feedback="handlePanelFeedback"
           @overlay-change="handleQuickLaunchOverlayChange"
         />
-
         <div
           v-else
           ref="listContainerRef"
@@ -128,12 +106,13 @@
           <span v-if="footStatus" class="truncate min-w-0" role="status" :class="footStatus.isError ? 'text-[var(--rc-error)]' : 'text-[var(--rc-accent-text)]'">
             {{ footStatus.text }}
           </span>
-          <span v-else-if="isEmptyQuickLaunchMode" class="truncate min-w-0">
+          <span v-else-if="isEmptyPinnedMode" class="truncate min-w-0">
             {{ displayedPinnedItems.length > 0 ? t('launcher.quickLaunch.footStatusCount', { count: displayedPinnedItems.length }) : t('launcher.quickLaunch.footStatusEmpty') }}
           </span>
           <span v-else-if="isSearching" class="truncate min-w-0" role="status">{{ t('launcher.searchingShort') }}</span>
           <span v-else-if="fileSearchError" class="truncate min-w-0" role="status">{{ fileSearchError }}</span>
           <span v-else-if="fileSearchDegraded" class="truncate min-w-0" role="status">{{ t('launcher.resultsCountDegraded', { count: filteredItems.length }, filteredItems.length) }}</span>
+          <span v-else-if="isEmptyRecentMode" class="truncate min-w-0">{{ t('launcher.recentCount', { count: filteredItems.length }, filteredItems.length) }}</span>
           <span v-else class="truncate min-w-0">{{ t('launcher.resultsCount', { count: filteredItems.length }, filteredItems.length) }}</span>
           <div class="flex items-center gap-3 flex-shrink-0">
             <button
@@ -201,12 +180,16 @@ import { usePluginsStore } from '@/stores/plugins'
 import { switchWindowMode, WINDOW_MODES, windowModeState } from '@/utils/windowMode'
 import { getOfficialPlugin } from '@/utils/officialPlugins'
 import { isBundledPlugin } from '@/utils/bundledPlugins'
-import { isPluginVisible, isDevLocalPlugin, resolveTargetFeatureCode, resolveTargetPluginId } from '@/utils/pluginVisibility'
-import { loadInstalledDeclarativePlugin } from '@/utils/declarativePluginLoader'
+import { isPluginVisible, resolveTargetFeatureCode, resolveTargetPluginId } from '@/utils/pluginVisibility'
 import { executeNoViewCommandOnce, isNoViewCommandRunning } from '@/utils/noViewCommand'
-import { useDeclarativePluginSession } from '@/declarative/composables/useDeclarativePluginSession'
-import { fetchVersions, checkCompat } from '@/composables/useVersionCompat'
 import { ROUTES, routeUtils } from '@/router/routes'
+import {
+  LAUNCHER_EMPTY_MODES,
+  getEnabledQuickLaunchSectionIds,
+  launcherEmptyDisplayState,
+  refreshLauncherEmptyDisplay,
+  resolveEffectiveLauncherEmptyMode
+} from '@/utils/launcherEmptyDisplay'
 import {
   useCommandSearch,
   isDeclarativePluginItem,
@@ -243,8 +226,6 @@ import {
 } from '@/utils/actionKeyBindings'
 import { collectVisualRowsFromDOM, computeVisualNavStep } from '@/composables/useVisualGridNav'
 import ActionPanelModal from '@/declarative/components/ActionPanelModal.vue'
-import DeclarativeView from '@/declarative/DeclarativeView.vue'
-import { requestPopoutWindow } from '@/declarative/popoutHandoff'
 import BrandMark from '@/components/BrandMark.vue'
 import { RcButton } from '@/components/base'
 import SearchResultRow from '@/components/SearchResultRow.vue'
@@ -263,27 +244,21 @@ const pluginsStore = usePluginsStore()
 const nativeCorners = new URLSearchParams(window.location.search).get('nativeCorners') === '1'
 
 const STANDARD_LAUNCHER_HEIGHT = 480
+const COMPACT_LAUNCHER_HEIGHT = nativeCorners ? 60 : 62
 
 const inputRef = ref(null)
 const quickLaunchPanelRef = ref(null)
 const listContainerRef = ref(null)
-const declarativeViewRef = ref(null)
 const activeIndex = ref(0)
 const pinnedFocusIndex = ref(-1)
 const pinnedAnchorX = ref(null)
 const actionPanelVisible = ref(false)
-const activeDeclarativePlugin = ref(null)
-// 悬浮条里原位渲染的已安装声明式插件持有会话归属
-useDeclarativePluginSession(activeDeclarativePlugin, { onInvalidated: exitDeclarative })
-const loadingDeclarative = ref(false)
-const declarativeLoadError = ref('')
 const noViewStatus = ref(null)
 // 已经显示「正在执行」的无界面命令，后开始的排在后面
 const runningNoViewCommands = shallowRef([])
 const itemElements = new Map()
 const rowPointer = createPointerTracker()
 
-let declarativeLoadToken = 0
 let noViewStatusTimer = null
 let reorderTimer = null
 let pendingReorderBaseline = null
@@ -295,7 +270,14 @@ let fileActionPending = false
 let externalPluginPending = false
 let launcherUnmounted = false
 
-const commandSearch = useCommandSearch({ enableFileSearch: true })
+const effectiveEmptyMode = computed(() => resolveEffectiveLauncherEmptyMode(launcherEmptyDisplayState))
+const enabledQuickLaunchSectionIds = computed(() => getEnabledQuickLaunchSectionIds(launcherEmptyDisplayState))
+const deprioritizePinnedInEmptyQuery = computed(() => effectiveEmptyMode.value === LAUNCHER_EMPTY_MODES.PINNED)
+
+const commandSearch = useCommandSearch({
+  enableFileSearch: true,
+  deprioritizePinnedInEmptyQuery
+})
 const {
   query,
   fileResults,
@@ -328,25 +310,29 @@ const {
   targetWindowHeight,
   getSectionForNavIndex,
   getSectionItemKeys
-} = useQuickLaunchSections(pinnedItems, { columns: PINNED_GRID_COLUMNS || 8 })
+} = useQuickLaunchSections(pinnedItems, {
+  columns: PINNED_GRID_COLUMNS || 8,
+  enabledSectionIds: enabledQuickLaunchSectionIds
+})
 
-const isEmptyQuickLaunchMode = computed(() => !query.value.trim())
+const hasSearchQuery = computed(() => Boolean(query.value.trim()))
+const isEmptyPinnedMode = computed(() => !hasSearchQuery.value && effectiveEmptyMode.value === LAUNCHER_EMPTY_MODES.PINNED)
+const isEmptyRecentMode = computed(() => !hasSearchQuery.value && effectiveEmptyMode.value === LAUNCHER_EMPTY_MODES.RECENT)
+const isEmptyCompactMode = computed(() => !hasSearchQuery.value && effectiveEmptyMode.value === LAUNCHER_EMPTY_MODES.NONE)
 
 const displayedPinnedItems = computed(() => {
-  if (!isEmptyQuickLaunchMode.value) return []
+  if (!isEmptyPinnedMode.value) return []
   return flatNavItems.value
 })
 
 const desiredWindowHeight = computed(() => {
-  if (
-    activeDeclarativePlugin.value ||
-    loadingDeclarative.value ||
-    declarativeLoadError.value ||
-    !isEmptyQuickLaunchMode.value
-  ) {
-    return STANDARD_LAUNCHER_HEIGHT
+  if (isEmptyCompactMode.value) {
+    return COMPACT_LAUNCHER_HEIGHT
   }
-  return targetWindowHeight.value
+  if (isEmptyPinnedMode.value) {
+    return targetWindowHeight.value
+  }
+  return STANDARD_LAUNCHER_HEIGHT
 })
 
 function reportLauncherWindowHeight(height, force = false) {
@@ -511,7 +497,8 @@ const displayHighlightParts = computed(() =>
 )
 
 const currentFocusedItem = computed(() => {
-  if (isEmptyQuickLaunchMode.value) {
+  if (isEmptyCompactMode.value) return null
+  if (isEmptyPinnedMode.value) {
     if (pinnedFocusIndex.value >= 0 && displayedPinnedItems.value[pinnedFocusIndex.value]) {
       return displayedPinnedItems.value[pinnedFocusIndex.value]
     }
@@ -1064,9 +1051,10 @@ function focusSearchInputFromPinned() {
   inputRef.value?.focus?.()
 }
 
-/** 点按钮、行或空白处时焦点留在搜索框：点完「清空」「固定」等可以接着打字 */
+/** 点按钮、行或空白处时焦点留在搜索框：点完「清空」「固定」等可以接着打字；拖拽热区放行原生窗口拖动 */
 function keepSearchFocus(e) {
   if (isLauncherNavBlocked() || isInputElement(e.target)) return
+  if (e.target?.closest?.('.launcher-drag-handle')) return
   e.preventDefault()
 }
 
@@ -1131,6 +1119,14 @@ watch(() => visibleItems.value.length, (length) => {
   if (activeIndex.value >= length) activeIndex.value = Math.max(0, length - 1)
 })
 
+watch(effectiveEmptyMode, () => {
+  actionPanelVisible.value = false
+  if (pinnedFocusIndex.value >= 0) {
+    focusSearchInputFromPinned()
+  }
+  activeIndex.value = 0
+})
+
 function clearQuery() {
   resetPinnedFocus()
   resetPinnedScroll()
@@ -1139,38 +1135,17 @@ function clearQuery() {
   nextTick(resetPinnedScroll)
 }
 
-/** 用快捷键关掉正在运行的插件前调用：表单里有没保存的输入会先问，同意放弃才执行 leave */
-async function leaveRunningPlugin(leave) {
-  const running = activeDeclarativePlugin.value
-  const allowed = await (declarativeViewRef.value?.confirmLeave?.() ?? true)
-  if (allowed && running && activeDeclarativePlugin.value === running) leave(running)
-}
-
-function exitDeclarative() {
-  declarativeLoadToken++
-  loadingDeclarative.value = false
-  declarativeLoadError.value = ''
-  activeDeclarativePlugin.value = null
-  resetPinnedFocus()
-  nextTick(() => {
-    inputRef.value?.focus()
-  })
-}
-
 function isLauncherNavBlocked() {
   return Boolean(
     actionPanelVisible.value ||
     quickLaunchPanelRef.value?.hasOpenOverlay ||
-    quickLaunchPanelRef.value?.isDragging ||
-    activeDeclarativePlugin.value ||
-    loadingDeclarative.value ||
-    declarativeLoadError.value
+    quickLaunchPanelRef.value?.isDragging
   )
 }
 
 function handleLauncherArrowDown() {
-  if (isLauncherNavBlocked()) return false
-  if (isEmptyQuickLaunchMode.value) {
+  if (isLauncherNavBlocked() || isEmptyCompactMode.value) return false
+  if (isEmptyPinnedMode.value) {
     if (displayedPinnedItems.value.length === 0) return false
     if (pinnedFocusIndex.value < 0) {
       const rows = getPinnedVisualRows()
@@ -1211,8 +1186,8 @@ function handleLauncherArrowDown() {
 }
 
 function handleLauncherArrowUp() {
-  if (isLauncherNavBlocked()) return false
-  if (isEmptyQuickLaunchMode.value) {
+  if (isLauncherNavBlocked() || isEmptyCompactMode.value) return false
+  if (isEmptyPinnedMode.value) {
     if (pinnedFocusIndex.value < 0) return false
     const rows = getPinnedVisualRows()
     if (rows.length === 0) {
@@ -1245,7 +1220,7 @@ function handleLauncherArrowUp() {
 }
 
 function handleLauncherHorizontalKey(key) {
-  if (isLauncherNavBlocked()) return false
+  if (isLauncherNavBlocked() || isEmptyCompactMode.value) return false
   if (pinnedFocusIndex.value < 0) return false
   const rows = getPinnedVisualRows()
   if (rows.length === 0) return false
@@ -1263,8 +1238,8 @@ function handleLauncherHorizontalKey(key) {
 }
 
 function handleLauncherHomeEnd(key) {
-  if (isLauncherNavBlocked()) return false
-  if (isEmptyQuickLaunchMode.value) {
+  if (isLauncherNavBlocked() || isEmptyCompactMode.value) return false
+  if (isEmptyPinnedMode.value) {
     if (displayedPinnedItems.value.length === 0) return false
     const rows = getPinnedVisualRows()
     if (rows.length === 0) return false
@@ -1298,8 +1273,8 @@ function handleLauncherHomeEnd(key) {
 }
 
 function handleLauncherPageStep(delta) {
-  if (isLauncherNavBlocked()) return false
-  if (isEmptyQuickLaunchMode.value) {
+  if (isLauncherNavBlocked() || isEmptyCompactMode.value) return false
+  if (isEmptyPinnedMode.value) {
     if (pinnedFocusIndex.value < 0 || displayedPinnedItems.value.length === 0) return false
     const nextIdx = delta < 0 ? 0 : displayedPinnedItems.value.length - 1
     pinnedFocusIndex.value = nextIdx
@@ -1464,8 +1439,7 @@ function isLauncherNativeEditCombo(e) {
 
 /** 悬浮条非编辑态直达当前聚焦条目的动作快捷键（如 Ctrl+Shift+C、Ctrl+C、Ctrl+O 等） */
 function handleLauncherActionShortcut(e) {
-  if (actionPanelVisible.value) return false
-  if (activeDeclarativePlugin.value || loadingDeclarative.value || declarativeLoadError.value) return false
+  if (actionPanelVisible.value || isEmptyCompactMode.value) return false
   if (!(e.ctrlKey || e.metaKey || e.altKey)) {
     if (isInputElement(e.target)) return false
     const keyName = normalizeEventShortcutKey(e)
@@ -1480,17 +1454,11 @@ function handleLauncherActionShortcut(e) {
   return true
 }
 
-// 宿主保留热键：高于 DECLARATIVE 作用域，保证悬浮条内嵌运行插件时弹出独立窗口快捷键始终优先
+// 宿主保留热键：支持在悬浮条直接以独立常驻窗口打开聚焦的声明式插件
 useKeymap(KEYMAP_SCOPES.HOST_RESERVED, {
   onKeyDown: (_event, { combo }) => {
     if (!matchesShellShortcut(combo, 'POPOUT_WINDOW')) return false
     if (actionPanelVisible.value) return false
-    if (activeDeclarativePlugin.value) {
-      void leaveRunningPlugin((running) =>
-        popoutDeclarativePlugin(running.pluginId, running.featureCode || '', collectDeclarativeQuery(running))
-      )
-      return true
-    }
     const cur = currentFocusedItem.value
     if (cur && cur.pluginId && isDeclarativeTarget(cur.pluginId, cur) && cur.mode !== 'no-view') {
       popoutDeclarativePlugin(cur.pluginId, cur.featureCode || '')
@@ -1504,8 +1472,7 @@ useKeymap(KEYMAP_SCOPES.HOST_RESERVED, {
 useKeymap(KEYMAP_SCOPES.ACTION_PANEL, {
   onKeyDown: (_event, { combo }) => {
     if (matchesShellShortcut(combo, 'OPEN_SETTINGS')) {
-      if (activeDeclarativePlugin.value) void leaveRunningPlugin(() => expandToDashboard(ROUTES.ADVANCED_SETTINGS))
-      else expandToDashboard(ROUTES.ADVANCED_SETTINGS)
+      expandToDashboard(ROUTES.ADVANCED_SETTINGS)
       return true
     }
     return false
@@ -1553,7 +1520,6 @@ useKeymap(KEYMAP_SCOPES.PAGE, {
   'Enter': (event) => {
     if (event?.target?.closest?.('button')) return false
     if (actionPanelVisible.value) return false
-    if (activeDeclarativePlugin.value || loadingDeclarative.value || declarativeLoadError.value) return false
     if (currentFocusedItem.value) {
       executeItem(currentFocusedItem.value)
       return true
@@ -1566,7 +1532,6 @@ useKeymap(KEYMAP_SCOPES.PAGE, {
   },
   'Ctrl+Enter': () => {
     if (actionPanelVisible.value) return false
-    if (activeDeclarativePlugin.value || loadingDeclarative.value || declarativeLoadError.value) return false
     const cur = currentFocusedItem.value
     if (!cur) return false
     if (cur.available === false) {
@@ -1590,7 +1555,6 @@ useKeymap(KEYMAP_SCOPES.PAGE, {
   },
   'Ctrl+P': () => {
     if (actionPanelVisible.value) return false
-    if (activeDeclarativePlugin.value || loadingDeclarative.value || declarativeLoadError.value) return false
     const cur = currentFocusedItem.value
     if (canPinItem(cur)) {
       handleTogglePin(cur)
@@ -1603,7 +1567,6 @@ useKeymap(KEYMAP_SCOPES.PAGE, {
   'Escape': handleLauncherEscape,
   onKeyDown: (_event, { combo }) => {
     if (matchesShellShortcut(combo, 'ACTION_PANEL')) {
-      if (activeDeclarativePlugin.value || loadingDeclarative.value || declarativeLoadError.value) return false
       return toggleActionPanel()
     }
     return false
@@ -1868,68 +1831,27 @@ async function launchPlugin(pluginId, options = {}) {
 
   const featureCode = resolveTargetFeatureCode(rawPluginId, options.featureCode)
   if (!isPluginVisible(pid)) {
-    declarativeLoadError.value = t('launcher.pluginNotPublic')
-    return { success: false, error: declarativeLoadError.value }
+    const errText = t('launcher.pluginNotPublic')
+    showNoViewFeedback(errText, true)
+    return { success: false, error: errText }
   }
   // 别名跳转、历史记录可能指向当前系统不支持的插件（例如只声明了 Windows 的内置插件）
   if (!isPluginSupportedOnCurrentPlatform(pid)) {
-    declarativeLoadError.value = t('launcher.pluginUnsupportedPlatform')
-    return { success: false, error: declarativeLoadError.value }
+    const errText = t('launcher.pluginUnsupportedPlatform')
+    showNoViewFeedback(errText, true)
+    return { success: false, error: errText }
   }
-  const official = getOfficialPlugin(pid)
-  if (official) {
-    // 官方标杆应用：直接在 Launcher 内秒开以声明式模式运行
-    declarativeLoadToken++
-    loadingDeclarative.value = false
-    declarativeLoadError.value = ''
-    activeDeclarativePlugin.value = featureCode ? { ...official, featureCode } : official
-    track('plugin_open', official.pluginId || pid, { source: 'launcher', plugin_type: 'declarative' })
-    clearQuery()
+
+  // 声明式扩展（官方内置或第三方已安装 V2）：统一复用可调整大小的工作台主窗口打开，不再塞进不可缩放的悬浮条窗口
+  if (getOfficialPlugin(pid) || options.isDeclarative || isDeclarativeTarget(pid)) {
     pluginsStore.markRecent?.(pid)?.catch?.(() => {})
-    return { success: true }
-  }
-
-  // 第三方已安装 V2 声明式插件：直接在悬浮条内通过安全沙箱加载并原位渲染
-  if (options.isDeclarative || isDeclarativeTarget(pid)) {
-    const token = ++declarativeLoadToken
-    activeDeclarativePlugin.value = null
-    declarativeLoadError.value = ''
-    loadingDeclarative.value = true
-
-    try {
-      const loaded = await loadInstalledDeclarativePlugin(pid, { featureCode })
-      if (token !== declarativeLoadToken) return { success: false, cancelled: true }
-      const loadedMeta = loaded.manifest || loaded
-      if (!isPluginSupportedOnCurrentPlatform(loadedMeta)) {
-        activeDeclarativePlugin.value = null
-        declarativeLoadError.value = t('launcher.pluginUnsupportedPlatform')
-        return { success: false, error: declarativeLoadError.value }
-      }
-      if (!isBundledPlugin(pid) || isDevLocalPlugin(pid)) {
-        const ver = await fetchVersions()
-        if (token !== declarativeLoadToken) return { success: false, cancelled: true }
-        const compat = checkCompat(loadedMeta, ver.appVersion, ver.webVersion)
-        if (!compat.compatible) {
-          activeDeclarativePlugin.value = null
-          declarativeLoadError.value = compat.reason || t('pluginsStore.versionIncompatible')
-          return { success: false, code: 'VERSION_INCOMPATIBLE', error: declarativeLoadError.value }
-        }
-      }
-      activeDeclarativePlugin.value = loaded
-      track('plugin_open', loaded.pluginId || pid, { source: 'launcher', plugin_type: 'declarative' })
-      clearQuery()
-      pluginsStore.markRecent?.(pid)?.catch?.(() => {})
-      return { success: true }
-    } catch (err) {
-      if (token !== declarativeLoadToken) return { success: false, cancelled: true }
-      declarativeLoadError.value = resolveErrorMessage(err, 'launcher.loadDeclarativeFailed')
-      return { success: false, error: declarativeLoadError.value }
-    } finally {
-      if (token === declarativeLoadToken) {
-        loadingDeclarative.value = false
-      }
+    clearQuery()
+    const targetQuery = {
+      ...(featureCode ? { feature: featureCode } : {}),
+      source: 'launcher'
     }
-    return
+    expandToDashboard(routeUtils.toDeclarative(pid, targetQuery))
+    return { success: true }
   }
 
   if (externalPluginPending) return { success: false, busy: true }
@@ -1958,12 +1880,6 @@ function searchInMarket() {
 }
 
 function handleLauncherEscape() {
-  // 0. 声明式加载/异常或运行态保持既有逻辑
-  if (loadingDeclarative.value || declarativeLoadError.value) {
-    exitDeclarative()
-    return true
-  }
-  if (activeDeclarativePlugin.value) return false
   // 1. 正在拖拽磁贴 → 取消本次拖拽并还原
   if (quickLaunchPanelRef.value?.isDragging) {
     quickLaunchPanelRef.value.cancelDrag()
@@ -1984,7 +1900,7 @@ function handleLauncherEscape() {
     focusSearchInputFromPinned()
     return true
   }
-  // 4. 搜索框存在输入内容 → 清空输入并恢复三栏
+  // 4. 搜索框存在输入内容 → 清空输入并恢复空态
   if (query.value) {
     clearQuery()
     return true
@@ -2001,38 +1917,11 @@ function toggleActionPanel() {
   return true
 }
 
-function collectDeclarativeQuery(pluginObj) {
-  const snap = declarativeViewRef.value?.getViewStateSnapshot?.() || {}
-  const qObj = {}
-  if (snap.searchText) qObj.q = String(snap.searchText)
-  if (snap.segmentedValue) qObj.seg = String(snap.segmentedValue)
-  if (snap.dropdownValue) qObj.drop = String(snap.dropdownValue)
-  if (snap.selectedId) qObj.sel = String(snap.selectedId)
-  if (pluginObj?.featureCode) qObj.feature = String(pluginObj.featureCode)
-  return qObj
-}
-
-async function popoutDeclarativePlugin(pluginId, featureCode = '', snapshotQuery = null) {
+async function popoutDeclarativePlugin(pluginId, featureCode = '') {
   const pid = String(pluginId || '').trim()
   if (!pid) return
 
-  const qObj = snapshotQuery
-    ? { ...snapshotQuery }
-    : featureCode
-      ? { feature: String(featureCode) }
-      : {}
-
-  // 正在悬浮条里运行的插件：一并交接 usePopoutState（必须在 hideLauncher 卸载插件之前读取），并携带 handoff 避免独立窗口重复上报 plugin_open
-  if (snapshotQuery) {
-    const collected = declarativeViewRef.value?.getPopoutState?.() || null
-    hideLauncher()
-    const result = await requestPopoutWindow({ pluginId: pid, query: qObj, collected })
-    if (result.outcome === 'opened') return
-    // 建窗失败：回退到工作台打开
-    expandToDashboard(routeUtils.toPopout(pid, result.query || qObj))
-    return
-  }
-
+  const qObj = featureCode ? { feature: String(featureCode) } : {}
   const searchParams = new URLSearchParams(qObj).toString()
   const hashRoute = `#/popout/${encodeURIComponent(pid)}${searchParams ? `?${searchParams}` : ''}`
   const popoutUrl = `ztools://web/index.html${hashRoute}`
@@ -2054,15 +1943,8 @@ async function popoutDeclarativePlugin(pluginId, featureCode = '', snapshotQuery
 
 // 悬浮条与工作台是两个窗口：目标页面要交给主窗口去跳转，不能在悬浮条自己的路由里 push
 function expandToDashboard(target) {
-  declarativeLoadToken++
   actionPanelVisible.value = false
-  loadingDeclarative.value = false
-  declarativeLoadError.value = ''
-  const currentDeclarative = activeDeclarativePlugin.value
-  const snapQuery = currentDeclarative ? collectDeclarativeQuery(currentDeclarative) : {}
-  activeDeclarativePlugin.value = null
-  const location = target || (currentDeclarative ? routeUtils.toDeclarative(currentDeclarative.pluginId, snapQuery) : null)
-  const route = location ? router.resolve(location).fullPath : undefined
+  const route = target ? router.resolve(target).fullPath : undefined
   if (window.__ztoolsLauncher?.expandToDashboard) {
     const request = route ? window.__ztoolsLauncher.expandToDashboard(route) : window.__ztoolsLauncher.expandToDashboard()
     Promise.resolve(request).catch((err) => console.warn("[LauncherBar] 异步操作失败:", err))
@@ -2079,10 +1961,7 @@ function openPluginMarketFromLauncher(keyword) {
 }
 
 function hideLauncher() {
-  declarativeLoadToken++
-  loadingDeclarative.value = false
-  declarativeLoadError.value = ''
-  activeDeclarativePlugin.value = null
+  actionPanelVisible.value = false
   if (window.__ztoolsLauncher?.hide) {
     window.__ztoolsLauncher.hide().catch((err) => console.warn("[LauncherBar] 异步操作失败:", err))
   } else if (window.ztools?.window?.hide) {
@@ -2098,12 +1977,11 @@ function handleWindowFocus() {
   quickLaunchPanelRef.value?.closeOverlays?.()
   resetPinnedFocus()
   resetPinnedScroll()
+  void refreshLauncherEmptyDisplay()
   void refreshPanelData()
   reportLauncherWindowHeight(desiredWindowHeight.value, true)
-  if (!activeDeclarativePlugin.value && !loadingDeclarative.value && !declarativeLoadError.value) {
-    inputRef.value?.focus()
-    inputRef.value?.select?.()
-  }
+  inputRef.value?.focus()
+  inputRef.value?.select?.()
 }
 
 onMounted(async () => {
@@ -2114,6 +1992,8 @@ onMounted(async () => {
     window.addEventListener('focus', handleWindowFocus)
   }
 
+  void refreshLauncherEmptyDisplay()
+
   if (windowModeState.launcherInitialQuery) {
     query.value = windowModeState.launcherInitialQuery
   }
@@ -2121,14 +2001,11 @@ onMounted(async () => {
   inputRef.value?.focus()
   await pluginsStore.init()
   await nextTick()
-  if (!activeDeclarativePlugin.value && !loadingDeclarative.value && !declarativeLoadError.value) {
-    inputRef.value?.focus()
-  }
+  inputRef.value?.focus()
 })
 
 onBeforeUnmount(() => {
   launcherUnmounted = true
-  declarativeLoadToken++
   reorderGeneration++
   if (noViewStatusTimer) {
     clearTimeout(noViewStatusTimer)
@@ -2184,8 +2061,26 @@ watch(
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 14px;
+  padding: 0 14px 0 0;
+}
+
+.launcher-drag-handle {
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
   padding: 0 14px 0 20px;
+  -webkit-app-region: drag;
+  cursor: grab;
+  user-select: none;
+}
+
+.launcher-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: 10px;
+  flex-shrink: 0;
 }
 
 .launcher-input {

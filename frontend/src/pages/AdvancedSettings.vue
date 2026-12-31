@@ -73,6 +73,13 @@ import {
   saveShellShortcut
 } from '@/utils/shellShortcuts'
 import { LOCALE_OPTIONS } from '@/utils/locale'
+import {
+  LAUNCHER_EMPTY_MODES,
+  LAUNCHER_EMPTY_SECTION_IDS,
+  launcherEmptyDisplayState,
+  refreshLauncherEmptyDisplay,
+  saveLauncherEmptyDisplay
+} from '@/utils/launcherEmptyDisplay'
 import { useLocaleStore } from '@/stores/locale'
 import { useAppI18n } from '@/i18n'
 
@@ -266,9 +273,10 @@ const refreshAutostartStatus = async () => {
   } catch { autostartStatus.value = '' }
 }
 
-// 设置页 5 个主 Tab 及其查询参数别名映射（唯一信源）
+// 设置页 6 个主 Tab 及其查询参数别名映射（唯一信源）
 const settingsTabOptions = computed(() => [
   { value: 'general', label: t('settings.tabs.general') },
+  { value: 'launcher', label: t('settings.tabs.launcher') },
   { value: 'shortcuts', label: t('settings.tabs.shortcuts') },
   { value: 'bundled', label: t('settings.tabs.bundled') },
   { value: 'privacy', label: t('settings.tabs.privacy') },
@@ -278,6 +286,7 @@ const settingsTabOptions = computed(() => [
 const SETTINGS_TAB_ALIASES = Object.freeze({
   general: 'general',
   appearance: 'general',
+  launcher: 'launcher',
   shortcuts: 'shortcuts',
   hotkey: 'shortcuts',
   hotkeys: 'shortcuts',
@@ -351,6 +360,58 @@ const effectiveShellPlatform = computed(() =>
 const hasShellShortcutChanges = computed(() => hasCustomizedShellShortcuts())
 const mouseWakeSaving = ref(false)
 const fullscreenDndSaving = ref(false)
+const launcherDisplaySaving = ref(false)
+
+const launcherEmptyModeOptions = computed(() => [
+  { value: LAUNCHER_EMPTY_MODES.PINNED, label: t('settings.launcher.emptyDisplay.modes.pinned') },
+  { value: LAUNCHER_EMPTY_MODES.RECENT, label: t('settings.launcher.emptyDisplay.modes.recent') },
+  { value: LAUNCHER_EMPTY_MODES.NONE, label: t('settings.launcher.emptyDisplay.modes.none') }
+])
+
+const launcherPinnedSectionItems = computed(() =>
+  LAUNCHER_EMPTY_SECTION_IDS.map((id) => ({
+    id,
+    label: t(`settings.launcher.emptyDisplay.sections.${id}`),
+    desc: t(`settings.launcher.emptyDisplay.sections.${id}Desc`),
+    checked: Boolean(launcherEmptyDisplayState.sections[id])
+  }))
+)
+
+const isAllLauncherPinnedSectionsOff = computed(
+  () =>
+    launcherEmptyDisplayState.mode === LAUNCHER_EMPTY_MODES.PINNED &&
+    LAUNCHER_EMPTY_SECTION_IDS.every((id) => !launcherEmptyDisplayState.sections[id])
+)
+
+const onLauncherEmptyModeChange = async (nextMode) => {
+  if (launcherDisplaySaving.value || launcherEmptyDisplayState.mode === nextMode) return
+  launcherDisplaySaving.value = true
+  try {
+    await saveLauncherEmptyDisplay({ mode: nextMode })
+    success(t('settings.launcher.emptyDisplay.saved'))
+    track('settings_change', '', { type: 'launcher_empty_mode', value: nextMode })
+  } catch (err) {
+    error(t('settings.launcher.emptyDisplay.saveFailed', { reason: resolveErrorMessage(err, 'common.unknownError') }))
+  } finally {
+    launcherDisplaySaving.value = false
+  }
+}
+
+const onLauncherPinnedSectionToggle = async (sectionId, checked) => {
+  if (launcherDisplaySaving.value) return
+  launcherDisplaySaving.value = true
+  try {
+    await saveLauncherEmptyDisplay({
+      sections: { [sectionId]: Boolean(checked) }
+    })
+    success(t('settings.launcher.emptyDisplay.saved'))
+    track('settings_change', '', { type: 'launcher_pinned_section', section: sectionId, enabled: Boolean(checked) })
+  } catch (err) {
+    error(t('settings.launcher.emptyDisplay.saveFailed', { reason: resolveErrorMessage(err, 'common.unknownError') }))
+  } finally {
+    launcherDisplaySaving.value = false
+  }
+}
 
 // 读取登录项状态；失败时界面显示错误与「重试」，不用重新打开设置
 const loadAutostart = async () => {
@@ -459,6 +520,7 @@ const loadSettings = async () => {
           await loadTriggerWakePreferences(sharedTriggers)
         }
       })(),
+      refreshLauncherEmptyDisplay(),
       refreshShellShortcuts()
     ])
     if (!isUnmounted) {
@@ -1448,7 +1510,72 @@ onBeforeUnmount(() => {
           </div>
         </template>
 
-        <!-- Tab 2: 快捷键 -->
+        <!-- Tab 2: 悬浮条 -->
+        <template v-else-if="activeTab === 'launcher'">
+          <!-- 悬浮条设置卡片 -->
+          <div class="settings-card wide-card" data-testid="launcher-display-settings-card">
+            <div class="card-header">
+              <h2 class="card-title">{{ t('settings.launcher.title') }}</h2>
+            </div>
+
+            <div class="settings-list">
+              <!-- 无搜索词时展示模式 -->
+              <div class="setting-item" data-testid="launcher-empty-mode-row">
+                <div class="setting-info">
+                  <div class="setting-text">
+                    <span class="setting-label">{{ t('settings.launcher.emptyDisplay.label') }}</span>
+                    <span class="setting-desc">{{ t('settings.launcher.emptyDisplay.desc') }}</span>
+                    <span
+                      v-if="isAllLauncherPinnedSectionsOff"
+                      class="setting-desc setting-warn"
+                      data-testid="launcher-all-sections-off-hint"
+                    >
+                      {{ t('settings.launcher.emptyDisplay.allSectionsOffHint') }}
+                    </span>
+                  </div>
+                </div>
+                <div class="setting-control">
+                  <RcSegmented
+                    variant="marker"
+                    :aria-label="t('settings.launcher.emptyDisplay.ariaLabel')"
+                    :model-value="launcherEmptyDisplayState.mode"
+                    :options="launcherEmptyModeOptions"
+                    :disabled="launcherDisplaySaving"
+                    data-testid="launcher-empty-mode-segmented"
+                    @change="onLauncherEmptyModeChange"
+                  />
+                </div>
+              </div>
+
+              <!-- 固定模式三块区域独立开关 -->
+              <template v-if="launcherEmptyDisplayState.mode === LAUNCHER_EMPTY_MODES.PINNED">
+                <div
+                  v-for="section in launcherPinnedSectionItems"
+                  :key="section.id"
+                  class="setting-item launcher-section-subitem animate-in"
+                  :data-testid="`launcher-pinned-section-row-${section.id}`"
+                >
+                  <div class="setting-info">
+                    <div class="setting-text">
+                      <span class="setting-label">{{ section.label }}</span>
+                      <span class="setting-desc">{{ section.desc }}</span>
+                    </div>
+                  </div>
+                  <a-switch
+                    v-switch-keyboard
+                    size="small"
+                    :checked="section.checked"
+                    :loading="launcherDisplaySaving"
+                    :data-testid="`launcher-pinned-section-switch-${section.id}`"
+                    @change="(val) => onLauncherPinnedSectionToggle(section.id, val)"
+                  />
+                </div>
+              </template>
+            </div>
+          </div>
+        </template>
+
+        <!-- Tab 3: 快捷键 -->
         <template v-else-if="activeTab === 'shortcuts'">
           <!-- 快捷键设置卡片 -->
           <div class="settings-card wide-card">
@@ -1683,20 +1810,20 @@ onBeforeUnmount(() => {
           </div>
         </template>
 
-        <!-- Tab 3: 内置插件 -->
+        <!-- Tab 4: 内置插件 -->
         <BundledPluginsSettings
           v-else-if="activeTab === 'bundled'"
           ref="bundledPluginsSettingsRef"
           class="wide-card"
         />
 
-        <!-- Tab 4: 隐私与权限 -->
+        <!-- Tab 5: 隐私与权限 -->
         <ScreenPermissionPanel
           v-else-if="activeTab === 'privacy'"
           class="wide-card"
         />
 
-        <!-- Tab 5: 工具与存储 -->
+        <!-- Tab 6: 工具与存储 -->
         <CommonLibsSettings
           v-else-if="activeTab === 'storage'"
           class="wide-card"
@@ -1785,6 +1912,10 @@ onBeforeUnmount(() => {
 .setting-warn {
   color: var(--rc-warning);
   margin-top: 2px;
+}
+
+.launcher-section-subitem {
+  padding-left: 14px;
 }
 
 .setting-meta-icon {

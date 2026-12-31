@@ -2,6 +2,11 @@
   <div
     ref="panelRootRef"
     class="launcher-ql-root custom-scrollbar"
+    :class="{
+      'is-single-roomy': sections.length === 1,
+      'is-two-rows': sections.length === 1 && sections[0]?.rows === 2,
+      'is-has-overlay': Boolean(pickerSectionId || customMenuOpen)
+    }"
     :aria-label="t('launcher.quickLaunch.panelAria')"
     tabindex="-1"
   >
@@ -697,10 +702,18 @@ function openCustomAddMenu(event) {
     const btnRect = target.getBoundingClientRect()
     const rootRect = root.getBoundingClientRect()
     const menuWidth = 172
-    const rawLeft = btnRect.left - rootRect.left
-    const maxLeft = Math.max(8, rootRect.width - menuWidth - 12)
+    const menuHeight = 84
+    const spaceRight = rootRect.right - 8 - btnRect.right
+    const openRight = spaceRight >= menuWidth + 6
+    const rawLeft = openRight
+      ? (btnRect.right - rootRect.left + 6)
+      : (btnRect.left - rootRect.left - menuWidth - 6)
+    const maxLeft = Math.max(8, rootRect.width - menuWidth - 8)
+    const minTop = root.scrollTop + 6
+    const maxTop = Math.max(minTop, root.scrollTop + rootRect.height - menuHeight - 6)
+    const idealTop = (btnRect.top - rootRect.top + root.scrollTop) + (btnRect.height - menuHeight) / 2
     customMenuPos.value = {
-      top: Math.max(8, btnRect.bottom - rootRect.top + 4 + root.scrollTop),
+      top: Math.max(minTop, Math.min(idealTop, maxTop)),
       left: Math.min(Math.max(8, rawLeft), maxLeft)
     }
   } else {
@@ -880,6 +893,45 @@ defineExpose({
   outline: none;
   display: flex;
   flex-direction: column;
+}
+
+.launcher-ql-root.is-has-overlay {
+  overflow-y: hidden;
+}
+
+.launcher-ql-root.is-single-roomy .launcher-ql-section {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.launcher-ql-root.is-single-roomy .launcher-ql-header {
+  height: auto;
+  margin-top: 2px;
+  margin-bottom: 0;
+}
+
+.launcher-ql-root.is-single-roomy .launcher-ql-title {
+  font-size: 15px;
+  font-weight: 400;
+  color: var(--rc-text-secondary);
+}
+
+.launcher-ql-root.is-single-roomy .launcher-ql-grid,
+.launcher-ql-root.is-single-roomy .launcher-ql-empty {
+  margin: auto 0;
+}
+
+.launcher-ql-root.is-single-roomy .launcher-ql-tile {
+  height: 92px;
+}
+
+.launcher-ql-root.is-single-roomy .launcher-ql-section[data-section-id='actions'] .launcher-ql-tile {
+  height: 78px;
+}
+
+.launcher-ql-root.is-single-roomy.is-two-rows .launcher-ql-tile {
+  height: 80px;
 }
 
 .launcher-ql-section {
@@ -1310,10 +1362,13 @@ defineExpose({
   color: var(--rc-accent-text);
 }
 
-/* 栏 2 / 栏 3 轻量快捷选择浮层 */
+/* 栏 2 / 栏 3 轻量快捷选择浮层：fixed 锚定在搜索栏与底栏之间，不随背景列表滚动错位 */
 .launcher-ql-picker-backdrop {
-  position: absolute;
-  inset: 0;
+  position: fixed;
+  top: 61px;
+  right: 1px;
+  bottom: 42px;
+  left: 1px;
   z-index: 45;
   display: flex;
   align-items: center;
@@ -1394,7 +1449,6 @@ defineExpose({
 .launcher-ql-picker-list {
   flex: 1;
   min-height: 0;
-  max-height: 220px;
   overflow-y: auto;
   padding: 6px;
   display: flex;

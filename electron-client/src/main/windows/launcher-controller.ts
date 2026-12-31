@@ -32,7 +32,7 @@ import { t } from '../i18n/index.js'
 
 export const LAUNCHER_CALL_CHANNEL = 'ztools:launcher_call' as const
 const LAUNCHER_SIZE = { width: 750, height: 480 }
-const LAUNCHER_MIN_HEIGHT = 400
+const LAUNCHER_MIN_HEIGHT = 60
 const LAUNCHER_MAX_HEIGHT = 620
 const MAX_DROP_PATHS = 50
 const MAX_DROP_PATH_LENGTH = 32_768
@@ -147,7 +147,8 @@ export function normalizeDashboardRoute(value: unknown): string | null {
 }
 
 /**
- * 校验并钳制悬浮条动态高度至 [400, min(620, floor(workAreaHeight * 0.75))]，拦截 NaN/Infinity/非正数。
+ * 校验并钳制悬浮条动态高度至 [60, min(620, floor(workAreaHeight * 0.75))]，拦截 NaN/Infinity/非正数。
+ * 60px 下限用于支持“仅显示悬浮条”紧凑形态及 1~2 栏固定面板自适应高度。
  */
 export function normalizeLauncherHeight(
   rawHeight: unknown,
@@ -645,6 +646,7 @@ export class LauncherController {
       alwaysOnTop: true,
       skipTaskbar: true,
       resizable: false,
+      maximizable: false,
       show: false,
       // panel 自带跨桌面与全屏辅助窗口行为；自身不能成为全屏主窗口。
       // 不再调用 setVisibleOnAllWorkspaces：它会改变整个应用的激活策略。

@@ -21,12 +21,12 @@
           v-if="!effectiveIsPopout"
           type="button"
           class="declarative-header-back-btn flex items-center gap-1.5 px-2 py-1 -ml-1 rounded-lg text-xs font-medium text-[var(--rc-text-secondary)] hover:text-[var(--rc-text-primary)] hover:bg-[var(--rc-surface-hover)] transition-colors cursor-pointer flex-shrink-0 whitespace-nowrap"
-          :title="t('declarative.footer.backToWorkspaceTitle')"
+          :title="isFromLauncher ? t('declarative.footer.backToLauncherTitle') : t('declarative.footer.backToWorkspaceTitle')"
           data-decl-header-back
           @click="goBack"
         >
           <ArrowLeftIcon class="w-3.5 h-3.5 flex-shrink-0" aria-hidden="true" />
-          <span>{{ t('declarative.footer.backToWorkspace') }}</span>
+          <span>{{ isFromLauncher ? t('declarative.footer.backToLauncher') : t('declarative.footer.backToWorkspace') }}</span>
         </button>
         <span
           v-if="!effectiveIsPopout && headerPluginMeta"
@@ -98,6 +98,7 @@
           :rootComponent="plugin.command"
           :hideRootTitle="true"
           :isPopout="effectiveIsPopout"
+          :isLauncher="isFromLauncher"
           :initialSnapshot="initialSnapshot"
           :initialPopoutState="handoffSeed"
           :hostTitleBar="true"
@@ -143,7 +144,7 @@
             class="declarative-error-back-btn h-8 px-3.5 rounded-[var(--rc-radius-md)] text-xs font-medium bg-[var(--rc-surface-hover)] hover:bg-[var(--rc-surface-active)] text-[var(--rc-text-primary)] border border-[var(--rc-border)] transition-colors cursor-pointer"
             @click="goBack"
           >
-            {{ t('declarativePage.backToMyPlugins') }}
+            {{ isFromLauncher ? t('declarative.footer.backToLauncher') : t('declarativePage.backToMyPlugins') }}
           </button>
         </div>
       </DeclEmptyState>
@@ -156,7 +157,12 @@ import { ArrowLeftIcon, ExternalLinkIcon, PinIcon, TriangleAlertIcon } from '@lu
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { getActivePinia } from 'pinia'
-import { useNavStore } from '@/stores/nav'
+import {
+  useNavStore,
+  DECLARATIVE_ENTRY_SOURCES,
+  resolveDeclarativeEntrySource
+} from '@/stores/nav'
+import { switchWindowMode, WINDOW_MODES } from '@/utils/windowMode'
 import { useUIStore } from '@/stores/ui'
 import { usePluginsStore } from '@/stores/plugins'
 import { getOfficialPlugin } from '@/utils/officialPlugins'
@@ -327,6 +333,33 @@ const effectiveIsPopout = computed(() => {
     route?.query?.popout === '1'
   )
 })
+
+const entrySource = computed(() => {
+  if (effectiveIsPopout.value) return DECLARATIVE_ENTRY_SOURCES.WORKBENCH
+  const querySource = typeof route?.query?.source === 'string' ? route.query.source.trim() : ''
+  if (querySource === DECLARATIVE_ENTRY_SOURCES.LAUNCHER || querySource === DECLARATIVE_ENTRY_SOURCES.WORKBENCH) {
+    return querySource
+  }
+  if (getActivePinia()) {
+    return useNavStore().declarativeEntrySource
+  }
+  return resolveDeclarativeEntrySource(route)
+})
+
+const isFromLauncher = computed(() => !effectiveIsPopout.value && entrySource.value === DECLARATIVE_ENTRY_SOURCES.LAUNCHER)
+
+// 脱离 MainLayout 独立挂载或路由查询参数显式变更时，确保进入来源同步写入 navStore
+watch(
+  () => [effectiveIsPopout.value, route?.query?.source, route?.fullPath],
+  ([isPopout, rawSource]) => {
+    if (isPopout || !getActivePinia()) return
+    const querySource = typeof rawSource === 'string' ? rawSource.trim() : ''
+    if (querySource === DECLARATIVE_ENTRY_SOURCES.LAUNCHER || querySource === DECLARATIVE_ENTRY_SOURCES.WORKBENCH) {
+      useNavStore().setDeclarativeEntrySource(querySource)
+    }
+  },
+  { immediate: true }
+)
 
 const initialSnapshot = computed(() => {
   const q = route?.query
@@ -537,7 +570,9 @@ watch(
     }
     const resolvedId = currentPlugin.pluginId || targetPluginId.value
     if (!resolvedId) return
-    const source = isPopout ? 'popout' : 'workbench'
+    const source = isPopout
+      ? 'popout'
+      : (route?.query?.source === 'launcher' ? 'launcher' : 'workbench')
     const openKey = `${source}:${resolvedId}:${featureCode || ''}`
     if (openKey === lastTrackedOpenKey) return
     lastTrackedOpenKey = openKey
@@ -708,8 +743,8 @@ async function handlePopout() {
     const collected = declarativeViewRef.value?.getPopoutState?.() || null
     const result = await requestPopoutWindow({ pluginId: id, query, collected })
     if (result.outcome === 'opened') {
-      // 单实例互斥接管：弹出独立窗口成功后，主窗口退回打开插件前的工作台界面（销毁主窗口内的轮询实例）
-      goBack()
+      // 单实例互斥接管：弹出独立窗口成功后，主窗口仅退回工作台界面（销毁主窗口内的轮询实例），不唤出悬浮条抢占独立窗口焦点
+      exitToWorkbench()
       return
     }
     if (result.outcome === 'kept') {
@@ -766,8 +801,7 @@ function goToCheckUpdate() {
   router.push(ROUTES.ABOUT)
 }
 
-async function goBack() {
-  if (!(await confirmLeaveView())) return
+function exitToWorkbench() {
   if (getActivePinia()) {
     useNavStore().exitDeclarativeToWorkbench(router)
     return
@@ -775,8 +809,52 @@ async function goBack() {
   router.push(ROUTES.HOME)
 }
 
+let exitInFlight = false
+
+async function goBack() {
+  if (exitInFlight) return
+  exitInFlight = true
+  try {
+    if (!(await confirmLeaveView())) return
+    const source = entrySource.value
+    if (getActivePinia()) {
+      await useNavStore().exitDeclarative(router, { source })
+      return
+    }
+    if (source === DECLARATIVE_ENTRY_SOURCES.LAUNCHER) {
+      const launcherBridge = typeof window !== 'undefined' ? window.__ztoolsLauncher : null
+      if (typeof launcherBridge?.show === 'function') {
+        try {
+          await launcherBridge.show()
+        } catch (err) {
+          console.warn('[DeclarativePage] 返回悬浮条失败，降级退回工作台:', err)
+        }
+        router.push(ROUTES.HOME)
+        return
+      }
+      await switchWindowMode(WINDOW_MODES.LAUNCHER).catch((err) => {
+        console.warn('[DeclarativePage] 切换悬浮条窗口形态失败:', err)
+      })
+      const hasLauncherRoute = typeof router.hasRoute === 'function'
+        ? router.hasRoute('launcher')
+        : Boolean(router.resolve?.('/launcher')?.matched?.length)
+      if (hasLauncherRoute) {
+        await router.push({ name: 'launcher' })
+        return
+      }
+    }
+    router.push(ROUTES.HOME)
+  } finally {
+    exitInFlight = false
+  }
+}
+
 function handleExit() {
   if (effectiveIsPopout.value) return
-  goBack()
+  void goBack()
 }
+
+defineExpose({
+  goBack
+})
 </script>

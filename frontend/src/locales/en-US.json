@@ -80,6 +80,8 @@
     "placeholder": "Search plugins, apps, system tools, or files",
     "workbenchBtn": "Workspace",
     "workbenchTooltip": "Expand to Workspace",
+    "dragHandleTitle": "Drag to move launcher",
+    "recentCount": "Recent · {count} items",
     "pinnedSectionAria": "Pinned",
     "pinnedTitle": "Pinned ({count})",
     "pinnedHintFocused": "Arrows select · Enter open · {reorder} reorder · {pin} unpin",
@@ -675,6 +677,7 @@
     "tabs": {
       "ariaLabel": "Settings categories",
       "general": "General & Appearance",
+      "launcher": "Launcher",
       "shortcuts": "Shortcuts",
       "bundled": "Bundled Plugins",
       "privacy": "Privacy & Permissions",
@@ -886,6 +889,32 @@
         "popout-window": "Pop Out Window",
         "open-settings": "Open Settings",
         "back": "Back / Home"
+      }
+    },
+    "launcher": {
+      "title": "Launcher",
+      "emptyDisplay": {
+        "label": "Content When Search Is Empty",
+        "desc": "Choose what appears below the search bar when no query is entered",
+        "ariaLabel": "Launcher empty-state display mode",
+        "modes": {
+          "pinned": "Pinned",
+          "recent": "Recent",
+          "none": "Bar Only"
+        },
+        "sectionsLabel": "Pinned Mode Sections",
+        "sectionsDesc": "Toggle the three sections in Pinned mode; disabling all shows only the search bar",
+        "allSectionsOffHint": "All sections are off — only the search bar will show when empty",
+        "sections": {
+          "custom": "Apps / Files / Folders",
+          "customDesc": "Pin favorite apps, files, folders, and system tools",
+          "plugins": "Plugins",
+          "pluginsDesc": "Pin frequently used installed plugins",
+          "actions": "Quick Actions",
+          "actionsDesc": "Pin one-click no-view commands"
+        },
+        "saved": "Launcher display settings saved",
+        "saveFailed": "Failed to save launcher display settings: {reason}"
       }
     },
     "bundled": {

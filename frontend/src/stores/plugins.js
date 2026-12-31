@@ -4,6 +4,7 @@ import {
   normalizeCategoryIds,
   normalizeCategoryRouteParam
 } from '@/utils/pluginCategories'
+import { useNavStore, DECLARATIVE_ENTRY_SOURCES } from '@/stores/nav'
 import { invalidatePluginSession } from '@/declarative/pluginSession'
 import { markRaw, toRaw } from 'vue'
 import { defineStore } from 'pinia'
@@ -2244,6 +2245,7 @@ export const usePluginsStore = defineStore('plugins', {
         if (isDeclarativePlugin) {
           if (versionCompatBlocked) {
             // 不记入最近使用，直接进入 DeclarativePage 展示结构化升级提示与“前往检查更新”按钮
+            useNavStore().setDeclarativeEntrySource(DECLARATIVE_ENTRY_SOURCES.WORKBENCH)
             await router.push(routeUtils.toDeclarative(normalizedId, featureCode ? { feature: featureCode } : {}))
             return { success: false, code: 'VERSION_INCOMPATIBLE', isDeclarative: true, pluginId: normalizedId }
           }
@@ -2304,6 +2306,7 @@ export const usePluginsStore = defineStore('plugins', {
 
           // 正常工作台模式直接路由到声明式应用页
           if (router) {
+            useNavStore().setDeclarativeEntrySource(DECLARATIVE_ENTRY_SOURCES.WORKBENCH)
             await router.push(routeUtils.toDeclarative(normalizedId, featureCode ? { feature: featureCode } : {}))
           }
           return { success: true, isDeclarative: true, pluginId: normalizedId }

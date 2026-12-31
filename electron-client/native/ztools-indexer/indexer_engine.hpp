@@ -221,6 +221,13 @@ public:
     SetSnapshot(std::make_shared<const IndexSnapshot>());
   }
 
+  // 仅供服务端内置自检（--service-self-test）注入内存快照，不对外暴露为 RPC 方法
+  void ReplaceSnapshotForSelfTest(std::vector<FileEntry>&& entries) {
+    auto next = std::make_shared<IndexSnapshot>();
+    next->index.Build(std::move(entries));
+    SetSnapshot(std::move(next));
+  }
+
 #ifdef ZTOOLS_ENABLE_SIDECAR_MOCK
   void SeedMockDataset(size_t count) {
     if (count == 0) return;

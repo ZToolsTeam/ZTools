@@ -80,6 +80,8 @@
     "placeholder": "搜索插件、本地软件、系统工具或文件",
     "workbenchBtn": "工作台",
     "workbenchTooltip": "展开为工作台",
+    "dragHandleTitle": "按住拖拽移动悬浮条",
+    "recentCount": "最近使用 · {count} 个结果",
     "pinnedSectionAria": "固定常用",
     "pinnedTitle": "固定常用 ({count})",
     "pinnedHintFocused": "方向键选择 · Enter 打开 · {reorder} 调整顺序 · {pin} 取消固定",
@@ -675,6 +677,7 @@
     "tabs": {
       "ariaLabel": "设置分类",
       "general": "常规与外观",
+      "launcher": "悬浮条",
       "shortcuts": "快捷键",
       "bundled": "内置插件",
       "privacy": "隐私与权限",
@@ -886,6 +889,32 @@
         "popout-window": "弹出为独立常驻窗口",
         "open-settings": "打开设置",
         "back": "返回上一级 / 主页"
+      }
+    },
+    "launcher": {
+      "title": "悬浮条",
+      "emptyDisplay": {
+        "label": "无搜索词时展示内容",
+        "desc": "配置打开悬浮条且未输入搜索词时下方展示的视图模式",
+        "ariaLabel": "无搜索词时展示内容",
+        "modes": {
+          "pinned": "固定面板",
+          "recent": "最近搜索",
+          "none": "仅悬浮条"
+        },
+        "sectionsLabel": "固定模式展示区域",
+        "sectionsDesc": "自由开关固定面板中的三块区域；全部关闭时无搜索词仅显示悬浮条",
+        "allSectionsOffHint": "已关闭全部区域，无搜索词时将仅显示悬浮条",
+        "sections": {
+          "custom": "自定义程序 / 文件 / 文件夹",
+          "customDesc": "固定常用软件、文件、文件夹与系统工具",
+          "plugins": "插件",
+          "pluginsDesc": "固定常用已安装插件",
+          "actions": "极速动作",
+          "actionsDesc": "固定一键执行的无界面命令"
+        },
+        "saved": "悬浮条展示设置已保存",
+        "saveFailed": "保存悬浮条展示设置失败：{reason}"
       }
     },
     "bundled": {

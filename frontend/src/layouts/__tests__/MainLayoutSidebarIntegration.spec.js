@@ -667,4 +667,91 @@ describe('方案 A 架构：MainLayout 与通透侧边栏端到端集成测试',
       _resetShellShortcutsForTesting()
     }
   })
+
+  it('10. [插件进入来源闭环] 从悬浮条进入按 Esc 返回悬浮条并卸载插件，连切多插件不回退旧插件；工作台进入仅回工作台', async () => {
+    const originalLauncherBridge = window.__ztoolsLauncher
+    const showLauncher = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { show: showLauncher }
+
+    let declUnmounts = 0
+    const DeclarativeStub = {
+      name: 'DeclarativePage',
+      template: '<div class="test-decl-source">Declarative</div>',
+      unmounted() {
+        declUnmounts++
+      }
+    }
+
+    const sourceRouter = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', name: 'my', component: { template: '<div class="test-my-page">My</div>' } },
+        { path: '/list/:category?', name: 'list', component: { template: '<div class="test-list-page">List</div>' } },
+        { path: '/declarative/:pluginId?', name: 'declarative', component: DeclarativeStub }
+      ]
+    })
+
+    await sourceRouter.push('/list/dev')
+    await sourceRouter.isReady()
+
+    const wrapper = mount(MainLayout, {
+      global: {
+        plugins: [pinia, sourceRouter],
+        stubs: { SearchBar: true, HeaderGeekModeTrigger: true }
+      }
+    })
+    await flushPromises()
+
+    try {
+      const nav = useNavStore()
+
+      // 1. 从悬浮条打开插件 A：记录来源为 launcher，按 Esc 返回悬浮条并卸载插件回到工作台路由
+      await sourceRouter.push('/declarative/json-format?source=launcher')
+      await flushPromises()
+      expect(nav.declarativeEntrySource).toBe('launcher')
+
+      expect(dispatchKeyEvent(new KeyboardEvent('keydown', { key: 'Escape' }))).toBe(true)
+      await new Promise((r) => setTimeout(r, 20))
+      await flushPromises()
+
+      expect(showLauncher).toHaveBeenCalledTimes(1)
+      expect(sourceRouter.currentRoute.value.fullPath).toBe('/list/dev')
+      expect(declUnmounts).toBe(1)
+      expect(nav.declarativeEntrySource).toBe('workbench')
+
+      // 2. 从工作台打开插件 A：来源为 workbench，按 Esc 仅返回工作台，不呼出悬浮条
+      showLauncher.mockClear()
+      await sourceRouter.push('/declarative/json-format')
+      await flushPromises()
+      expect(nav.declarativeEntrySource).toBe('workbench')
+
+      expect(dispatchKeyEvent(new KeyboardEvent('keydown', { key: 'Escape' }))).toBe(true)
+      await new Promise((r) => setTimeout(r, 20))
+      await flushPromises()
+
+      expect(showLauncher).not.toHaveBeenCalled()
+      expect(sourceRouter.currentRoute.value.fullPath).toBe('/list/dev')
+
+      // 3. 从悬浮条连续打开插件 A 再切到插件 B：按 Esc 呼出悬浮条，且主窗口直接回工作台而非旧插件 A
+      await sourceRouter.push('/declarative/json-format?source=launcher')
+      await flushPromises()
+      await sourceRouter.push('/declarative/calculator?source=launcher')
+      await flushPromises()
+      expect(nav.declarativeEntrySource).toBe('launcher')
+
+      expect(dispatchKeyEvent(new KeyboardEvent('keydown', { key: 'Escape' }))).toBe(true)
+      await new Promise((r) => setTimeout(r, 20))
+      await flushPromises()
+
+      expect(showLauncher).toHaveBeenCalledTimes(1)
+      expect(sourceRouter.currentRoute.value.fullPath).toBe('/list/dev')
+    } finally {
+      wrapper.unmount()
+      if (originalLauncherBridge === undefined) {
+        delete window.__ztoolsLauncher
+      } else {
+        window.__ztoolsLauncher = originalLauncherBridge
+      }
+    }
+  })
 })

@@ -31,10 +31,13 @@ const Empty = { template: '<div />' }
 const confirmLeave = vi.fn()
 const ViewStub = {
   name: 'DeclarativeView',
+  props: {
+    isLauncher: { type: Boolean, default: false }
+  },
   emits: ['exit', 'title-change'],
-  setup(_, { expose }) {
+  setup(props, { expose }) {
     expose({ confirmLeave: () => confirmLeave(), getViewStateSnapshot: () => ({}), getPopoutState: () => null })
-    return () => h('div', { 'data-test': 'plugin-view' })
+    return () => h('div', { 'data-test': 'plugin-view', 'data-is-launcher': String(props.isLauncher) })
   }
 }
 const stay = () => Promise.resolve(false)
@@ -178,5 +181,84 @@ describe('独立窗口里的表单被顶掉或直接关窗前先问', () => {
     await openPluginPage('/popout/note-probe')
     confirmLeave.mockImplementation(stay)
     expect(closeWindow()).toBe(false)
+  })
+})
+
+describe('从工作台与悬浮条进入插件时的来源记录与退出返回', () => {
+  let originalLauncherBridge
+
+  beforeEach(() => {
+    originalLauncherBridge = window.__ztoolsLauncher
+  })
+
+  afterEach(() => {
+    if (originalLauncherBridge === undefined) {
+      delete window.__ztoolsLauncher
+    } else {
+      window.__ztoolsLauncher = originalLauncherBridge
+    }
+  })
+
+  it('工作台进入：页头显示返回工作台、isLauncher=false，退出时返回工作台且不呼出悬浮条', async () => {
+    const showLauncher = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { show: showLauncher }
+    await openPluginPage('/declarative/note-probe')
+
+    const headerBack = wrapper.find('[data-decl-header-back]')
+    expect(headerBack.text()).toContain('返回工作台')
+    expect(wrapper.find('[data-test="plugin-view"]').attributes('data-is-launcher')).toBe('false')
+
+    await headerBack.trigger('click')
+    await flushPromises()
+    expect(showLauncher).not.toHaveBeenCalled()
+    expect(here()).toBe('my')
+  })
+
+  it('悬浮条进入：页头显示返回悬浮条、isLauncher=true；未保存表单拦截时不呼出，确认离开后返回悬浮条并卸载插件', async () => {
+    const showLauncher = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { show: showLauncher }
+    await openPluginPage('/declarative/note-probe?source=launcher')
+
+    const headerBack = wrapper.find('[data-decl-header-back]')
+    expect(headerBack.text()).toContain('返回悬浮条')
+    expect(wrapper.find('[data-test="plugin-view"]').attributes('data-is-launcher')).toBe('true')
+    expect(useNavStore().declarativeEntrySource).toBe('launcher')
+
+    // 未保存表单选继续编辑：不得呼出悬浮条，留在插件页
+    confirmLeave.mockImplementationOnce(stay)
+    await headerBack.trigger('click')
+    await flushPromises()
+    expect(showLauncher).not.toHaveBeenCalled()
+    expect(here()).toBe('declarative')
+
+    // 确认放弃后：先呼出悬浮条，同时主窗口路由卸载回到工作台
+    confirmLeave.mockImplementationOnce(discard)
+    await headerBack.trigger('click')
+    await flushPromises()
+    expect(showLauncher).toHaveBeenCalledTimes(1)
+    expect(here()).toBe('my')
+  })
+
+  it('悬浮条进入后触发 DeclarativeView exit 事件同样返回悬浮条', async () => {
+    const showLauncher = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { show: showLauncher }
+    await openPluginPage('/declarative/note-probe?source=launcher')
+
+    wrapper.findComponent(ViewStub).vm.$emit('exit')
+    await flushPromises()
+    expect(showLauncher).toHaveBeenCalledTimes(1)
+    expect(here()).toBe('my')
+  })
+
+  it('悬浮条进入后点击弹出独立窗口：主窗口仅退回工作台清理实例，不呼出悬浮条抢占独立窗口焦点', async () => {
+    const showLauncher = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { show: showLauncher }
+    await openPluginPage('/declarative/note-probe?source=launcher')
+
+    await wrapper.find('.declarative-popout-btn').trigger('click')
+    await flushPromises()
+    expect(popout.request).toHaveBeenCalledTimes(1)
+    expect(showLauncher).not.toHaveBeenCalled()
+    expect(here()).toBe('my')
   })
 })

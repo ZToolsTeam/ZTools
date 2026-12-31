@@ -105,7 +105,10 @@ export function computeSectionLayoutState(count, cols = QUICK_LAUNCH_COLUMNS) {
 }
 
 /**
- * 按三栏行数计算空输入悬浮条目标窗口高度（409 / 473 / 537 / 601）
+ * 按开启区块数与行数计算空输入悬浮条目标窗口高度：
+ * - 1 个区块固定保底 316px（杜绝单行 205px 过矮及弹窗压扁）
+ * - 2 个区块固定保底 344px（单行无多余滚动条）
+ * - 3 个区块固定保底 448px（内容超出时按行撑高，上限 540px）
  */
 export function computeQuickLaunchWindowHeight(sections) {
   const list = Array.isArray(sections) ? sections : []
@@ -113,16 +116,27 @@ export function computeQuickLaunchWindowHeight(sections) {
     (sum, section) => sum + (section?.rows === 2 ? QUICK_LAUNCH_TWO_ROW_SECTION_HEIGHT : QUICK_LAUNCH_SINGLE_ROW_SECTION_HEIGHT),
     0
   )
-  return QUICK_LAUNCH_SHELL_CHROME_HEIGHT + sectionsHeight
+  const natural = QUICK_LAUNCH_SHELL_CHROME_HEIGHT + sectionsHeight
+  const count = list.length
+  const baseByCount = count <= 1 ? 316 : (count === 2 ? 344 : 448)
+  return Math.min(540, Math.max(baseByCount, natural))
 }
 
 /**
  * 三栏快捷启动组合式函数
  * @param {import('vue').Ref<Array<object>> | import('vue').ComputedRef<Array<object>> | Array<object>} pinnedItemsRef
- * @param {{ columns?: number }} [options]
+ * @param {{ columns?: number, enabledSectionIds?: import('vue').Ref<string[]> | import('vue').ComputedRef<string[]> | string[] }} [options]
  */
 export function useQuickLaunchSections(pinnedItemsRef, options = {}) {
   const columns = Math.max(1, Math.floor(Number(options.columns) || QUICK_LAUNCH_COLUMNS))
+
+  const activeSectionIds = computed(() => {
+    if (options.enabledSectionIds === undefined) return QUICK_LAUNCH_SECTION_IDS
+    const raw = unref(options.enabledSectionIds)
+    if (!Array.isArray(raw)) return QUICK_LAUNCH_SECTION_IDS
+    const allowed = new Set(raw)
+    return QUICK_LAUNCH_SECTION_IDS.filter((id) => allowed.has(id))
+  })
 
   const grouped = computed(() => {
     const source = unref(pinnedItemsRef)
@@ -146,7 +160,7 @@ export function useQuickLaunchSections(pinnedItemsRef, options = {}) {
     const flatNavItems = []
     let cursor = 0
 
-    for (const id of QUICK_LAUNCH_SECTION_IDS) {
+    for (const id of activeSectionIds.value) {
       const rawItems = buckets[id] || []
       const count = rawItems.length
       const layout = computeSectionLayoutState(count, columns)

@@ -140,4 +140,29 @@ describe('useQuickLaunchSections 三栏分类器、状态机与高度预算', ()
     expect(sections.value.find((s) => s.id === 'plugins')?.rows).toBe(2)
     expect(targetWindowHeight.value).toBe(473)
   })
+
+  it('支持通过 enabledSectionIds 动态过滤固定模式下的三块区域并重算导航索引与窗高', () => {
+    const pinnedRef = ref([
+      { pinKey: 'file:c:\\app.exe', type: 'file', pinEntry: { kind: 'file', path: 'C:\\app.exe' }, isApplication: true, name: 'App' },
+      { pinKey: 'plugin:json', type: 'plugin', pinEntry: { kind: 'plugin', pluginId: 'json' }, mode: 'view', name: 'JSON' },
+      { pinKey: 'plugin-feature:shot:region', type: 'plugin-feature', pinEntry: { kind: 'plugin-feature', pluginId: 'shot', featureCode: 'region' }, mode: 'no-view', name: '截图' }
+    ])
+    const enabledRef = ref(['plugins', 'actions'])
+    const { sections, flatNavItems, targetWindowHeight } = useQuickLaunchSections(pinnedRef, {
+      enabledSectionIds: enabledRef
+    })
+
+    expect(sections.value.map((s) => s.id)).toEqual(['plugins', 'actions'])
+    expect(flatNavItems.value.map((it) => [it.navIndex, it.sectionId])).toEqual([
+      [0, 'plugins'],
+      [1, 'actions']
+    ])
+    // 2 个单行分栏高度：103 + 204 = 307
+    expect(targetWindowHeight.value).toBe(307)
+
+    // 全部关闭时返回空分栏与空导航列表
+    enabledRef.value = []
+    expect(sections.value).toEqual([])
+    expect(flatNavItems.value).toEqual([])
+  })
 })

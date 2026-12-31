@@ -162,7 +162,12 @@ import LauncherBar from '../LauncherBar.vue'
 import ActionPanelModal from '@/declarative/components/ActionPanelModal.vue'
 import ShellAPI from '../../../public/js/cef-ipc/src/api/shell.js'
 import * as declarativeLoader from '@/utils/declarativePluginLoader'
-import { createPluginSessionHolder } from '@/declarative/pluginSession'
+import {
+  LAUNCHER_EMPTY_DISPLAY_STORAGE_KEY,
+  LAUNCHER_EMPTY_MODES,
+  saveLauncherEmptyDisplay,
+  _resetLauncherEmptyDisplayForTesting
+} from '@/utils/launcherEmptyDisplay'
 
 const Empty = { template: '<div />' }
 
@@ -173,6 +178,7 @@ async function mountLauncher(stubs = { DeclarativeView: true }) {
       { path: '/', component: Empty },
       { path: '/launcher', component: Empty },
       { path: '/details/:pluginId', name: 'details', component: Empty },
+      { path: '/declarative/:pluginId', name: 'declarative', component: Empty },
       { path: '/list', name: 'list', component: Empty },
       { path: '/advanced-settings', name: 'advanced-settings', component: Empty },
       { path: '/popout/:pluginId', name: 'popout', component: Empty }
@@ -196,97 +202,65 @@ async function openPanel(wrapper) {
 
 const pick = (panel, title) => panel.props('actions').find((a) => a.props.title === title)
 
-describe('LauncherBar 子命令桥接结果', () => {
-  beforeEach(() => { setActivePinia(createPinia()); searchQuery.value = '原搜索' })
-  afterEach(() => { vi.restoreAllMocks(); delete globalThis.__ZTOOLS_PLATFORM_OVERRIDE__; document.body.innerHTML = '' })
-
-  it('插件表单里有没保存的内容：弹出独立窗口、打开设置前先问，选继续编辑就留在原地', async () => {
-    const confirmLeave = vi.fn(() => Promise.resolve(false))
-    const DeclarativeView = {
-      name: 'DeclarativeView',
-      setup(_, { expose }) {
-        expose({ confirmLeave, getViewStateSnapshot: () => ({}), getPopoutState: () => null })
-        return () => null
-      }
-    }
-    vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin')
-      .mockResolvedValue({ pluginId: 'bridge-probe', command: () => null })
-    const { wrapper, router } = await mountLauncher({ DeclarativeView })
-    const isOpen = () => wrapper.findComponent({ name: 'DeclarativeView' }).exists()
-    const press = async (init) => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ctrlKey: true, ...init }))
-      await flushPromises()
-    }
-    try {
-      for (const combo of [{ key: 'P', shiftKey: true }, { key: ',' }]) {
-        await window.__ztoolsOpenLauncherDeclarative('bridge-probe')
-        await flushPromises()
-        confirmLeave.mockClear()
-        await press(combo)
-        expect(confirmLeave).toHaveBeenCalledTimes(1)
-        expect(isOpen()).toBe(true)
-        expect(router.currentRoute.value.path).toBe('/launcher')
-
-        confirmLeave.mockReturnValueOnce(Promise.resolve(true))
-        await press(combo)
-        expect(isOpen()).toBe(false)
-        await router.push('/launcher')
-      }
-    } finally {
-      wrapper.unmount()
-    }
+describe('LauncherBar 声明式插件复用工作台窗口', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    searchQuery.value = '原搜索'
+    switchWindowMode.mockReset()
+    localStorage.clear()
+    _resetLauncherEmptyDisplayForTesting()
+  })
+  afterEach(() => {
+    delete window.__ztoolsLauncher
+    vi.restoreAllMocks()
+    delete globalThis.__ZTOOLS_PLATFORM_OVERRIDE__
+    localStorage.clear()
+    _resetLauncherEmptyDisplayForTesting()
+    document.body.innerHTML = ''
   })
 
-  it('旧插件会话失效时退出悬浮条视图并恢复搜索入口', async () => {
-    const holder = createPluginSessionHolder('bridge-probe', { call: async () => ({
-      data: { sessionId: 'launcher-session', token: 'l'.repeat(43) }
-    }) })
-    vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin')
-      .mockResolvedValueOnce({ pluginId: 'bridge-probe', session: holder, command: () => null })
-    const { wrapper } = await mountLauncher()
+  it('通过桥接打开声明式插件时复用工作台窗口（不塞进不可缩放的悬浮条），保留功能码并清空搜索词', async () => {
+    const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { expandToDashboard, hide: vi.fn().mockResolvedValue() }
+    const { wrapper, router } = await mountLauncher()
     try {
-      await window.__ztoolsOpenLauncherDeclarative('bridge-probe')
+      const res = await window.__ztoolsOpenLauncherDeclarative('bridge-probe', { featureCode: 'second' })
       await flushPromises()
-      expect(wrapper.findComponent({ name: 'DeclarativeView' }).exists()).toBe(true)
-      holder.invalidate()
-      await flushPromises()
-      expect(wrapper.findComponent({ name: 'DeclarativeView' }).exists()).toBe(false)
-      expect(wrapper.find('#launcherQuery').exists()).toBe(true)
-    } finally {
-      holder.invalidate()
-      wrapper.unmount()
-    }
-  })
-
-  it('加载失败返回失败原因；成功才返回成功并保留功能码', async () => {
-    const load = vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin').mockRejectedValueOnce(new Error('插件文件损坏'))
-    const { wrapper } = await mountLauncher()
-    try {
-      expect(await window.__ztoolsOpenLauncherDeclarative('bridge-probe', { featureCode: 'second' })).toEqual({ success: false, error: '插件文件损坏' })
-      expect(wrapper.text()).toContain('插件文件损坏')
-      expect(searchQuery.value).toBe('原搜索')
-      load.mockResolvedValueOnce({ pluginId: 'bridge-probe', featureCode: 'second', command: () => null })
-      expect(await window.__ztoolsOpenLauncherDeclarative('bridge-probe', { featureCode: 'second' })).toEqual({ success: true })
-      expect(load).toHaveBeenLastCalledWith('bridge-probe', { featureCode: 'second' })
+      expect(res).toEqual({ success: true })
+      expect(expandToDashboard).toHaveBeenCalledWith('/declarative/bridge-probe?feature=second&source=launcher')
       expect(searchQuery.value).toBe('')
-    } finally { wrapper.unmount() }
+      expect(router.currentRoute.value.path).toBe('/launcher')
+      expect(wrapper.findComponent({ name: 'DeclarativeView' }).exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
-  it('另一个命令先加载完成后，旧请求返回取消且不会覆盖新页面', async () => {
-    let finishOld
-    const newCommand = () => null
-    vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin')
-      .mockReturnValueOnce(new Promise(resolve => { finishOld = resolve }))
-      .mockResolvedValueOnce({ pluginId: 'bridge-probe', featureCode: 'new', command: newCommand })
+  it('无原生悬浮条桥接（单窗口降级）时自动切换至工作台模式并跳转到声明式页面路由', async () => {
+    const { wrapper, router } = await mountLauncher()
+    try {
+      const res = await window.__ztoolsOpenLauncherDeclarative('calculator')
+      await flushPromises()
+      expect(res).toEqual({ success: true })
+      expect(switchWindowMode).toHaveBeenCalledWith('dashboard')
+      expect(router.currentRoute.value.fullPath).toBe('/declarative/calculator?source=launcher')
+      expect(searchQuery.value).toBe('')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('非法或不支持当前平台的声明式插件在悬浮条底栏给出错误反馈，不错误展开工作台', async () => {
+    const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { expandToDashboard, hide: vi.fn().mockResolvedValue() }
     const { wrapper } = await mountLauncher()
     try {
-      const old = window.__ztoolsOpenLauncherDeclarative('bridge-probe', { featureCode: 'old' })
-      expect(await window.__ztoolsOpenLauncherDeclarative('bridge-probe', { featureCode: 'new' })).toEqual({ success: true })
-      finishOld({ pluginId: 'bridge-probe', featureCode: 'old', command: () => null })
-      expect(await old).toEqual({ success: false, cancelled: true })
-      await flushPromises()
-      expect(wrapper.findComponent({ name: 'DeclarativeView' }).props('rootComponent')).toBe(newCommand)
-    } finally { wrapper.unmount() }
+      const missingRes = await window.__ztoolsOpenLauncherDeclarative('')
+      expect(missingRes.success).toBe(false)
+      expect(expandToDashboard).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
   })
 })
 
@@ -525,22 +499,20 @@ describe('LauncherBar 外部插件打开', () => {
     wrapper.unmount()
   })
 
-  it('宿主识别为悬浮条内运行的插件时保留插件界面', async () => {
+  it('宿主识别为声明式插件时交给工作台窗口打开，不额外调用悬浮条 hide', async () => {
     searchQuery.value = 'bridge'
-    const command = () => null
-    vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin')
-      .mockResolvedValue({ pluginId: 'bridge-probe', command })
     openPlugin.mockImplementation(async () => {
       const result = await window.__ztoolsOpenLauncherDeclarative('bridge-probe')
       return { ...result, isDeclarative: true }
     })
     const hide = vi.fn().mockResolvedValue()
-    window.__ztoolsLauncher = { hide }
+    const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { hide, expandToDashboard }
     const { wrapper } = await mountLauncher()
     await wrapper.find('.launcher-row').trigger('click')
     await flushPromises()
     expect(hide).not.toHaveBeenCalled()
-    expect(wrapper.findComponent({ name: 'DeclarativeView' }).props('rootComponent')).toBe(command)
+    expect(expandToDashboard).toHaveBeenCalledWith('/declarative/bridge-probe?source=launcher')
     wrapper.unmount()
   })
 })
@@ -1349,9 +1321,8 @@ describe('LauncherBar 首屏三栏快捷启动、8列网格、动态窗高、栏
     const writeText = vi.fn().mockResolvedValue()
     vi.stubGlobal('ztools', { clipboard: { writeText } })
     const showItemInFolder = vi.fn().mockResolvedValue({ success: true })
-    window.__ztoolsLauncher = { showItemInFolder, hide: vi.fn().mockResolvedValue() }
-    const loadCalcSpy = vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin')
-      .mockResolvedValueOnce({ pluginId: 'calculator', command: () => null })
+    const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { showItemInFolder, expandToDashboard, hide: vi.fn().mockResolvedValue() }
 
     searchQuery.value = '1+2'
     items.value = [
@@ -1359,20 +1330,14 @@ describe('LauncherBar 首屏三栏快捷启动、8列网格、动态窗高、栏
     ]
     const { wrapper } = await mountLauncher()
     try {
-      // 1. 计算器：非编辑态 Ctrl+Shift+C 复制完整等式；Ctrl+O 原位打开计算器声明式视图
+      // 1. 计算器：非编辑态 Ctrl+Shift+C 复制完整等式；Ctrl+O 复用工作台窗口打开计算器声明式视图
       await wrapper.trigger('keydown', { key: 'c', ctrlKey: true, shiftKey: true })
       await flushPromises()
       expect(writeText).toHaveBeenCalledWith('1+2 = 3')
 
       await wrapper.trigger('keydown', { key: 'o', ctrlKey: true })
       await flushPromises()
-      expect(loadCalcSpy).toHaveBeenCalledWith('calculator', { featureCode: '' })
-      expect(wrapper.findComponent({ name: 'DeclarativeView' }).exists()).toBe(true)
-
-      // 触发存根 DeclarativeView 的 @exit 返回搜索列表继续验证文件快捷键
-      wrapper.findComponent({ name: 'DeclarativeView' }).vm.$emit('exit')
-      await flushPromises()
-      expect(wrapper.findComponent({ name: 'DeclarativeView' }).exists()).toBe(false)
+      expect(expandToDashboard).toHaveBeenCalledWith('/declarative/calculator?source=launcher')
 
       // 2. 文件：无选区按 Ctrl+C 复制文件名；有选区按 Ctrl+C 保留给原生复制不触发；Ctrl+Shift+C 复制路径
       writeText.mockClear()
@@ -1412,26 +1377,11 @@ describe('LauncherBar 首屏三栏快捷启动、8列网格、动态窗高、栏
     }
   })
 
-  it('悬浮条内嵌运行声明式插件时 Ctrl+Shift+P 优先弹出独立窗；动作面板内亦可直接按 Ctrl+Shift+P 触发', async () => {
-    const windowOpenCalls = []
+  it('聚焦声明式插件条目时，列表态与动作面板内按 Ctrl+Shift+P 均可直接弹出独立常驻窗口', async () => {
     const nativeWinOpen = vi.fn().mockResolvedValue({ success: true })
     vi.stubGlobal('ztools', { win: { open: nativeWinOpen } })
-    Object.defineProperty(window, '__ztoolsElectron', {
-      value: {
-        transport: {
-          methods: {
-            window_open: async (envelope) => {
-              windowOpenCalls.push(envelope.params)
-              return { success: true, data: { success: true, windowInstanceStatus: 'created' } }
-            }
-          }
-        }
-      },
-      configurable: true
-    })
     window.__ztoolsLauncher = { hide: vi.fn().mockResolvedValue() }
 
-    // 测试声明式插件条目在动作面板内直接展示并按 Ctrl+Shift+P 触发弹出
     searchQuery.value = '计算器'
     items.value = [
       { key: 'plugin:calculator', type: 'plugin', pluginId: 'calculator', name: '计算器', isDeclarative: true }
@@ -1442,7 +1392,6 @@ describe('LauncherBar 首屏三栏快捷启动、8列网格、动态窗高、栏
       const popoutAction = pick(panel, '在独立常驻窗口中打开')
       expect(popoutAction).toBeTruthy()
       const popoutItemEl = panel.findAll('.action-panel-item').find((n) => n.text().includes('在独立常驻窗口中打开'))
-      // 宿主自身动作面板不屏蔽 Ctrl+Shift+P 键帽
       expect(popoutItemEl.findAll('kbd').map((k) => k.text())).toContain('P')
 
       await panel.find('.action-panel').trigger('keydown', { key: 'p', ctrlKey: true, shiftKey: true })
@@ -1450,33 +1399,13 @@ describe('LauncherBar 首屏三栏快捷启动、8列网格、动态窗高、栏
       expect(nativeWinOpen).toHaveBeenCalledWith('ztools://web/index.html#/popout/calculator')
       expect(wrapper.findComponent(ActionPanelModal).exists()).toBe(false)
 
-      // 测试内嵌运行声明式插件时，即使插件在 DECLARATIVE 作用域抢注 Ctrl+Shift+P，仍由宿主 HOST_RESERVED 抢先弹出
-      windowOpenCalls.length = 0
-      const { registerKeyHandler, KEYMAP_SCOPES } = await import('@/utils/keymap')
-      const pluginSpy = vi.fn(() => true)
-      const unregisterPluginConflict = registerKeyHandler(KEYMAP_SCOPES.DECLARATIVE, (e) => {
-        if (e.key.toLowerCase() === 'p' && e.ctrlKey && e.shiftKey) return pluginSpy()
-        return false
-      })
-      try {
-        vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin').mockResolvedValueOnce({
-          pluginId: 'calculator',
-          featureCode: '',
-          command: () => null
-        })
-        await window.__ztoolsOpenLauncherDeclarative('calculator')
-        await flushPromises()
-
-        await wrapper.trigger('keydown', { key: 'p', code: 'KeyP', ctrlKey: true, shiftKey: true })
-        await flushPromises()
-        expect(windowOpenCalls.length).toBe(1)
-        expect(pluginSpy).not.toHaveBeenCalled()
-      } finally {
-        unregisterPluginConflict()
-      }
+      // 列表态直接按 Ctrl+Shift+P 同样触发独立窗弹出
+      nativeWinOpen.mockClear()
+      await wrapper.trigger('keydown', { key: 'p', code: 'KeyP', ctrlKey: true, shiftKey: true })
+      await flushPromises()
+      expect(nativeWinOpen).toHaveBeenCalledWith('ztools://web/index.html#/popout/calculator')
     } finally {
       vi.unstubAllGlobals()
-      delete window.__ztoolsElectron
       wrapper.unmount()
     }
   })
@@ -1862,18 +1791,17 @@ describe('LauncherBar 焦点始终有去处', () => {
     expect(activeEl()).toBe(input())
   })
 
-  it('动作打开了插件时，悬浮条不把焦点抢回搜索框；退出插件后回到搜索框', async () => {
+  it('动作打开声明式插件时展开工作台窗口并清空搜索词，不留在不可缩放的悬浮条内', async () => {
+    const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { expandToDashboard, hide: vi.fn().mockResolvedValue() }
     items.value = [{ key: 'bridge-probe', pluginId: 'bridge-probe', name: '桥接插件', isDeclarative: true, actionLabel: '启动' }]
-    vi.spyOn(declarativeLoader, 'loadInstalledDeclarativePlugin').mockResolvedValue({ pluginId: 'bridge-probe', command: () => null })
     ;({ wrapper } = await mountLauncher())
     await openByShortcut(wrapper)
     await press({ key: 'Enter' })
-    const view = wrapper.findComponent({ name: 'DeclarativeView' })
-    expect(view.exists()).toBe(true)
-    expect(input()).toBeNull()
-    view.vm.$emit('exit')
     await flushPromises()
-    expect(activeEl()).toBe(input())
+    expect(expandToDashboard).toHaveBeenCalledWith('/declarative/bridge-probe?source=launcher')
+    expect(searchQuery.value).toBe('')
+    delete window.__ztoolsLauncher
   })
 
   it('从三栏磁贴打开面板：取消或执行动作后焦点仍在三栏容器；固定项被清空时回到搜索框', async () => {
@@ -2231,5 +2159,130 @@ describe('LauncherBar 结果行的键盘与鼠标选择', () => {
       expect(names().at(-1)).toBe('绘图说明.txt')
       expect(updates).toBe(0)
     })
+  })
+})
+
+describe('LauncherBar 图标区拖拽热区与空搜索词展示模式配置', () => {
+  let wrapper
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+    _resetLauncherEmptyDisplayForTesting()
+    searchQuery.value = ''
+    items.value = [
+      { key: 'plugin:json-format', type: 'plugin', pluginId: 'json-format', name: 'JSON 格式化', isDeclarative: true, actionLabel: '启动' },
+      { key: 'plugin:calculator', type: 'plugin', pluginId: 'calculator', name: '计算器', isDeclarative: true, actionLabel: '启动' }
+    ]
+    pinned.value = [
+      { key: 'file:/app.exe', pinKey: 'file:/app.exe', path: '/app.exe', type: 'file', name: '应用 A', pinned: true },
+      { key: 'plugin:json-format', pinKey: 'plugin:json-format', type: 'plugin', pluginId: 'json-format', name: 'JSON 格式化', pinned: true },
+      { key: 'plugin:clean', pinKey: 'plugin:clean', type: 'plugin', pluginId: 'clean', mode: 'no-view', name: '一键清理', pinned: true }
+    ]
+  })
+
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
+    delete window.__ztoolsLauncher
+    localStorage.clear()
+    _resetLauncherEmptyDisplayForTesting()
+    document.body.innerHTML = ''
+  })
+
+  it('搜索输入框前方图标区域提供独立拖拽热区，mousedown 放行原生拖拽且不包裹输入框', async () => {
+    ;({ wrapper } = await mountLauncher())
+    const handle = wrapper.find('[data-testid="launcher-drag-handle"]')
+    expect(handle.exists()).toBe(true)
+    expect(handle.find('svg.brand-mark').exists()).toBe(true)
+    expect(handle.find('#launcherQuery').exists()).toBe(false)
+
+    // 点击图标拖拽区不调用 preventDefault，避免阻断原生窗口拖动
+    const downEvt = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+    handle.element.dispatchEvent(downEvt)
+    expect(downEvt.defaultPrevented).toBe(false)
+  })
+
+  it('固定模式下可按配置仅展示部分区域并自动收缩窗口高度', async () => {
+    const resizeHeight = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { resizeHeight, hide: vi.fn().mockResolvedValue() }
+    await saveLauncherEmptyDisplay({
+      mode: LAUNCHER_EMPTY_MODES.PINNED,
+      sections: { custom: false, plugins: true, actions: false }
+    })
+
+    ;({ wrapper } = await mountLauncher())
+    const sections = wrapper.findAll('.launcher-ql-section').map((el) => el.attributes('data-section-id'))
+    expect(sections).toEqual(['plugins'])
+    // 1 个单行分栏高度：103 + 102 = 205
+    expect(resizeHeight).toHaveBeenLastCalledWith(205)
+  })
+
+  it('固定模式三块区域全关或切换为「仅悬浮条」模式时：仅显示顶部搜索条，输入即展开、清空收回', async () => {
+    const resizeHeight = vi.fn().mockResolvedValue({ success: true })
+    const hide = vi.fn().mockResolvedValue()
+    window.__ztoolsLauncher = { resizeHeight, hide }
+
+    await saveLauncherEmptyDisplay({
+      mode: LAUNCHER_EMPTY_MODES.PINNED,
+      sections: { custom: false, plugins: false, actions: false }
+    })
+    ;({ wrapper } = await mountLauncher())
+
+    expect(wrapper.find('.launcher-head').exists()).toBe(true)
+    expect(wrapper.find('.launcher-ql-root').exists()).toBe(false)
+    expect(wrapper.find('.launcher-list').exists()).toBe(false)
+    expect(wrapper.find('.launcher-foot').exists()).toBe(false)
+    expect(resizeHeight).toHaveBeenLastCalledWith(62)
+
+    // 紧凑态按 Enter/方向键不误触发隐藏列表项
+    const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher.expandToDashboard = expandToDashboard
+    await wrapper.find('#launcherQuery').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(expandToDashboard).not.toHaveBeenCalled()
+
+    // 键入搜索词立刻展开为标准高度 480 并渲染结果列表与底栏
+    await wrapper.find('#launcherQuery').setValue('json')
+    await flushPromises()
+    expect(wrapper.find('.launcher-list').exists()).toBe(true)
+    expect(wrapper.find('.launcher-foot').exists()).toBe(true)
+    expect(resizeHeight).toHaveBeenLastCalledWith(480)
+
+    // 清空搜索词后自动收回为紧凑悬浮条
+    await wrapper.find('#launcherQuery').setValue('')
+    await flushPromises()
+    expect(wrapper.find('.launcher-list').exists()).toBe(false)
+    expect(resizeHeight).toHaveBeenLastCalledWith(62)
+  })
+
+  it('切换为「最近搜索」模式时：无搜索词展示旧逻辑列表与底栏，支持跨窗口 storage 实时生效', async () => {
+    const resizeHeight = vi.fn().mockResolvedValue({ success: true })
+    const expandToDashboard = vi.fn().mockResolvedValue({ success: true })
+    window.__ztoolsLauncher = { resizeHeight, expandToDashboard, hide: vi.fn().mockResolvedValue() }
+
+    await saveLauncherEmptyDisplay({ mode: LAUNCHER_EMPTY_MODES.RECENT })
+    ;({ wrapper } = await mountLauncher())
+
+    expect(wrapper.find('.launcher-ql-root').exists()).toBe(false)
+    expect(wrapper.find('.launcher-list').exists()).toBe(true)
+    expect(wrapper.findAll('.launcher-row')).toHaveLength(2)
+    expect(wrapper.find('.launcher-foot').text()).toContain('最近使用')
+    expect(resizeHeight).toHaveBeenLastCalledWith(480)
+
+    // 方向键选择第二项并 Enter 复用工作台打开
+    await wrapper.find('#launcherQuery').trigger('keydown', { key: 'ArrowDown' })
+    await wrapper.find('#launcherQuery').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(expandToDashboard).toHaveBeenCalledWith('/declarative/calculator?source=launcher')
+
+    // 模拟另一个窗口修改为「仅悬浮条」触发 storage 事件实时切换
+    localStorage.setItem(LAUNCHER_EMPTY_DISPLAY_STORAGE_KEY, JSON.stringify({
+      mode: LAUNCHER_EMPTY_MODES.NONE,
+      sections: { custom: true, plugins: true, actions: true }
+    }))
+    window.dispatchEvent(new StorageEvent('storage', { key: LAUNCHER_EMPTY_DISPLAY_STORAGE_KEY }))
+    await flushPromises()
+    expect(wrapper.find('.launcher-list').exists()).toBe(false)
+    expect(resizeHeight).toHaveBeenLastCalledWith(62)
   })
 })

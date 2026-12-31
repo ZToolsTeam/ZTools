@@ -125,7 +125,7 @@ async function switchTab(wrapper, label) {
   return btn
 }
 
-describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () => {
+describe('AdvancedSettings 设置页（6 Tab 带外框分段槽版式）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     mocks.routeQuery = reactive({})
@@ -151,7 +151,7 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
     mocks.setShowTrayIcon.mockResolvedValue(true)
   })
 
-  it('顶部为带外框分段槽 5 个 Tab，按 Tab 分组互斥渲染且不渲染装饰图标', async () => {
+  it('顶部为带外框分段槽 6 个 Tab，按 Tab 分组互斥渲染且不渲染装饰图标', async () => {
     const wrapper = mountPage()
     await flushPromises()
 
@@ -161,30 +161,37 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
     expect(tabGroup.classes()).toContain('is-marker')
 
     const tabBtns = tabGroup.findAll('.seg-btn')
-    expect(tabBtns.map((b) => b.text())).toEqual(['常规与外观', '快捷键', '内置插件', '隐私与权限', '工具与存储'])
+    expect(tabBtns.map((b) => b.text())).toEqual(['常规与外观', '悬浮条', '快捷键', '内置插件', '隐私与权限', '工具与存储'])
     expect(tabBtns[0].classes()).toContain('active')
     expect(tabBtns[0].attributes('aria-checked')).toBe('true')
 
     // Tab 1: 常规与外观
     expect(wrapper.findAll('.card-title').map((t) => t.text())).toEqual(['外观', '通用'])
+    expect(wrapper.find('[data-testid="launcher-display-settings-card"]').exists()).toBe(false)
     expect(wrapper.find('.setting-icon').exists()).toBe(false)
     expect(wrapper.find('.card-icon').exists()).toBe(false)
 
-    // Tab 2: 快捷键
+    // Tab 2: 悬浮条
+    await switchTab(wrapper, '悬浮条')
+    expect(wrapper.find('[data-testid="launcher-display-settings-card"]').exists()).toBe(true)
+    expect(wrapper.findAll('.card-title').map((t) => t.text())).toEqual(['悬浮条'])
+    expect(wrapper.find('[data-testid="tray-icon-switch"]').exists()).toBe(false)
+
+    // Tab 3: 快捷键
     await switchTab(wrapper, '快捷键')
     expect(wrapper.findAll('.card-title').map((t) => t.text())).toEqual(['快捷键', '常用快捷键'])
     expect(wrapper.find('[data-testid="tray-icon-switch"]').exists()).toBe(false)
 
-    // Tab 3: 内置插件
+    // Tab 4: 内置插件
     await switchTab(wrapper, '内置插件')
     expect(wrapper.find('[data-testid="bundled-plugins-settings"]').exists()).toBe(true)
     expect(wrapper.findAll('.card-title').map((t) => t.text())).toEqual(['内置插件'])
 
-    // Tab 4: 隐私与权限
+    // Tab 5: 隐私与权限
     await switchTab(wrapper, '隐私与权限')
     expect(wrapper.find('[data-testid="screen-permission-panel"]').exists()).toBe(true)
 
-    // Tab 5: 工具与存储
+    // Tab 6: 工具与存储
     await switchTab(wrapper, '工具与存储')
     expect(wrapper.find('[data-testid="commonlibs-settings"]').exists()).toBe(true)
 
@@ -202,13 +209,14 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
     await flushPromises()
     expect(buttons()[1].classes()).toContain('active')
     expect(document.activeElement).toBe(buttons()[1].element)
+    expect(wrapper.find('[data-testid="launcher-display-settings-card"]').exists()).toBe(true)
 
     await buttons()[1].trigger('keydown', { key: 'End' })
     await flushPromises()
-    expect(buttons()[4].classes()).toContain('active')
+    expect(buttons()[5].classes()).toContain('active')
     expect(wrapper.find('[data-testid="commonlibs-settings"]').exists()).toBe(true)
 
-    await buttons()[4].trigger('keydown', { key: 'Home' })
+    await buttons()[5].trigger('keydown', { key: 'Home' })
     await flushPromises()
     expect(buttons()[0].classes()).toContain('active')
     expect(wrapper.findAll('.card-title').map((t) => t.text())).toEqual(['外观', '通用'])
@@ -462,8 +470,15 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
   })
 
   describe('外部路由深链参数联动与异常防御', () => {
-    it('支持 ?tab=hotkey 别名直达「快捷键」Tab，并支持 ?openPluginHotkey&pluginId / ?openPluginFeatureHotkey 自动切 Tab 并弹窗', async () => {
-      mocks.routeQuery.tab = 'hotkey'
+    it('支持 ?tab=launcher 直达「悬浮条」Tab，支持 ?tab=hotkey 别名直达「快捷键」Tab，并支持 ?openPluginHotkey&pluginId / ?openPluginFeatureHotkey 自动切 Tab 并弹窗', async () => {
+      mocks.routeQuery.tab = 'launcher'
+      const wrapper0 = mountPage()
+      await flushPromises()
+      expect(wrapper0.find('[data-testid="settings-tabs"] .seg-btn.active').text()).toBe('悬浮条')
+      expect(wrapper0.find('[data-testid="launcher-display-settings-card"]').exists()).toBe(true)
+      wrapper0.unmount()
+
+      mocks.routeQuery = reactive({ tab: 'hotkey' })
       const wrapper1 = mountPage()
       await flushPromises()
       expect(wrapper1.find('[data-testid="settings-tabs"] .seg-btn.active').text()).toBe('快捷键')
@@ -530,10 +545,67 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
       delete window.ztools
     })
 
+    it('悬浮条无搜索词展示配置：在「悬浮条」Tab 支持切换固定/最近搜索/仅悬浮条及开关三块区域，保存失败回滚', async () => {
+      const { _resetLauncherEmptyDisplayForTesting, LAUNCHER_EMPTY_DISPLAY_CONFIG_KEY } = await import('@/utils/launcherEmptyDisplay')
+      localStorage.clear()
+      _resetLauncherEmptyDisplayForTesting()
+
+      const wrapper = mountPage()
+      await flushPromises()
+      try {
+        expect(wrapper.find('[data-testid="launcher-display-settings-card"]').exists()).toBe(false)
+        await switchTab(wrapper, '悬浮条')
+        expect(wrapper.find('[data-testid="launcher-display-settings-card"]').exists()).toBe(true)
+        // 默认固定模式下展示三块区域开关
+        expect(wrapper.find('[data-testid="launcher-pinned-section-row-custom"]').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="launcher-pinned-section-row-plugins"]').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="launcher-pinned-section-row-actions"]').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="launcher-all-sections-off-hint"]').exists()).toBe(false)
+
+        // 依次关闭三块区域后显示「仅显示悬浮条」提示
+        for (const sec of ['custom', 'plugins', 'actions']) {
+          const sw = wrapper.findComponent(`[data-testid="launcher-pinned-section-switch-${sec}"]`)
+          sw.vm.$emit('change', false)
+          await flushPromises()
+        }
+        expect(wrapper.find('[data-testid="launcher-all-sections-off-hint"]').exists()).toBe(true)
+        expect(config.set).toHaveBeenLastCalledWith(
+          LAUNCHER_EMPTY_DISPLAY_CONFIG_KEY,
+          JSON.stringify({ mode: 'pinned', sections: { custom: false, plugins: false, actions: false } }),
+          true,
+          'user_settings.json'
+        )
+
+        // 切换到「最近搜索」模式后隐藏固定三栏开关
+        const modeBtns = wrapper.findAll('[data-testid="launcher-empty-mode-segmented"] .seg-btn')
+        expect(modeBtns.map((b) => b.text())).toEqual(['固定面板', '最近搜索', '仅悬浮条'])
+        await modeBtns[1].trigger('click')
+        await flushPromises()
+        expect(wrapper.find('[data-testid="launcher-pinned-section-row-custom"]').exists()).toBe(false)
+        expect(config.set).toHaveBeenLastCalledWith(
+          LAUNCHER_EMPTY_DISPLAY_CONFIG_KEY,
+          JSON.stringify({ mode: 'recent', sections: { custom: false, plugins: false, actions: false } }),
+          true,
+          'user_settings.json'
+        )
+
+        // 保存失败时报错提示并保持原值
+        config.set.mockRejectedValueOnce(new Error('write denied'))
+        await modeBtns[2].trigger('click')
+        await flushPromises()
+        expect(mocks.error).toHaveBeenCalledWith(expect.stringContaining('write denied'))
+        expect(modeBtns[1].classes()).toContain('active')
+      } finally {
+        wrapper.unmount()
+        localStorage.clear()
+        _resetLauncherEmptyDisplayForTesting()
+      }
+    })
+
     it('超级面板设置区块已删除：所有 Tab 下均不渲染相关设置，也不读写 super_panel 配置', async () => {
       const wrapper = mountPage()
       await flushPromises()
-      for (const tabLabel of ['常规与外观', '快捷键', '内置插件', '隐私与权限']) {
+      for (const tabLabel of ['常规与外观', '悬浮条', '快捷键', '内置插件', '隐私与权限', '工具与存储']) {
         await switchTab(wrapper, tabLabel)
         for (const text of ['超级面板', '鼠标热键', '面板位置', '面板大小', '默认标签', '最近使用数量', '快捷方式设置']) {
           expect(wrapper.text()).not.toContain(text)
@@ -843,7 +915,10 @@ describe('AdvancedSettings 设置页（4 Tab 带外框分段槽版式）', () =>
 
       expect(configSet).toHaveBeenCalledWith('ui.locale', 'en-US', true, 'user_settings.json')
       expect(wrapper.find('.page-title').text()).toBe('Settings')
-      expect(wrapper.findAll('[data-testid="settings-tabs"] .seg-btn')[0].text()).toBe('General & Appearance')
+      expect(wrapper.findAll('[data-testid="settings-tabs"] .seg-btn').slice(0, 2).map((b) => b.text())).toEqual([
+        'General & Appearance',
+        'Launcher'
+      ])
 
       wrapper.unmount()
     })

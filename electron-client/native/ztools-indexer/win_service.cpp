@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -402,18 +403,14 @@ private:
   SECURITY_ATTRIBUTES attributes_{};
 };
 
-// 校验已建连客户端的身份并提取其用户 Profile（用于多用户路径隔离）
-bool ValidatePipeClientAndExtractContext(
+// 连接建立阶段先核验客户端进程/会话/受控镜像身份（不依赖模拟令牌，拒绝恶意进程读前直接断开）
+bool ValidatePipeClientIdentity(
   HANDLE pipe,
   PipeServerMode mode,
   const std::wstring& self_canonical_image,
-  ClientAccessContext& out_ctx,
   DWORD* error
 ) {
   *error = ERROR_SUCCESS;
-  out_ctx = {};
-  out_ctx.service_mode = true;
-  out_ctx.isolate_users_root = ResolveSystemUsersRootUtf8();
 
   ULONG client_pid = 0;
   if (GetNamedPipeClientProcessId(pipe, &client_pid) == FALSE || client_pid == 0) {
@@ -447,47 +444,95 @@ bool ValidatePipeClientAndExtractContext(
     }
   }
 
-  // 通过客户端令牌提取 UserProfileDir（随后立即 RevertToSelf）
+  return true;
+}
+
+bool QueryUserProfileDirFromToken(HANDLE token, std::wstring* out_profile_dir, DWORD* error) {
+  if (error != nullptr) *error = ERROR_SUCCESS;
+  out_profile_dir->clear();
+  if (token == nullptr) {
+    if (error != nullptr) *error = ERROR_INVALID_HANDLE;
+    return false;
+  }
+
+  DWORD profile_len = 0;
+  GetUserProfileDirectoryW(token, nullptr, &profile_len);
+  if (profile_len == 0 || profile_len > 32768) {
+    if (error != nullptr) *error = GetLastError();
+    return false;
+  }
+
+  std::vector<wchar_t> buf(static_cast<size_t>(profile_len) + 1, L'\0');
+  if (GetUserProfileDirectoryW(token, buf.data(), &profile_len) == FALSE) {
+    if (error != nullptr) *error = GetLastError();
+    return false;
+  }
+
+  std::wstring dir(buf.data());
+  while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) {
+    dir.pop_back();
+  }
+  if (dir.empty()) {
+    if (error != nullptr) *error = ERROR_INVALID_DATA;
+    return false;
+  }
+
+  *out_profile_dir = std::move(dir);
+  return true;
+}
+
+// 在服务端已完成首次 ReadFile 后再提取客户端用户 Profile（用于多用户路径隔离）：
+// 1. 遵循 Win32 契约：先 ReadFile 再 ImpersonateNamedPipeClient，避免慢客户端触发 ERROR_CANNOT_IMPERSONATE；
+// 2. 拿到客户端 Token 句柄后立即 RevertToSelf()，避免 SECURITY_IDENTIFICATION 模拟态拦截
+//    GetUserProfileDirectoryW 内部读取 HKLM\...\ProfileList 注册表导致静默返回空路径。
+bool ExtractPipeClientProfileContext(
+  HANDLE pipe,
+  ClientAccessContext& out_ctx,
+  DWORD* error
+) {
+  *error = ERROR_SUCCESS;
+  out_ctx.service_mode = true;
+  out_ctx.isolate_users_root = ResolveSystemUsersRootUtf8();
+  out_ctx.allowed_user_profile.clear();
+
   if (ImpersonateNamedPipeClient(pipe) == FALSE) {
     *error = GetLastError();
     return false;
   }
 
   HANDLE token = nullptr;
-  bool token_ok = false;
-  std::wstring profile_dir;
-  if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) != FALSE) {
-    token_ok = true;
-    DWORD profile_len = 0;
-    GetUserProfileDirectoryW(token, nullptr, &profile_len);
-    if (profile_len > 0 && profile_len <= 32768) {
-      std::vector<wchar_t> buf(profile_len, L'\0');
-      if (GetUserProfileDirectoryW(token, buf.data(), &profile_len) != FALSE) {
-        profile_dir = buf.data();
-      }
-    }
-    CloseHandle(token);
-  } else {
-    *error = GetLastError();
-  }
+  const BOOL opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token);
+  const DWORD open_err = opened ? ERROR_SUCCESS : GetLastError();
 
   if (RevertToSelf() == FALSE) {
     *error = GetLastError();
+    if (token != nullptr) {
+      CloseHandle(token);
+    }
     // 无法还原线程令牌属于严重安全故障，直接中止进程避免提权残留
     TerminateProcess(GetCurrentProcess(), ERROR_ACCESS_DENIED);
     return false;
   }
 
-  if (!token_ok) {
+  if (opened == FALSE || token == nullptr) {
+    *error = open_err;
     return false;
   }
 
-  if (!profile_dir.empty()) {
+  std::wstring profile_dir;
+  DWORD profile_err = ERROR_SUCCESS;
+  const bool got_profile = QueryUserProfileDirFromToken(token, &profile_dir, &profile_err);
+  CloseHandle(token);
+
+  if (got_profile && !profile_dir.empty()) {
     out_ctx.allowed_user_profile = WideToUtf8(profile_dir);
     // 若用户 Profile 位于非标准盘符下的 Users 目录，同步校正 isolate_users_root
     std::filesystem::path p(profile_dir);
     if (p.has_parent_path()) {
-      out_ctx.isolate_users_root = WideToUtf8(p.parent_path().wstring());
+      const std::wstring parent_dir = p.parent_path().wstring();
+      if (!parent_dir.empty()) {
+        out_ctx.isolate_users_root = WideToUtf8(parent_dir);
+      }
     }
   }
   return true;
@@ -753,8 +798,10 @@ private:
     auto session_alive = std::make_shared<std::atomic<bool>>(true);
 
     ClientAccessContext access_ctx;
+    access_ctx.service_mode = true;
+    access_ctx.isolate_users_root = ResolveSystemUsersRootUtf8();
     DWORD auth_err = ERROR_SUCCESS;
-    if (!ValidatePipeClientAndExtractContext(pipe, mode_, self_canonical_image_, access_ctx, &auth_err)) {
+    if (!ValidatePipeClientIdentity(pipe, mode_, self_canonical_image_, &auth_err)) {
       DisconnectNamedPipe(pipe);
       CloseHandle(pipe);
       CloseHandle(read_event);
@@ -762,6 +809,7 @@ private:
       OnClientDisconnected();
       return;
     }
+    bool client_profile_extracted = false;
 
     auto write_fn = [pipe, write_event, stop_ev = stop_event_, write_mutex, session_alive](const std::string& payload) {
       if (!session_alive->load(std::memory_order_acquire)) return;
@@ -801,6 +849,14 @@ private:
         }
       }
       if (bytes_read == 0) break;
+
+      if (!client_profile_extracted) {
+        DWORD profile_err = ERROR_SUCCESS;
+        if (!ExtractPipeClientProfileContext(pipe, access_ctx, &profile_err)) {
+          break;
+        }
+        client_profile_extracted = true;
+      }
 
       pending.append(buf.data(), bytes_read);
       if (pending.size() > IndexerEngine::kMaxRpcLineBytes + 1024) {
@@ -1385,7 +1441,76 @@ int RunIndexerServiceSelfTest() noexcept {
         return 1;
       }
 
-      // 通过真实命名管道发起 handshake + ping + get_stats
+      // 注入端到端多用户隔离测试快照：验证经 SECURITY_IDENTIFICATION 管道搜索当前用户目录不被静默过滤，
+      // 且同机其他用户目录仍被严格拦截
+      std::wstring current_profile_dir;
+      {
+        HANDLE self_token = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self_token) != FALSE) {
+          DWORD profile_err = ERROR_SUCCESS;
+          QueryUserProfileDirFromToken(self_token, &current_profile_dir, &profile_err);
+          CloseHandle(self_token);
+        }
+      }
+
+      std::filesystem::path owner_test_dir;
+      std::filesystem::path owner_test_file;
+      std::string owner_file_name = "ztools_pipe_iso_owner_" + std::to_string(pid) + ".txt";
+      std::string other_file_name = "ztools_pipe_iso_other_" + std::to_string(pid) + ".txt";
+      bool verify_pipe_user_isolation = false;
+      if (!current_profile_dir.empty() && server.engine() != nullptr) {
+        std::filesystem::path profile_path(current_profile_dir);
+        std::filesystem::path users_root_path = profile_path.has_parent_path()
+          ? profile_path.parent_path()
+          : std::filesystem::path(L"C:\\Users");
+
+        // 优先复用位于当前用户 Profile 下的 temp_dir，避免污染桌面/文档；若 TEMP 不在 Profile 下则退回 Profile 内建临时目录
+        const std::string norm_temp = NormalizeLowerSlashPath(WideToUtf8(temp_dir.wstring()));
+        const std::string norm_profile = NormalizeLowerSlashPath(WideToUtf8(profile_path.wstring()));
+        const bool temp_inside_profile =
+          norm_temp.size() > norm_profile.size() &&
+          norm_temp.compare(0, norm_profile.size(), norm_profile) == 0 &&
+          norm_temp[norm_profile.size()] == '/';
+
+        if (temp_inside_profile) {
+          owner_test_file = temp_dir / Utf8ToWide(owner_file_name);
+        } else {
+          owner_test_dir = profile_path / (L".ztools_indexer_selftest_" + std::to_wstring(pid));
+          std::filesystem::create_directories(owner_test_dir, ec);
+          owner_test_file = owner_test_dir / Utf8ToWide(owner_file_name);
+        }
+
+        {
+          std::ofstream ofs(owner_test_file, std::ios::binary);
+          ofs << "ztools-pipe-isolation-self-test";
+        }
+        if (std::filesystem::exists(owner_test_file, ec)) {
+          std::vector<FileEntry> seed_entries;
+          FileEntry owner_entry;
+          owner_entry.path = WideToUtf8(owner_test_file.wstring());
+          owner_entry.name = owner_file_name;
+          FinalizeFileEntryMetadata(owner_entry);
+          seed_entries.push_back(std::move(owner_entry));
+
+          FileEntry other_entry;
+          other_entry.path = WideToUtf8((users_root_path / L"ZToolsSelfTestOtherUser" / L"Desktop" / Utf8ToWide(other_file_name)).wstring());
+          other_entry.name = other_file_name;
+          FinalizeFileEntryMetadata(other_entry);
+          seed_entries.push_back(std::move(other_entry));
+
+          server.engine()->ReplaceSnapshotForSelfTest(std::move(seed_entries));
+          verify_pipe_user_isolation = true;
+        }
+      }
+
+      auto cleanup_self_test_paths = [&]() {
+        std::filesystem::remove_all(temp_dir, ec);
+        if (!owner_test_dir.empty()) {
+          std::filesystem::remove_all(owner_test_dir, ec);
+        }
+      };
+
+      // 通过真实命名管道发起 handshake + ping + get_stats + 受控拒绝 + search_files 端到端校验
       HANDLE client_pipe = CreateFileW(
         test_pipe.c_str(),
         GENERIC_READ | GENERIC_WRITE,
@@ -1398,30 +1523,38 @@ int RunIndexerServiceSelfTest() noexcept {
       if (client_pipe == INVALID_HANDLE_VALUE) {
         std::cerr << "[self-test] CreateFileW to self-test pipe failed win32=" << GetLastError() << "\n";
         server.Stop();
-        std::filesystem::remove_all(temp_dir, ec);
+        cleanup_self_test_paths();
         return 1;
       }
 
-      const std::string req_payload =
+      // 模拟慢客户端：建连后短暂延迟再写首字节，验证服务端在首次 ReadFile 后再模拟身份，不触发竞态断连
+      Sleep(30);
+
+      std::string req_payload =
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"handshake\",\"params\":{}}\n"
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}\n"
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"get_stats\",\"params\":{}}\n"
         "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"load_cache\",\"params\":{\"cache_path\":\"C:\\\\Windows\\\\Temp\\\\evil.zidx\"}}\n"
         "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"index_path\",\"params\":{\"path\":\"C:\\\\Temp\"}}\n";
+      const ptrdiff_t expected_lines = verify_pipe_user_isolation ? 6 : 5;
+      if (verify_pipe_user_isolation) {
+        req_payload +=
+          "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"search_files\",\"params\":{\"query\":\"ztools_pipe_iso_\",\"limit\":20}}\n";
+      }
       DWORD written = 0;
       if (WriteFile(client_pipe, req_payload.data(), static_cast<DWORD>(req_payload.size()), &written, nullptr) == FALSE ||
           written != req_payload.size()) {
         std::cerr << "[self-test] WriteFile to self-test pipe failed\n";
         CloseHandle(client_pipe);
         server.Stop();
-        std::filesystem::remove_all(temp_dir, ec);
+        cleanup_self_test_paths();
         return 1;
       }
 
       std::string response_acc;
-      char read_buf[2048]{};
+      char read_buf[4096]{};
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-      while (std::count(response_acc.begin(), response_acc.end(), '\n') < 5 &&
+      while (std::count(response_acc.begin(), response_acc.end(), '\n') < expected_lines &&
              std::chrono::steady_clock::now() < deadline) {
         DWORD read_now = 0;
         if (ReadFile(client_pipe, read_buf, sizeof(read_buf), &read_now, nullptr) == FALSE || read_now == 0) {
@@ -1437,8 +1570,19 @@ int RunIndexerServiceSelfTest() noexcept {
           response_acc.find("-32001") == std::string::npos) {
         std::cerr << "[self-test] Unexpected pipe RPC response: " << response_acc << "\n";
         server.Stop();
-        std::filesystem::remove_all(temp_dir, ec);
+        cleanup_self_test_paths();
         return 1;
+      }
+
+      if (verify_pipe_user_isolation) {
+        if (response_acc.find(owner_file_name) == std::string::npos ||
+            response_acc.find(other_file_name) != std::string::npos ||
+            response_acc.find("\"total_matches\":1") == std::string::npos) {
+          std::cerr << "[self-test] Pipe user-profile isolation regression failed: " << response_acc << "\n";
+          server.Stop();
+          cleanup_self_test_paths();
+          return 1;
+        }
       }
 
       // 追加连续短连接压测，验证已断开会话线程被及时回收（不泄漏句柄/线程对象）
@@ -1455,7 +1599,7 @@ int RunIndexerServiceSelfTest() noexcept {
         if (short_pipe == INVALID_HANDLE_VALUE) {
           std::cerr << "[self-test] Short-lived client connect failed at round " << round << "\n";
           server.Stop();
-          std::filesystem::remove_all(temp_dir, ec);
+          cleanup_self_test_paths();
           return 1;
         }
         const std::string ping_req = "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\",\"params\":{}}\n";
@@ -1475,7 +1619,7 @@ int RunIndexerServiceSelfTest() noexcept {
       }
       const bool idled_out = server.ExitedDueToIdle();
       server.Stop();
-      std::filesystem::remove_all(temp_dir, ec);
+      cleanup_self_test_paths();
       if (!idled_out) {
         std::cerr << "[self-test] Pipe server did not auto-exit after idle timeout!\n";
         return 1;

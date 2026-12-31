@@ -7,7 +7,12 @@ import Header from '@/components/Header.vue'
 import Sidebar from '@/components/Sidebar.vue'
 import WakeHotkeyGuideBanner from '@/components/WakeHotkeyGuideBanner.vue'
 
-import { useNavStore, isWorkbenchRouteName } from '@/stores/nav'
+import {
+  useNavStore,
+  isWorkbenchRouteName,
+  DECLARATIVE_ENTRY_SOURCES,
+  resolveDeclarativeEntrySource
+} from '@/stores/nav'
 import { useUIStore } from '@/stores/ui'
 import { useCategoriesStore } from '@/stores/categories'
 import { usePluginsStore } from '@/stores/plugins'
@@ -136,9 +141,12 @@ watch(
 
     if (isWorkbenchRouteName(toRoute.name)) {
       nav.recordWorkbenchRoute(toRoute)
-      if (fromRoute?.name === 'declarative') nav.markEnteredDeclarative(false)
+      if (fromRoute?.name === 'declarative') {
+        nav.markEnteredDeclarative(false, DECLARATIVE_ENTRY_SOURCES.WORKBENCH)
+      }
     } else if (toRoute.name === 'declarative') {
-      nav.markEnteredDeclarative(Boolean(fromRoute && isWorkbenchRouteName(fromRoute.name)))
+      const entrySource = resolveDeclarativeEntrySource(toRoute, fromRoute)
+      nav.markEnteredDeclarative(Boolean(fromRoute && isWorkbenchRouteName(fromRoute.name)), entrySource)
     }
   },
   { immediate: true }
@@ -171,7 +179,11 @@ const isDetails = computed(() => route.name === 'details')
 useKeymap(KEYMAP_SCOPES.GLOBAL, {
   'Escape': () => {
     if (route.name === 'declarative') {
-      nav.exitDeclarativeToWorkbench(router)
+      if (typeof activePage.value?.goBack === 'function') {
+        void activePage.value.goBack()
+      } else {
+        void nav.exitDeclarative(router)
+      }
       return true
     }
     // 详情页的 Esc 与页面左上角「返回」一致：回到来时的页面（通常是插件市场）

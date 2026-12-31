@@ -8,7 +8,7 @@
  * 4. 连续输入时按请求序号丢弃过期的文件结果。
  */
 
-import { ref, computed, watch, getCurrentScope, onScopeDispose } from 'vue'
+import { ref, computed, watch, unref, getCurrentScope, onScopeDispose } from 'vue'
 import { BUNDLED_VISIBILITY_SIGNAL, usePluginsStore } from '@/stores/plugins'
 import { i18n, t, getCurrentLocale } from '@/i18n'
 import {
@@ -50,7 +50,7 @@ const MAX_QUERY_CHOICES = 300
 /** 每个搜索词最多记住的候选条目数 */
 const MAX_CHOICES_PER_QUERY = 5
 /** 顶部固定常用磁贴宫格列数（三栏快捷启动面板统一采用 8 列网格） */
-export const PINNED_GRID_COLUMNS = 8
+export const PINNED_GRID_COLUMNS = 6
 /** 使用频次的半衰期：30 天前的一次使用只算半次，长期不用的条目自然退场 */
 const FREQUENCY_HALF_LIFE_MS = 30 * 24 * 60 * 60 * 1000
 /** 搜索态 Frecency 加分上限；空查询直接用不封顶的原始分，避免常用项同时到顶后失去先后 */
@@ -1538,6 +1538,7 @@ function restorePinnedEntryRecord(record, ctx) {
  * @param {boolean} [options.enableApplications] 是否在本地匹配程序列表，默认与文件搜索一致
  * @param {number} [options.fileSearchLimit=12] 文件搜索候选条数上限
  * @param {number} [options.marketSearchLimit=5] 未安装市场插件候选条数上限
+ * @param {boolean | import('vue').Ref<boolean> | import('vue').ComputedRef<boolean>} [options.deprioritizePinnedInEmptyQuery=true] 空查询时是否将已固定项沉底（展示顶部固定区时为 true，最近搜索列表模式时可置 false）
  */
 export function useCommandSearch(options = {}) {
   const enableFileSearch = options.enableFileSearch !== false
@@ -1546,6 +1547,7 @@ export function useCommandSearch(options = {}) {
   const marketSearchLimit = Number.isFinite(Number(options.marketSearchLimit)) && Number(options.marketSearchLimit) > 0
     ? Math.floor(Number(options.marketSearchLimit))
     : 5
+  const deprioritizePinnedInEmptyQuery = options.deprioritizePinnedInEmptyQuery ?? true
 
   const pluginsStore = usePluginsStore()
   const query = ref('')
@@ -2399,9 +2401,12 @@ export function useCommandSearch(options = {}) {
           const categoryRank = getCategoryRank(item)
           const itemKey = item.key || item.pluginId || item.id
           const itemPinKey = item.pinKey || resolvePinKey(item)
-          const isTopPinned = itemPinKey
-            ? topPinnedPinKeys.has(itemPinKey)
-            : Boolean(itemKey && topPinnedKeys.has(itemKey))
+          const shouldDeprioritizePinned = unref(deprioritizePinnedInEmptyQuery) !== false
+          const isTopPinned = shouldDeprioritizePinned
+            ? (itemPinKey
+                ? topPinnedPinKeys.has(itemPinKey)
+                : Boolean(itemKey && topPinnedKeys.has(itemKey)))
+            : false
           // 梯队 0：活跃未固定项；梯队 1：未使用或长期未用的默认推荐项（按分类权重排列，宿主内置指令垫底）；梯队 2：顶部已展示固定项
           const emptyBucket = isTopPinned ? 2 : (frecency >= EMPTY_QUERY_ACTIVE_MIN_FRECENCY ? 0 : 1)
           return {
